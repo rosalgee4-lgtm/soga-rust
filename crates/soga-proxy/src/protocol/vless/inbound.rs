@@ -12,6 +12,7 @@ use super::stream::{VlessStream, VlessUdpDatagram};
 use super::vision::VisionStream;
 use crate::drain::drain_until_eof;
 use crate::prefixed::PrefixedStream;
+use crate::transport::tls::VisionDirectControl;
 use crate::{
     BoxFuture, BoxStream, ConnectionMeta, InboundOutcome, InboundProtocolHandler, ProxyUser,
     TargetAddr, UserManager,
@@ -145,8 +146,19 @@ impl InboundProtocolHandler for VlessInbound {
     ) -> BoxFuture<'a, Result<InboundOutcome>> {
         Box::pin(async move {
             let has_native_decryption = self.decryption.is_some();
+            let vision_direct_ctrl = if has_native_decryption {
+                Some(
+                    meta.vision_direct_control
+                        .take()
+                        .unwrap_or_else(VisionDirectControl::new),
+                )
+            } else {
+                meta.vision_direct_control.take()
+            };
             if let Some(dec) = &self.decryption {
-                stream = dec.accept(stream).await?;
+                stream = dec
+                    .accept_with_direct_control(stream, vision_direct_ctrl.clone())
+                    .await?;
             }
 
             // Read 1-byte VLESS version immediately so non-VLESS HTTP probes (`GET /...`)
@@ -211,7 +223,7 @@ impl InboundProtocolHandler for VlessInbound {
             if is_vision {
                 let outer_secure = has_native_decryption
                     || meta.supports_vision_direct
-                    || meta.vision_direct_control.is_some()
+                    || vision_direct_ctrl.is_some()
                     || meta.sni.is_some()
                     || meta.alpn.is_some();
                 if !outer_secure {
@@ -219,11 +231,6 @@ impl InboundProtocolHandler for VlessInbound {
                 }
             }
 
-            let vision_direct_ctrl = if has_native_decryption {
-                None
-            } else {
-                meta.vision_direct_control.clone()
-            };
             meta.vision_direct_control = None;
 
             meta.user_id = Some(user.id);

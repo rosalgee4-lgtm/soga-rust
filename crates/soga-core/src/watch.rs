@@ -87,6 +87,7 @@ struct SlotCacheState {
     source: WatchSource,
     initialized: bool,
     file_missing: bool,
+    clear_on_missing: bool,
     last_mtime_size: Option<(Option<SystemTime>, u64)>,
     last_sha256: [u8; 32],
     last_content: Arc<[u8]>,
@@ -98,6 +99,7 @@ impl SlotCacheState {
             source,
             initialized: false,
             file_missing: false,
+            clear_on_missing: false,
             last_mtime_size: None,
             last_sha256: [0u8; 32],
             last_content: Arc::from(&b""[..]),
@@ -197,16 +199,22 @@ impl ConfigWatcher {
         let paths = &conf.rule_paths;
         for slot in WatchSlot::ALL {
             let next_src = WatchSource::from_rule_paths(paths, slot);
-            let source_changed = {
+            {
                 let mut guard = self.slots[slot as usize].lock();
                 if guard.source != next_src {
-                    *guard = SlotCacheState::new(next_src);
-                    true
-                } else {
-                    false
+                    let prev_had_non_empty = guard.initialized && !guard.last_content.is_empty();
+                    let mut reset = SlotCacheState::new(next_src);
+                    reset.clear_on_missing = prev_had_non_empty;
+                    *guard = reset;
                 }
-            };
-            let _ = self.poll_slot(slot, source_changed || true).await;
+            }
+            if let Err(err) = self.poll_slot(slot, true).await {
+                warn!(
+                    slot = slot.as_str(),
+                    error = %err,
+                    "config watcher reload poll encountered an error"
+                );
+            }
         }
     }
 
@@ -252,6 +260,7 @@ impl ConfigWatcher {
                             if guard.source == snapshot.source {
                                 guard.initialized = true;
                                 guard.file_missing = false;
+                                guard.clear_on_missing = false;
                                 guard.last_mtime_size = Some(mtime_size);
                                 guard.last_sha256 = digest;
                                 guard.last_content = Arc::clone(&arc_bytes);
@@ -270,9 +279,19 @@ impl ConfigWatcher {
                         Ok(false)
                     }
                     Err(err) if err.kind() == ErrorKind::NotFound => {
-                        // Missing optional rule files (`dns.yml`, `blockList`, `whiteList`, `routes.toml`) are valid empty defaults.
-                        let was_non_empty =
-                            snapshot.initialized && !snapshot.last_content.is_empty();
+                        // Missing optional rule files (`dns.yml`, `blockList`, `whiteList`, `routes.toml`) are valid empty defaults,
+                        // except when `update_conf` switched from a previously loaded non-empty source to a missing file,
+                        // in which case we must warn and clear the stale rules from the old source.
+                        if snapshot.clear_on_missing {
+                            warn!(
+                                slot = slot.as_str(),
+                                path = %path.display(),
+                                "configured rule/config file not found after reload; clearing previous rules"
+                            );
+                        }
+                        let was_non_empty = (snapshot.initialized
+                            && !snapshot.last_content.is_empty())
+                            || snapshot.clear_on_missing;
                         let empty_arc: Arc<[u8]> = Arc::from(&b""[..]);
                         let empty_digest = sha256_bytes(&[]);
                         {
@@ -280,6 +299,7 @@ impl ConfigWatcher {
                             if guard.source == snapshot.source {
                                 guard.initialized = true;
                                 guard.file_missing = true;
+                                guard.clear_on_missing = false;
                                 guard.last_mtime_size = None;
                                 guard.last_sha256 = empty_digest;
                                 guard.last_content = Arc::clone(&empty_arc);
@@ -318,6 +338,7 @@ impl ConfigWatcher {
                     if guard.source == snapshot.source {
                         guard.initialized = true;
                         guard.file_missing = false;
+                        guard.clear_on_missing = false;
                         guard.last_sha256 = digest;
                         guard.last_content = Arc::clone(&body);
                     }
@@ -553,6 +574,51 @@ mod tests {
         cancel.cancel();
         let _ = bg.await;
         srv_task.abort();
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_update_conf_switching_to_missing_file_clears_old_rules() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "soga_watcher_missing_reload_{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&tmp_dir).await.unwrap();
+        let existing_file = tmp_dir.join("blockList_v1");
+        let missing_file = tmp_dir.join("blockList_nonexistent_v2");
+        tokio::fs::write(&existing_file, b"domain:old-blocked.example\n")
+            .await
+            .unwrap();
+
+        let mut cli1 = CliArgs::default();
+        cli1.block_list_file = Some(existing_file.to_string_lossy().into_owned());
+        let conf1 = load_with_env(&cli1, Some("nodes=vless:1\n"), &[]).unwrap();
+
+        let watcher = ConfigWatcher::new(&conf1);
+        let applied = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let applied_cb = Arc::clone(&applied);
+        watcher.register_callback(
+            WatchSlot::BlockList,
+            Arc::new(move |bytes| {
+                *applied_cb.lock() = bytes.to_vec();
+                Ok(())
+            }),
+        );
+
+        watcher.load_initial().await;
+        assert_eq!(applied.lock().as_slice(), b"domain:old-blocked.example\n");
+
+        // Reload `soga.conf` pointing `block_list_file` to a non-existent path -> must clear old rules!
+        let mut cli2 = CliArgs::default();
+        cli2.block_list_file = Some(missing_file.to_string_lossy().into_owned());
+        let conf2 = load_with_env(&cli2, Some("nodes=vless:1\n"), &[]).unwrap();
+        watcher.update_conf(&conf2).await;
+
+        assert!(
+            applied.lock().is_empty(),
+            "switching to a non-existent rule file on reload must fire empty callback to clear old rules"
+        );
+
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 }

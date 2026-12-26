@@ -2,7 +2,7 @@ use std::io::{self, Cursor, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use bytes::{Buf, BytesMut};
 use rustls::{ClientConnection, Connection, ProtocolVersion, ServerConnection};
@@ -74,6 +74,7 @@ pub struct DirectTlsStream<S = BoxStream> {
     rx_record_filled: usize,
     rx_direct_consumed: usize,
     tls_tx_buf: BytesMut,
+    write_waker: Option<Waker>,
     direct_ctrl: Arc<VisionDirectControl>,
     tls_eof: bool,
 }
@@ -97,8 +98,16 @@ impl<S> DirectTlsStream<S> {
             rx_record_filled: 0,
             rx_direct_consumed: 0,
             tls_tx_buf: BytesMut::with_capacity(16 * 1024),
+            write_waker: None,
             direct_ctrl: VisionDirectControl::new(),
             tls_eof: false,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -386,8 +395,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for DirectTlsStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            let _ = this.poll_drain_tx(cx);
-
             if !this.conn.wants_read() {
                 this.tls_eof = true;
                 this.rx_record = Vec::new();
@@ -399,7 +406,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for DirectTlsStream<S> {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(false)) => continue,
                 Poll::Ready(Ok(true)) => {
-                    let _ = this.poll_drain_tx(cx);
+                    // Only handle spontaneous TLS post-handshake responses (e.g. KeyUpdate):
+                    // never clobber an active suspended writer's waker on `inner`!
+                    if this.conn.wants_write() {
+                        this.pull_rustls_tx()?;
+                        if let Some(ref w) = this.write_waker {
+                            w.wake_by_ref();
+                        } else {
+                            let _ = this.poll_drain_tx(cx);
+                        }
+                    }
                     continue;
                 }
             }
@@ -417,34 +433,69 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for DirectTlsStream<S> {
 
         // Drain any pending TLS records before writing new data or switching to direct mode.
         match this.poll_drain_tx(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(())) => {}
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
         // Vision Direct-Splice mode: write directly to the underlying TCP socket with zero outer encryption!
         if this.direct_ctrl.is_write_direct() {
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
+            return match Pin::new(&mut this.inner).poll_write(cx, buf) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            };
         }
 
         let written = this.conn.writer().write(buf)?;
         this.pull_rustls_tx()?;
-        let _ = this.poll_drain_tx(cx);
+        if let Poll::Ready(Err(e)) = this.poll_drain_tx(cx) {
+            this.write_waker = None;
+            return Poll::Ready(Err(e));
+        }
+        this.write_waker = None;
         Poll::Ready(Ok(written))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match this.poll_drain_tx(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -453,11 +504,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for DirectTlsStream<S> {
             this.conn.send_close_notify();
         }
         match this.poll_drain_tx(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 }
 
@@ -598,5 +664,71 @@ mod tests {
         let mut untouched = vec![0u8; 256 * 1024];
         srv.inner_mut().read_exact(&mut untouched).await.unwrap();
         assert!(untouched.iter().all(|&b| b == 0xDE));
+    }
+
+    #[tokio::test]
+    async fn test_direct_tls_stream_split_duplex64_concurrent_read_never_clobbers_write_waker() {
+        use std::time::Duration;
+
+        ensure_rustls_crypto_provider();
+        let (certs, key) = generate_self_signed_cert(&["split.waker.local".to_string()]).unwrap();
+        let mut srv_cfg_raw =
+            (*build_server_tls_config(certs.clone(), key, &["h2".to_string()]).unwrap()).clone();
+        srv_cfg_raw.send_tls13_tickets = 0;
+        let srv_cfg = Arc::new(srv_cfg_raw);
+
+        let mut roots = RootCertStore::empty();
+        roots.add(certs[0].clone()).unwrap();
+        let cli_cfg = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        // Tiny 64-byte duplex pipe forces multi-poll `Poll::Pending` backpressure on TLS records!
+        let (c_raw, s_raw) = tokio::io::duplex(64);
+        let mut srv = DirectTlsStream::new_server(s_raw, ServerConnection::new(srv_cfg).unwrap());
+        let mut cli = DirectTlsStream::new_client(
+            c_raw,
+            ClientConnection::new(
+                Arc::new(cli_cfg),
+                ServerName::try_from("split.waker.local").unwrap(),
+            )
+            .unwrap(),
+        );
+        tokio::try_join!(srv.complete_handshake(), cli.complete_handshake()).unwrap();
+
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+        let large = vec![0x88u8; 16 * 1024];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut got = [0u8; 4];
+            srv_rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping");
+        });
+        tokio::task::yield_now().await;
+
+        cli.write_all(b"ping").await.unwrap();
+        cli.flush().await.unwrap();
+        r_task.await.unwrap();
+
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), cli.read_to_end(&mut downloaded))
+            .await
+            .expect("DirectTlsStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        assert_eq!(downloaded, expected);
     }
 }

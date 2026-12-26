@@ -658,13 +658,59 @@ impl RuleMatcherBuilder {
                     .dfa_size_limit(256 * 1024 * 1024)
                     .size_limit(64 * 1024 * 1024)
                     .build()?;
-                let bset = regex::bytes::RegexSetBuilder::new(&valid_patterns)
+                let bset = match regex::bytes::RegexSetBuilder::new(&valid_patterns)
                     .case_insensitive(true)
-                    .unicode(false)
+                    .unicode(true)
                     .dfa_size_limit(256 * 1024 * 1024)
                     .size_limit(64 * 1024 * 1024)
                     .build()
-                    .ok();
+                {
+                    Ok(set) => Some(set),
+                    Err(batch_err) => {
+                        let mut bytes_valid = Vec::with_capacity(valid_patterns.len());
+                        for pat in &valid_patterns {
+                            match regex::bytes::RegexBuilder::new(pat)
+                                .case_insensitive(true)
+                                .unicode(true)
+                                .size_limit(16 * 1024 * 1024)
+                                .build()
+                            {
+                                Ok(_) => bytes_valid.push(pat.as_str()),
+                                Err(err) => {
+                                    warn!(
+                                        pattern = %pat,
+                                        error = %err,
+                                        "skipping invalid packet payload regexp"
+                                    );
+                                }
+                            }
+                        }
+                        if bytes_valid.is_empty() {
+                            warn!(
+                                error = %batch_err,
+                                "failed to compile packet payload RegexSet"
+                            );
+                            None
+                        } else {
+                            match regex::bytes::RegexSetBuilder::new(&bytes_valid)
+                                .case_insensitive(true)
+                                .unicode(true)
+                                .dfa_size_limit(256 * 1024 * 1024)
+                                .size_limit(64 * 1024 * 1024)
+                                .build()
+                            {
+                                Ok(set) => Some(set),
+                                Err(err) => {
+                                    warn!(
+                                        error = %err,
+                                        "failed to compile filtered packet payload RegexSet"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                    }
+                };
                 (Some(rset), bset)
             }
         };
@@ -897,5 +943,33 @@ mod tests {
         assert!(!m_nodes.matches_node_id(99));
         // Does not match ordinary traffic by domain alone when `node_id` isn't checked
         assert!(!m_nodes.matches_domain("any.example.com"));
+    }
+
+    #[test]
+    fn test_chinese_char_class_packet_regex_and_bad_pattern_isolation() {
+        let matcher = RuleMatcher::compile(
+            [
+                "regexp:[中文]+测试",
+                "regexp:BitTorrent protocol",
+                "regexp:[unclosed-bad-pattern",
+            ],
+            None,
+            BareRuleMode::DomainSuffix,
+        )
+        .unwrap();
+
+        let mut raw_packet = vec![0xff, 0x00, 0xfe];
+        raw_packet.extend_from_slice("前缀文测试后缀".as_bytes());
+        raw_packet.push(0x80);
+
+        assert!(
+            matcher.matches_payload_regex(&raw_packet),
+            "Unicode char class [中文] must match UTF-8 bytes inside arbitrary binary payload"
+        );
+        assert!(
+            matcher.matches_payload_regex(b"\x13BitTorrent protocol\x00\x00"),
+            "sibling detect_packet regex rules must remain active alongside [中文] and invalid regex"
+        );
+        assert!(!matcher.matches_payload_regex(b"harmless ascii payload"));
     }
 }

@@ -185,7 +185,7 @@ impl PacketReorderQueue {
                 guard.eof = true;
             }
             drop(guard);
-            self.space_notify.notify_one();
+            self.space_notify.notify_waiters();
             return Ok(Some(bytes));
         }
         if guard.eof && guard.packets.is_empty() {
@@ -194,6 +194,16 @@ impl PacketReorderQueue {
         Ok(None)
     }
 }
+
+/// Hook allowing downlink response writers (HTTP/2 `SendStream` or HTTP/1.1 `GET` socket)
+/// to notify [`XhttpUploadStream::poll_read`] immediately when the client disconnects.
+pub trait XhttpDownlinkMonitor: Unpin {
+    fn poll_downlink_closed(&mut self, _cx: &mut Context<'_>) -> Poll<bool> {
+        Poll::Pending
+    }
+}
+
+impl XhttpDownlinkMonitor for tokio::io::DuplexStream {}
 
 /// Full-duplex [`AsyncRead`] + [`AsyncWrite`] composite stream pairing an [`PacketReorderQueue`] uplink
 /// with a downlink HTTP response body writer.
@@ -241,7 +251,7 @@ impl<W> Drop for XhttpUploadStream<W> {
     }
 }
 
-impl<W: Unpin> AsyncRead for XhttpUploadStream<W> {
+impl<W: XhttpDownlinkMonitor> AsyncRead for XhttpUploadStream<W> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -290,6 +300,14 @@ impl<W: Unpin> AsyncRead for XhttpUploadStream<W> {
                                 }
                                 this.current = chunk;
                                 continue;
+                            }
+                            if let Poll::Ready(true) = this.writer.poll_downlink_closed(cx) {
+                                this.wait_fut = None;
+                                this.queue.abort();
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::ConnectionReset,
+                                    "XHTTP downlink closed by peer",
+                                )));
                             }
                             return Poll::Pending;
                         }
@@ -345,5 +363,131 @@ mod tests {
         let mut all = Vec::new();
         reader.read_to_end(&mut all).await.unwrap();
         assert_eq!(all, b"one-two-three");
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_reorder_queue_notify_waiters_prevents_next_seq_starvation() {
+        use std::time::Duration;
+
+        // `max_buffered_posts = 2`: buffer seq 2 & 3 first so out-of-order capacity is 100% full.
+        let queue = PacketReorderQueue::new(2);
+        queue.push_packet(2, Bytes::from_static(b"p2|")).await.unwrap();
+        queue.push_packet(3, Bytes::from_static(b"p3|")).await.unwrap();
+
+        // Park high-sequence tasks (seq 4, 5, 6) AHEAD of `seq = 1` in `space_notify`.
+        let mut join_handles = Vec::new();
+        for (seq, text) in [
+            (4u64, &b"p4|"[..]),
+            (5u64, &b"p5|"[..]),
+            (6u64, &b"p6"[..]),
+            (1u64, &b"p1|"[..]),
+        ] {
+            let q = Arc::clone(&queue);
+            let data = Bytes::copy_from_slice(text);
+            join_handles.push(tokio::spawn(async move {
+                q.push_packet(seq, data).await.unwrap();
+            }));
+            tokio::task::yield_now().await;
+        }
+
+        let (_sink_r, sink_w) = tokio::io::duplex(64);
+        let mut reader = XhttpUploadStream::new(Arc::clone(&queue), sink_w);
+
+        // Push `seq = 0` (admitted via `seq == next_seq`, temporarily making `packets.len() == 3`).
+        // When `reader` pops `seq = 0`, `packets.len()` is still `2 == max_buffered_posts`, so ONLY
+        // `notify_waiters()` can wake `seq = 1` past the parked `seq = 4..=6` tasks!
+        queue.push_packet(0, Bytes::from_static(b"p0|")).await.unwrap();
+
+        let drain_fut = async {
+            let mut got = vec![0u8; 20];
+            reader.read_exact(&mut got).await.unwrap();
+            for h in join_handles {
+                h.await.unwrap();
+            }
+            queue.push_eof(7).unwrap();
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.unwrap();
+            got.extend_from_slice(&rest);
+            got
+        };
+
+        let all = tokio::time::timeout(Duration::from_secs(3), drain_fut)
+            .await
+            .expect("high-seq waiters starved next_seq uploader");
+        assert_eq!(all, b"p0|p1|p2|p3|p4|p5|p6");
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_upload_stream_aborts_immediately_when_downlink_closes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Waker;
+        use std::time::Duration;
+
+        struct DisconnectableWriter {
+            closed: Arc<AtomicBool>,
+            waker: Arc<Mutex<Option<Waker>>>,
+        }
+
+        impl XhttpDownlinkMonitor for DisconnectableWriter {
+            fn poll_downlink_closed(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+                if self.closed.load(Ordering::Acquire) {
+                    Poll::Ready(true)
+                } else {
+                    *self.waker.lock() = Some(cx.waker().clone());
+                    if self.closed.load(Ordering::Acquire) {
+                        Poll::Ready(true)
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }
+        }
+
+        impl AsyncWrite for DisconnectableWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let queue = PacketReorderQueue::new(4);
+        let mut stream = XhttpUploadStream::new(
+            Arc::clone(&queue),
+            DisconnectableWriter {
+                closed: Arc::clone(&closed),
+                waker: Arc::clone(&waker_slot),
+            },
+        );
+
+        let closed_bg = Arc::clone(&closed);
+        let waker_bg = Arc::clone(&waker_slot);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            closed_bg.store(true, Ordering::Release);
+            if let Some(w) = waker_bg.lock().take() {
+                w.wake();
+            }
+        });
+
+        let mut buf = [0u8; 32];
+        let err = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("poll_read must wake immediately on downlink close")
+            .expect_err("expected ConnectionReset when downlink disconnects");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(queue.is_aborted());
     }
 }

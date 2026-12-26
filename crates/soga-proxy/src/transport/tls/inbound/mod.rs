@@ -4,10 +4,16 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
+use bytes::BytesMut;
 use rustls::ServerConnection;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-use self::ech::EchServerInterceptor;
+use self::ech::{
+    EchInterceptOutcome, EchServerInterceptor, complete_native_ech_tls13_server_handshake,
+};
 use super::direct::DirectTlsStream;
+use super::{EchTls13Credentials, lookup_ech_server_credentials, ring_crypto_provider};
+use crate::prefixed::PrefixedStream;
 use crate::{BoxFuture, BoxStream, ConnectionMeta, InboundTransportLayer};
 
 /// Configuration for [`TlsInbound`].
@@ -41,15 +47,51 @@ impl TlsInboundConfig {
 #[derive(Clone, Debug)]
 pub struct TlsInbound {
     config: TlsInboundConfig,
+    credentials: Arc<ArcSwap<Option<EchTls13Credentials>>>,
 }
 
 impl TlsInbound {
     pub fn new(config: TlsInboundConfig) -> Self {
-        Self { config }
+        let initial_cfg = config.server_config.load_full();
+        let creds = lookup_ech_server_credentials(&initial_cfg);
+        Self {
+            config,
+            credentials: Arc::new(ArcSwap::from(Arc::new(creds))),
+        }
+    }
+
+    /// Explicitly attaches DER certificate chain and PKCS#8/SEC1/PKCS#1 private key credentials
+    /// for native RFC 9849 TLS 1.3 ECH handshakes.
+    pub fn with_cert_and_key(
+        self,
+        certs: Vec<CertificateDer<'static>>,
+        key: &PrivateKeyDer<'_>,
+    ) -> Result<Self> {
+        self.reload_cert_and_key(certs, key)?;
+        Ok(self)
+    }
+
+    pub fn reload_cert_and_key(
+        &self,
+        certs: Vec<CertificateDer<'static>>,
+        key: &PrivateKeyDer<'_>,
+    ) -> Result<()> {
+        let signing_key = ring_crypto_provider()
+            .key_provider
+            .load_private_key(key.clone_key())
+            .map_err(|e| anyhow!("unsupported private key for native TLS 1.3 ECH signing: {e}"))?;
+        self.credentials.store(Arc::new(Some(EchTls13Credentials {
+            cert_chain: certs,
+            signing_key,
+        })));
+        Ok(())
     }
 
     /// Atomically swaps in a renewed `rustls::ServerConfig` (used by ACME renewal tasks).
     pub fn reload_server_config(&self, new_cfg: Arc<rustls::ServerConfig>) {
+        if let Some(creds) = lookup_ech_server_credentials(&new_cfg) {
+            self.credentials.store(Arc::new(Some(creds)));
+        }
         self.config.server_config.store(new_cfg);
     }
 }
@@ -65,12 +107,58 @@ impl InboundTransportLayer for TlsInbound {
         mut meta: ConnectionMeta,
     ) -> BoxFuture<'a, Result<(BoxStream, ConnectionMeta)>> {
         Box::pin(async move {
+            let rustls_cfg = self.config.server_config.load_full();
+
             if let Some(ref ech_interceptor) = self.config.ech {
-                let (next_stream, _ech_used) = ech_interceptor.intercept(stream).await?;
-                stream = next_stream;
+                match ech_interceptor.intercept_outcome(stream).await? {
+                    EchInterceptOutcome::Passthrough(passthrough) => {
+                        stream = passthrough;
+                    }
+                    EchInterceptOutcome::Accepted {
+                        stream: raw_stream,
+                        reconstructed_record,
+                        ch_inner_hs,
+                        trailing_wire,
+                    } => {
+                        let creds_arc = self.credentials.load_full();
+                        let resolved_creds = creds_arc
+                            .as_ref()
+                            .clone()
+                            .or_else(|| lookup_ech_server_credentials(&rustls_cfg));
+
+                        if let Some(ref creds) = resolved_creds {
+                            let out = complete_native_ech_tls13_server_handshake(
+                                raw_stream,
+                                &ch_inner_hs,
+                                trailing_wire,
+                                creds,
+                                &rustls_cfg.alpn_protocols,
+                            )
+                            .await?;
+
+                            meta.sni = out.inner_sni;
+                            meta.alpn = out.negotiated_alpn;
+                            if self.config.enable_vision_direct {
+                                meta.set_vision_direct(out.vision_ctrl);
+                            } else {
+                                meta.clear_vision_direct();
+                            }
+                            return Ok((out.stream, meta));
+                        }
+
+                        tracing::warn!(
+                            "TlsInbound ECH accepted ClientHelloInner but server private key credentials are unavailable for native RFC 9849 confirmation; falling back to unconfirmed inner handshake"
+                        );
+                        let mut replay = BytesMut::with_capacity(
+                            reconstructed_record.len() + trailing_wire.len(),
+                        );
+                        replay.extend_from_slice(&reconstructed_record);
+                        replay.extend_from_slice(&trailing_wire);
+                        stream = PrefixedStream::boxed(replay.freeze(), raw_stream);
+                    }
+                }
             }
 
-            let rustls_cfg = self.config.server_config.load_full();
             let srv_conn = ServerConnection::new(rustls_cfg)
                 .map_err(|e| anyhow!("failed to initialize rustls ServerConnection: {e}"))?;
 

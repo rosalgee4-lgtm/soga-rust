@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use soga_proxy::TargetHost;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -18,8 +18,11 @@ pub const HEALTH_CHECK_BASE_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum deterministic per-outbound phase jitter (`2,000 ms` = `0x7D0`).
 pub const HEALTH_CHECK_MAX_JITTER_MS: u64 = 2000;
 
-/// Individual probe timeout (`3 seconds`).
+/// Individual TCP probe timeout (`3 seconds`).
 pub const HEALTH_CHECK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Individual authenticated UDP/QUIC handshake probe timeout (`5 seconds`).
+pub const HEALTH_CHECK_UDP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Computes deterministic per-outbound jitter in `0..2000 ms` (`SipHash(name) % 0x7D0`)
 /// so hundreds of configured outbounds never probe in a synchronized thundering herd.
@@ -58,16 +61,9 @@ pub async fn probe_outbound_once(out: &CompiledOutbound, dns: &DnsResolver) -> b
     }
 
     if out.probe_is_udp_only() {
-        // QUIC / UDP-only endpoint reachability check via local kernel route socket connect
-        for sa in candidates {
-            let bind_spec = if sa.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-            if let Ok(sock) = UdpSocket::bind(bind_spec).await
-                && sock.connect(sa).await.is_ok()
-            {
-                return true;
-            }
-        }
-        return false;
+        return out
+            .probe_udp_only_handshake(HEALTH_CHECK_UDP_PROBE_TIMEOUT)
+            .await;
     }
 
     for sa in candidates {
@@ -123,4 +119,92 @@ pub fn spawn_health_checkers(
     }
 
     handles
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use soga_config::{CliArgs, load_with_env};
+    use soga_proxy::protocol::mieru::{MieruInbound, MieruInboundConfig, MieruTransport};
+    use soga_proxy::{PanelCredential, ProxyUser};
+    use tokio::net::UdpSocket;
+
+    use super::*;
+    use crate::route::out::{PortField, RawOut};
+    use crate::rules::GeoStore;
+
+    #[tokio::test]
+    async fn test_probe_udp_only_outbound_verifies_real_mieru_udp_handshake() {
+        let conf = load_with_env(&CliArgs::default(), Some("nodes=ss:1"), &[]).unwrap();
+        let geo = GeoStore::from_in_memory(None, None).unwrap();
+        let dns = DnsResolver::new(&conf, geo);
+
+        // 1. A dummy plain UDP socket that never speaks Mieru must FAIL health probe
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_port = blackhole.local_addr().unwrap().port();
+        // Close blackhole immediately so ICMP port unreachable fails fast without waiting full 5s
+        drop(blackhole);
+
+        let dead_raw = RawOut {
+            name: "dead-mieru-udp".to_string(),
+            out_type: "mieru".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: PortField::Single(blackhole_port),
+            network: "udp".to_string(),
+            username: "u1".to_string(),
+            password: "p1".to_string(),
+            ..RawOut::default()
+        };
+        let dead_out =
+            CompiledOutbound::build_with_dns(&dead_raw, 0, &conf, Some(Arc::clone(&dns))).unwrap();
+        assert!(dead_out.probe_is_udp_only());
+        assert!(
+            !probe_outbound_once(&dead_out, &dns).await,
+            "unbound/non-mieru UDP endpoint must fail health check"
+        );
+
+        // 2. A live Mieru v3 UDP server with matching credentials must PASS health probe
+        let users = vec![ProxyUser {
+            id: 1,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::UserPass {
+                username: "u1".to_string(),
+                password: "p1".to_string(),
+            },
+        }];
+        let mieru_in = Arc::new(MieruInbound::new(
+            MieruInboundConfig {
+                transport: MieruTransport::Udp,
+                ..MieruInboundConfig::default()
+            },
+            &users,
+        ));
+        let (bound_addrs, mut _out_rx, mut guard) = mieru_in
+            .start_udp_only_listeners(IpAddr::V4(Ipv4Addr::LOCALHOST), &[0])
+            .await
+            .unwrap();
+        let live_port = bound_addrs[0].port();
+
+        let live_raw = RawOut {
+            name: "live-mieru-udp".to_string(),
+            out_type: "mieru".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: PortField::Single(live_port),
+            network: "udp".to_string(),
+            username: "u1".to_string(),
+            password: "p1".to_string(),
+            ..RawOut::default()
+        };
+        let live_out =
+            CompiledOutbound::build_with_dns(&live_raw, 1, &conf, Some(Arc::clone(&dns))).unwrap();
+        assert!(
+            probe_outbound_once(&live_out, &dns).await,
+            "live authenticated Mieru UDP endpoint must pass health check"
+        );
+
+        guard.shutdown().await;
+    }
 }

@@ -46,11 +46,12 @@ impl VmessOutboundConfig {
     }
 }
 
-/// Complete VMess AEAD outbound client ( TCP / UDP, `DeferredWriteStream`).
+/// Complete VMess AEAD outbound client (TCP / UDP / XUDP, `DeferredWriteStream`).
 pub struct VmessOutbound {
     config: VmessOutboundConfig,
     cmd_key: [u8; 16],
     alter_id: u16,
+    xudp: bool,
     lower: Option<Arc<dyn OutboundConnector>>,
 }
 
@@ -61,6 +62,7 @@ impl VmessOutbound {
             config,
             cmd_key,
             alter_id: 0,
+            xudp: false,
             lower: None,
         }
     }
@@ -71,6 +73,7 @@ impl VmessOutbound {
             config,
             cmd_key,
             alter_id: 0,
+            xudp: false,
             lower: Some(lower),
         }
     }
@@ -83,6 +86,16 @@ impl VmessOutbound {
     #[inline]
     pub fn alter_id(&self) -> u16 {
         self.alter_id
+    }
+
+    pub fn with_xudp(mut self, xudp: bool) -> Self {
+        self.xudp = xudp;
+        self
+    }
+
+    #[inline]
+    pub const fn xudp(&self) -> bool {
+        self.xudp
     }
 
     fn build_request_header(
@@ -149,6 +162,24 @@ impl VmessOutbound {
         let dgram = VmessUdpDatagram::new_client(deferred_transport, &req)?;
         Ok(Box::new(dgram))
     }
+
+    /// Performs a VMess AEAD Mux.Cool / XUDP (`Cmd = 0x03`, `v1.mux.cool:666`) multi-target UDP handshake,
+    /// coalescing the AEAD request header with the first outbound XUDP frame via [`DeferredWriteStream`].
+    pub async fn handshake_xudp_datagram(
+        &self,
+        transport: BoxStream,
+        initial_target: Option<TargetAddr>,
+    ) -> Result<BoxDatagram> {
+        let mux_target = TargetAddr::new("v1.mux.cool", 666);
+        let req = self.build_request_header(VmessCommand::Mux, &mux_target);
+        let wire_hdr = encode_aead_request_header(&self.cmd_key, &req, unix_timestamp_secs())?;
+        let deferred_transport = DeferredWriteStream::new(transport, wire_hdr.freeze());
+        let stream = VmessStream::new_client_from_parts(deferred_transport, &req)?;
+        Ok(Box::new(crate::protocol::vless::VlessXudpDatagram::new(
+            stream,
+            initial_target,
+        )))
+    }
 }
 
 impl OutboundConnector for VmessOutbound {
@@ -173,11 +204,16 @@ impl OutboundConnector for VmessOutbound {
     ) -> BoxFuture<'a, Result<BoxDatagram>> {
         Box::pin(async move {
             let transport = self.dial_transport(meta).await?;
-            let target = meta
-                .target
-                .clone()
-                .unwrap_or_else(|| TargetAddr::new("0.0.0.0", 0));
-            self.handshake_datagram(transport, &target).await
+            if self.xudp {
+                self.handshake_xudp_datagram(transport, meta.target.clone())
+                    .await
+            } else {
+                let target = meta
+                    .target
+                    .clone()
+                    .unwrap_or_else(|| TargetAddr::new("0.0.0.0", 0));
+                self.handshake_datagram(transport, &target).await
+            }
         })
     }
 }

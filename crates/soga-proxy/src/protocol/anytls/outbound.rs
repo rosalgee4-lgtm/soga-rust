@@ -6,12 +6,13 @@ use anyhow::{Result, anyhow, bail};
 use parking_lot::Mutex;
 use tokio::net::TcpStream;
 
+use crate::mux::uot::UOT_ATYP_IPV4;
 use crate::protocol::anytls::inbound::compute_auth_hash;
 use crate::protocol::anytls::padding::PaddingScheme;
 use crate::protocol::anytls::session::{
-    AnyTlsClientSession, MAX_SESSION_STREAMS, SplitUotDatagram, UOT_V2_MAGIC_DOMAIN,
+    AnyTlsClientSession, DEFAULT_SESSION_IDLE_TIMEOUT, MAX_SESSION_STREAMS, SplitUotDatagram,
+    UOT_V2_MAGIC_DOMAIN,
 };
-use crate::protocol::socks::addr::ATYP_IPV4;
 use crate::{
     BoxDatagram, BoxFuture, BoxStream, ConnectionMeta, OutboundConnector, TargetAddr,
 };
@@ -56,6 +57,7 @@ pub struct AnyTlsOutbound {
     lower: Option<Arc<dyn OutboundConnector>>,
     pool: Mutex<Vec<Arc<AnyTlsClientSession>>>,
     dial_lock: tokio::sync::Mutex<()>,
+    idle_session_timeout: Duration,
 }
 
 impl AnyTlsOutbound {
@@ -65,6 +67,11 @@ impl AnyTlsOutbound {
 
     pub fn with_transport(config: AnyTlsOutboundConfig, lower: Arc<dyn OutboundConnector>) -> Self {
         Self::build(config, Some(lower))
+    }
+
+    pub fn with_idle_session_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_session_timeout = timeout;
+        self
     }
 
     fn build(config: AnyTlsOutboundConfig, lower: Option<Arc<dyn OutboundConnector>>) -> Self {
@@ -80,6 +87,7 @@ impl AnyTlsOutbound {
             lower,
             pool: Mutex::new(Vec::new()),
             dial_lock: tokio::sync::Mutex::new(()),
+            idle_session_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
         }
     }
 
@@ -126,9 +134,16 @@ impl AnyTlsOutbound {
             return Ok(existing);
         }
 
+        let idle_timeout = self.idle_session_timeout;
         let sess = tokio::time::timeout(self.config.handshake_timeout, async {
             let conn = self.open_underlying_stream(fallback_target, meta).await?;
-            AnyTlsClientSession::connect(conn, self.auth_hash, Arc::clone(&self.padding)).await
+            AnyTlsClientSession::connect_with_idle_timeout(
+                conn,
+                self.auth_hash,
+                Arc::clone(&self.padding),
+                Some(idle_timeout),
+            )
+            .await
         })
         .await
         .map_err(|_| anyhow!("anytls outbound session handshake timed out"))??;
@@ -177,8 +192,8 @@ impl OutboundConnector for AnyTlsOutbound {
     ) -> BoxFuture<'a, Result<BoxDatagram>> {
         Box::pin(async move {
             let uot_target = TargetAddr::new(UOT_V2_MAGIC_DOMAIN, 0);
-            // UoT v2 non-connect multi-destination preface: `[isConnect=0x00, ATYP_IPV4=0x01, 0.0.0.0:0]`
-            let uot_v2_preface: [u8; 8] = [0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0];
+            // UoT v2 non-connect multi-destination preface using Sing `AddrParser` (`UOT_ATYP_IPV4 = 0x00`, `0.0.0.0:0`).
+            let uot_v2_preface: [u8; 8] = [0x00, UOT_ATYP_IPV4, 0, 0, 0, 0, 0, 0];
             let fallback_srv = self
                 .config
                 .server
@@ -194,16 +209,20 @@ impl OutboundConnector for AnyTlsOutbound {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use bytes::{BufMut, BytesMut};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::mux::uot::encode_uot_addr;
     use crate::protocol::anytls::inbound::{AnyTlsInbound, AnyTlsInboundConfig};
     use crate::protocol::anytls::padding::{DEFAULT_PADDING_SCHEME, PaddingScheme, PaddingSegment};
     use crate::user::{PanelCredential, ProxyUser};
-    use crate::{InboundOutcome, InboundProtocolHandler};
+    use crate::{AsyncDatagram, InboundOutcome, InboundProtocolHandler};
 
     #[test]
     fn test_anytls_padding_scheme_parse_and_shaping() {
@@ -363,7 +382,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_anytls_half_close_preserves_downlink_and_user_cancellation_closes_session() {
+    async fn test_anytls_uot_cancel_safety_under_select() {
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let dgram = SplitUotDatagram::new(Box::new(reader), None);
+
+        let target = TargetAddr::new("dns.quad9.net", 53);
+        let payload = b"anytls-uot-cancel-safe-datagram";
+        let mut wire = BytesMut::new();
+        encode_uot_addr(&target, &mut wire).unwrap();
+        assert_eq!(wire[0], 0x02, "AnyTLS UoT domain ATYP must be 0x02");
+        wire.put_u16(payload.len() as u16);
+        wire.put_slice(payload);
+
+        // Write past the 2-byte length header + 4 payload bytes, cancel `recv_from`, then write remainder!
+        let split_idx = 1 + 1 + "dns.quad9.net".len() + 2 + 2 + 4;
+        writer.write_all(&wire[..split_idx]).await.unwrap();
+        tokio::select! {
+            _ = dgram.recv_from() => panic!("must not finish on truncated UoT payload"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        writer.write_all(&wire[split_idx..]).await.unwrap();
+
+        let (got, got_target) = dgram.recv_from().await.unwrap();
+        assert_eq!(got_target, target);
+        assert_eq!(&got[..], payload);
+    }
+
+    #[tokio::test]
+    async fn test_anytls_fin_releases_slot_peer_fin_aborts_write_and_user_cancel_closes_session() {
         let user77 = ProxyUser {
             id: 77,
             speed_limit_bps: 0,
@@ -395,40 +441,60 @@ mod tests {
                 _ => panic!("expected MultiplexedSessions"),
             };
 
-            // Stream 1: Client half-closes write (`CMD_FIN`), Server reads to EOF, then writes response!
+            // 1. (#35) Open 135 sequential streams (> MAX_SESSION_STREAMS = 128) where the SERVER
+            //    initiates `shutdown()` (simulating target website sending EOF first) while keeping
+            //    the server `BoxStream` alive briefly: `poll_shutdown` must immediately release the
+            //    stream slot and close `data_tx` so >128 sequential streams succeed on ONE session!
+            let mut held_closed_streams = Vec::new();
+            for i in 0..135usize {
+                match sessions_rx.recv().await.unwrap() {
+                    InboundOutcome::Stream { mut stream, meta } => {
+                        assert_eq!(meta.user_id, Some(77));
+                        let mut ping = [0u8; 2];
+                        stream.read_exact(&mut ping).await.unwrap();
+                        assert_eq!(&ping, b"HI");
+                        stream.write_all(format!("EOF-{i:03}").as_bytes()).await.unwrap();
+                        stream.shutdown().await.unwrap();
+                        // Read half must also return clean EOF once `poll_shutdown` sent `CMD_FIN`!
+                        let mut probe = [0u8; 4];
+                        assert_eq!(stream.read(&mut probe).await.unwrap(), 0);
+                        held_closed_streams.push(stream);
+                    }
+                    _ => panic!("expected Stream {i}"),
+                }
+            }
+            drop(held_closed_streams);
+
+            // 2. (#36) Client cancels download (`CMD_FIN`) -> server `poll_write` immediately returns `BrokenPipe`!
             match sessions_rx.recv().await.unwrap() {
-                InboundOutcome::Stream { mut stream, meta } => {
-                    assert_eq!(meta.user_id, Some(77));
+                InboundOutcome::Stream { mut stream, .. } => {
                     let mut req = Vec::new();
                     stream.read_to_end(&mut req).await.unwrap();
-                    assert_eq!(&req, b"half-close-request");
-                    stream
-                        .write_all(b"half-close-response-after-client-fin")
-                        .await
-                        .unwrap();
-                    stream.shutdown().await.unwrap();
+                    assert_eq!(&req, b"cancel-me");
+                    let err = stream.write(b"wasted-download-chunk").await.unwrap_err();
+                    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
                 }
-                _ => panic!("expected Stream 1"),
+                _ => panic!("expected cancel test stream"),
             }
 
-            // Stream 2: Long-lived stream kept open while user 77 is deleted via `update_users(&[])`
+            // 3. Long-lived stream kept open while user 77 is deleted via `update_users(&[])`
             match sessions_rx.recv().await.unwrap() {
                 InboundOutcome::Stream { mut stream, .. } => {
                     let mut ping = [0u8; 4];
                     stream.read_exact(&mut ping).await.unwrap();
                     assert_eq!(&ping, b"LIVE");
                     stream.write_all(b"OK!!").await.unwrap();
-                    // Hold stream until per-user cancellation tears down the outer session!
                     let mut tail = Vec::new();
                     let _ = stream.read_to_end(&mut tail).await;
                 }
-                _ => panic!("expected Stream 2"),
+                _ => panic!("expected user-cancel stream"),
             }
         });
 
         let outbound = AnyTlsOutbound::new(AnyTlsOutboundConfig {
             server: Some(TargetAddr::from(listen_addr)),
             password: "anytls-pw-v1".to_string(),
+            max_idle_sessions: 1,
             ..Default::default()
         });
         let cmeta = ConnectionMeta::new(
@@ -436,21 +502,33 @@ mod tests {
             "tcp",
         );
 
-        // 1. Half-close test: client shuts down write half BEFORE reading server response!
-        {
-            let mut s1 = outbound
-                .connect_stream(&TargetAddr::new("halfclose.anytls.test", 443), &cmeta)
+        // 1. Run 135 sequential server-EOF streams on the SAME single pooled AnyTLS session!
+        let mut held_client_streams = Vec::new();
+        for i in 0..135usize {
+            let mut s = outbound
+                .connect_stream(&TargetAddr::new("eof.anytls.test", 443), &cmeta)
                 .await
                 .unwrap();
-            s1.write_all(b"half-close-request").await.unwrap();
-            s1.shutdown().await.unwrap();
-
+            s.write_all(b"HI").await.unwrap();
             let mut resp = Vec::new();
-            s1.read_to_end(&mut resp).await.unwrap();
-            assert_eq!(&resp, b"half-close-response-after-client-fin");
+            s.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, format!("EOF-{i:03}").into_bytes());
+            // Note: client does NOT even drop `s` yet — server already freed its slot on `poll_shutdown`!
+            held_client_streams.push(s);
+        }
+        drop(held_client_streams);
+
+        // 2. Client cancels stream via `shutdown()` (`CMD_FIN`)
+        {
+            let mut s_cancel = outbound
+                .connect_stream(&TargetAddr::new("cancel-dl.anytls.test", 443), &cmeta)
+                .await
+                .unwrap();
+            s_cancel.write_all(b"cancel-me").await.unwrap();
+            s_cancel.shutdown().await.unwrap();
         }
 
-        // 2. Per-user cancellation test: deleting user 77 immediately closes active AnyTLS session!
+        // 3. Per-user cancellation test: deleting user 77 immediately closes active AnyTLS session!
         let mut s2 = outbound
             .connect_stream(&TargetAddr::new("cancel.anytls.test", 443), &cmeta)
             .await
@@ -460,7 +538,6 @@ mod tests {
         s2.read_exact(&mut ack).await.unwrap();
         assert_eq!(&ack, b"OK!!");
 
-        // Delete user 77 via update_users -> must cancel user_cancel_token(77) and tear down session!
         inbound.update_users(&[]);
 
         let mut buf = [0u8; 16];
@@ -471,5 +548,108 @@ mod tests {
         assert_eq!(closed_n, 0);
 
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_anytls_outbound_overflow_and_idle_sessions_close_without_leak() {
+        let users = vec![ProxyUser {
+            id: 88,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("overflow-pw".to_string()),
+        }];
+        let inbound = Arc::new(AnyTlsInbound::new(AnyTlsInboundConfig::default(), &users));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let closed_conns = Arc::new(AtomicUsize::new(0));
+
+        let accepted_srv = Arc::clone(&accepted_conns);
+        let closed_srv = Arc::clone(&closed_conns);
+        let inbound_srv = Arc::clone(&inbound);
+        let accept_loop = tokio::spawn(async move {
+            loop {
+                let Ok((sock, peer)) = listener.accept().await else {
+                    break;
+                };
+                accepted_srv.fetch_add(1, Ordering::AcqRel);
+                let closed_c = Arc::clone(&closed_srv);
+                let in_c = Arc::clone(&inbound_srv);
+                tokio::spawn(async move {
+                    if let Ok(InboundOutcome::MultiplexedSessions { mut sessions }) =
+                        in_c.handle_stream(Box::new(sock), ConnectionMeta::new(peer, "tcp")).await
+                    {
+                        while let Some(outcome) = sessions.recv().await {
+                            if let InboundOutcome::Stream { mut stream, .. } = outcome {
+                                tokio::spawn(async move {
+                                    let mut b = [0u8; 64];
+                                    loop {
+                                        match stream.read(&mut b).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                if stream.write_all(&b[..n]).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    // `sessions.recv()` returns `None` only when the outer AnyTLS TCP connection closes!
+                    closed_c.fetch_add(1, Ordering::AcqRel);
+                });
+            }
+        });
+
+        // Pool caps at `max_idle_sessions = 1`, `max_streams_per_session = 2` (capacity = 2 streams);
+        // opening 4 concurrent streams forces 2 unpooled overflow TCP connections!
+        let outbound = AnyTlsOutbound::new(AnyTlsOutboundConfig {
+            server: Some(TargetAddr::from(listen_addr)),
+            password: "overflow-pw".to_string(),
+            max_streams_per_session: 2,
+            max_idle_sessions: 1,
+            ..Default::default()
+        })
+        .with_idle_session_timeout(Duration::from_millis(80));
+
+        let cmeta = ConnectionMeta::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54000),
+            "tcp",
+        );
+
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            let mut s = outbound
+                .connect_stream(&TargetAddr::new("overflow.anytls.test", 443), &cmeta)
+                .await
+                .unwrap();
+            s.write_all(b"PING").await.unwrap();
+            let mut r = [0u8; 4];
+            s.read_exact(&mut r).await.unwrap();
+            assert_eq!(&r, b"PING");
+            streams.push(s);
+        }
+        // 1 pooled connection (2 streams) + 2 overflow connections (1 stream each) = 3 outer TCP connections!
+        assert_eq!(accepted_conns.load(Ordering::Acquire), 3);
+
+        // Drop all 4 streams: the 2 unpooled overflow connections must close IMMEDIATELY (< 50ms, before 80ms idle timer),
+        // and the 1 pooled connection must ALSO close after the 80ms idle timeout!
+        drop(streams);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while closed_conns.load(Ordering::Acquire) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both unpooled overflow AnyTLS sessions and idle pooled sessions must close cleanly");
+
+        assert_eq!(closed_conns.load(Ordering::Acquire), 3);
+        accept_loop.abort();
     }
 }

@@ -497,5 +497,21 @@ mod tests {
         let (primary, legacy) = acme_account_paths(dir);
         assert_eq!(primary, dir.join("acme_account.json"));
         assert_eq!(legacy, dir.join("account_credentials.json"));
+
+        // Verify IDN domain normalized by `normalize_acme_domains` produces the exact same disk stem
+        // as `sanitize_domain_filename` on raw Unicode input.
+        let norm = normalize_acme_domains(&["中文.com".to_owned()], false).unwrap();
+        assert_eq!(norm, vec!["xn--fiq228c.com"]);
+        assert_eq!(
+            sanitize_domain_filename(&norm[0]),
+            sanitize_domain_filename("中文.com")
+        );
+
+        let norm_wc = normalize_acme_domains(&["*.中文.com".to_owned()], true).unwrap();
+        assert_eq!(norm_wc, vec!["*.xn--fiq228c.com"]);
+        assert_eq!(
+            sanitize_domain_filename(&norm_wc[0]),
+            sanitize_domain_filename("*.中文.com")
+        );
     }
 }

@@ -1287,4 +1287,362 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn test_vless_encryption_plus_vision_tls13_direct_splice_bidirectional_128kib() {
+        use std::io;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+        use parking_lot::Mutex;
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct WireTapStream<S> {
+            inner: S,
+            written_bytes: Arc<AtomicUsize>,
+            capture_active: Arc<AtomicBool>,
+            captured_prefix: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl<S: AsyncRead + Unpin> AsyncRead for WireTapStream<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl<S: AsyncWrite + Unpin> AsyncWrite for WireTapStream<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                match Pin::new(&mut self.inner).poll_write(cx, buf) {
+                    Poll::Ready(Ok(n)) => {
+                        self.written_bytes.fetch_add(n, Ordering::SeqCst);
+                        if self.capture_active.load(Ordering::SeqCst) {
+                            let mut cap = self.captured_prefix.lock();
+                            if cap.len() < 16 {
+                                let take = (16 - cap.len()).min(n);
+                                cap.extend_from_slice(&buf[..take]);
+                            }
+                        }
+                        Poll::Ready(Ok(n))
+                    }
+                    other => other,
+                }
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let seed = [0x6Bu8; 64];
+        let kp = HybridKeyPair::from_seed_64(&seed);
+        let seed_b64 = URL_SAFE_NO_PAD.encode(seed);
+        let ek_b64 = URL_SAFE_NO_PAD.encode(kp.mlkem_public_key_bytes());
+        let uuid_str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let uuid_bytes = *Uuid::parse_str(uuid_str).unwrap().as_bytes();
+
+        for (xor_mode, srv_ttl, rtt_mode) in [
+            ("native", "600s", "0rtt"),
+            ("xorpub", "0s", "1rtt"),
+            ("random", "600s", "0rtt"),
+        ] {
+            let dec_str =
+                format!("mlkem768x25519plus.{xor_mode}.{srv_ttl}.100-111-222.75-0-0.{seed_b64}");
+            let enc_str =
+                format!("mlkem768x25519plus.{xor_mode}.{rtt_mode}.100-111-222.75-0-0.{ek_b64}");
+
+            let inbound = Arc::new(
+                VlessInbound::from_decryption_str(None, &dec_str, &[vless_user(199, uuid_str)])
+                    .unwrap()
+                    .with_flow(VLESS_FLOW_VISION)
+                    .unwrap(),
+            );
+            let enc_cfg = VlessClientEncryptionConfig::parse(&enc_str)
+                .unwrap()
+                .unwrap();
+            let outbound = Arc::new(
+                VlessOutbound::new(VlessOutboundConfig {
+                    server_addr: TargetAddr::new("127.0.0.1", 8443),
+                    uuid: uuid_bytes,
+                    flow: Some(VLESS_FLOW_VISION.to_string()),
+                    encryption: Some(enc_cfg),
+                })
+                .unwrap(),
+            );
+
+            let attempts = if rtt_mode == "0rtt" { 2 } else { 1 };
+            for attempt in 0..attempts {
+                if rtt_mode == "0rtt" && attempt == 1 {
+                    assert!(outbound.has_cached_0rtt_ticket());
+                }
+
+                let (c_raw, s_raw) = tokio::io::duplex(256 * 1024);
+                let c2s_wire_bytes = Arc::new(AtomicUsize::new(0));
+                let s2c_wire_bytes = Arc::new(AtomicUsize::new(0));
+                let c2s_cap_on = Arc::new(AtomicBool::new(false));
+                let s2c_cap_on = Arc::new(AtomicBool::new(false));
+                let c2s_cap_buf = Arc::new(Mutex::new(Vec::new()));
+                let s2c_cap_buf = Arc::new(Mutex::new(Vec::new()));
+
+                let c_tap = WireTapStream {
+                    inner: c_raw,
+                    written_bytes: Arc::clone(&c2s_wire_bytes),
+                    capture_active: Arc::clone(&c2s_cap_on),
+                    captured_prefix: Arc::clone(&c2s_cap_buf),
+                };
+                let s_tap = WireTapStream {
+                    inner: s_raw,
+                    written_bytes: Arc::clone(&s2c_wire_bytes),
+                    capture_active: Arc::clone(&s2c_cap_on),
+                    captured_prefix: Arc::clone(&s2c_cap_buf),
+                };
+
+                let ch = build_synthetic_tls13_client_hello();
+                let sh = build_synthetic_tls13_server_hello();
+                let ccs = vec![0x14u8, 0x03, 0x03, 0x00, 0x01, 0x01];
+                let mut srv_hs_flight = sh.clone();
+                srv_hs_flight.extend_from_slice(&ccs);
+                srv_hs_flight.extend_from_slice(&wrap_tls13_app_data(&vec![0xD1u8; 9_000]));
+
+                let mut cli_fin_flight = ccs.clone();
+                cli_fin_flight.extend_from_slice(&wrap_tls13_app_data(b"client-tls13-finished"));
+
+                // Build 16 TLS 1.3 ApplicationData records (16 * (5 + 8192) = 131,152 bytes) in each direction!
+                let mut direct_c2s = Vec::with_capacity(16 * (5 + 8192));
+                let mut direct_s2c = Vec::with_capacity(16 * (5 + 8192));
+                for idx in 0..16u8 {
+                    let p_c: Vec<u8> = (0..8192)
+                        .map(|i| ((i * 31 + usize::from(idx)) & 0xFF) as u8)
+                        .collect();
+                    let p_s: Vec<u8> = (0..8192)
+                        .map(|i| ((i * 59 + usize::from(idx) + 7) & 0xFF) as u8)
+                        .collect();
+                    direct_c2s.extend_from_slice(&wrap_tls13_app_data(&p_c));
+                    direct_s2c.extend_from_slice(&wrap_tls13_app_data(&p_s));
+                }
+                let expected_direct_len = direct_c2s.len();
+                assert_eq!(expected_direct_len, 131_152);
+
+                let target = TargetAddr::new("tls13.vlessenc.example", 443);
+                let ch_srv = ch.clone();
+                let sf_cli = srv_hs_flight.clone();
+                let cf_srv = cli_fin_flight.clone();
+                let c2s_expected = direct_c2s.clone();
+                let s2c_expected = direct_s2c.clone();
+                let s2c_wire_c = Arc::clone(&s2c_wire_bytes);
+                let s2c_cap_on_c = Arc::clone(&s2c_cap_on);
+                let c2s_wire_c = Arc::clone(&c2s_wire_bytes);
+                let c2s_cap_on_c = Arc::clone(&c2s_cap_on);
+                let inbound_srv = Arc::clone(&inbound);
+                let outbound_cli = Arc::clone(&outbound);
+
+                let srv_fut = async move {
+                    let meta = ConnectionMeta::new(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 19, 0, 1)), 45000 + attempt),
+                        "tcp",
+                    );
+                    let InboundOutcome::Stream { mut stream, meta } = inbound_srv
+                        .handle_stream(Box::new(s_tap), meta)
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected VLESS Encryption + Vision Stream");
+                    };
+                    assert_eq!(meta.user_id, Some(199));
+
+                    let mut got_ch = vec![0u8; ch_srv.len()];
+                    stream.read_exact(&mut got_ch).await.unwrap();
+                    assert_eq!(got_ch, ch_srv);
+
+                    // Emits VISION_CMD_DIRECT (0x02) on server downlink -> switches VlessEncryptedStream to direct_write!
+                    stream.write_all(&srv_hs_flight).await.unwrap();
+                    stream.flush().await.unwrap();
+                    let s2c_before = s2c_wire_c.load(Ordering::SeqCst);
+                    s2c_cap_on_c.store(true, Ordering::SeqCst);
+
+                    // Reads client VISION_CMD_DIRECT (0x02) -> switches VlessEncryptedStream to direct_read!
+                    let mut got_cf = vec![0u8; cf_srv.len()];
+                    stream.read_exact(&mut got_cf).await.unwrap();
+                    assert_eq!(got_cf, cf_srv);
+
+                    // Bidirectional 128+ KiB transfer in direct mode (also exercise split 3-byte TLS header write!)
+                    let (mut sr, mut sw) = tokio::io::split(stream);
+                    let mut got_direct_c2s = vec![0u8; c2s_expected.len()];
+                    let (_, ()) = tokio::join!(
+                        async { sr.read_exact(&mut got_direct_c2s).await.unwrap() },
+                        async {
+                            sw.write_all(&direct_s2c[..3]).await.unwrap();
+                            sw.flush().await.unwrap();
+                            sw.write_all(&direct_s2c[3..4099]).await.unwrap();
+                            sw.write_all(&direct_s2c[4099..]).await.unwrap();
+                            sw.flush().await.unwrap();
+                        }
+                    );
+                    assert_eq!(got_direct_c2s, c2s_expected);
+                    let s2c_after = s2c_wire_c.load(Ordering::SeqCst);
+                    assert_eq!(
+                        s2c_after - s2c_before,
+                        expected_direct_len,
+                        "downlink direct mode ({xor_mode}, attempt {attempt}) must emit zero AEAD framing/tag overhead"
+                    );
+                };
+
+                let cli_fut = async move {
+                    let mut stream = outbound_cli
+                        .handshake_stream(Box::new(c_tap), &target)
+                        .await
+                        .unwrap();
+
+                    stream.write_all(&ch).await.unwrap();
+                    stream.flush().await.unwrap();
+
+                    let mut got_sf = vec![0u8; sf_cli.len()];
+                    stream.read_exact(&mut got_sf).await.unwrap();
+                    assert_eq!(got_sf, sf_cli);
+
+                    // Emits VISION_CMD_DIRECT (0x02) on client uplink -> switches VlessEncryptedStream to direct_write!
+                    stream.write_all(&cli_fin_flight).await.unwrap();
+                    stream.flush().await.unwrap();
+                    let c2s_before = c2s_wire_c.load(Ordering::SeqCst);
+                    c2s_cap_on_c.store(true, Ordering::SeqCst);
+
+                    let (mut cr, mut cw) = tokio::io::split(stream);
+                    let mut got_direct_s2c = vec![0u8; s2c_expected.len()];
+                    let ((), _) = tokio::join!(
+                        async {
+                            cw.write_all(&direct_c2s[..2]).await.unwrap();
+                            cw.write_all(&direct_c2s[2..8197]).await.unwrap();
+                            cw.write_all(&direct_c2s[8197..]).await.unwrap();
+                            cw.flush().await.unwrap();
+                        },
+                        async { cr.read_exact(&mut got_direct_s2c).await.unwrap() }
+                    );
+                    assert_eq!(got_direct_s2c, s2c_expected);
+                    let c2s_after = c2s_wire_c.load(Ordering::SeqCst);
+                    assert_eq!(
+                        c2s_after - c2s_before,
+                        expected_direct_len,
+                        "uplink direct mode ({xor_mode}, attempt {attempt}) must emit zero AEAD framing/tag overhead"
+                    );
+                };
+
+                tokio::join!(srv_fut, cli_fut);
+
+                let c2s_sample = c2s_cap_buf.lock().clone();
+                let s2c_sample = s2c_cap_buf.lock().clone();
+                if xor_mode == "random" {
+                    assert_ne!(
+                        &c2s_sample[..3],
+                        &[0x17, 0x03, 0x03],
+                        "random xor_mode must mask 5B inner TLS record header on wire"
+                    );
+                    assert_ne!(
+                        &s2c_sample[..3],
+                        &[0x17, 0x03, 0x03],
+                        "random xor_mode must mask downlink 5B inner TLS record header on wire"
+                    );
+                } else {
+                    assert_eq!(&c2s_sample[..3], &[0x17, 0x03, 0x03]);
+                    assert_eq!(&s2c_sample[..3], &[0x17, 0x03, 0x03]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vless_udp_and_xudp_datagram_select_cancel_safety() {
+        use crate::AsyncDatagram;
+
+        // 1. `VlessUdpDatagram` 1-byte drip with repeated `tokio::select!` cancellation
+        {
+            let target = TargetAddr::new("1.1.1.1", 53);
+            let (enc_client, mut enc_tap) = tokio::io::duplex(4096);
+            let sender = VlessUdpDatagram::new_server(enc_client, target.clone());
+            sender.send_to(b"first-vless-udp", &target).await.unwrap();
+            sender
+                .send_to(b"second-vless-udp-packet", &target)
+                .await
+                .unwrap();
+            drop(sender);
+            let mut raw_wire = Vec::new();
+            enc_tap.read_to_end(&mut raw_wire).await.unwrap();
+
+            let (mut drip_w, drip_r) = tokio::io::duplex(4096);
+            let receiver = VlessUdpDatagram::new_client(drip_r, target.clone());
+
+            let mut received = Vec::new();
+            for &byte in &raw_wire {
+                // Cancel `recv_from()` before feeding next byte whenever no full frame is buffered yet
+                tokio::select! {
+                    biased;
+                    res = receiver.recv_from() => {
+                        let (pkt, addr) = res.unwrap();
+                        assert_eq!(addr, target);
+                        received.push(pkt);
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                drip_w.write_all(&[byte]).await.unwrap();
+            }
+            while received.len() < 2 {
+                let (pkt, addr) = receiver.recv_from().await.unwrap();
+                assert_eq!(addr, target);
+                received.push(pkt);
+            }
+            assert_eq!(&received[0][..], b"first-vless-udp");
+            assert_eq!(&received[1][..], b"second-vless-udp-packet");
+        }
+
+        // 2. `VlessXudpDatagram` 1-byte drip with repeated `tokio::select!` cancellation across multi-target frames
+        {
+            let dst1 = TargetAddr::new("8.8.8.8", 53);
+            let dst2 = TargetAddr::new("dns.quad9.net", 853);
+            let (enc_io, mut enc_tap) = tokio::io::duplex(4096);
+            let xudp_sender = VlessXudpDatagram::new(enc_io, None);
+            xudp_sender.send_to(b"xudp-alpha", &dst1).await.unwrap();
+            xudp_sender
+                .send_to(b"xudp-bravo-payload", &dst2)
+                .await
+                .unwrap();
+            drop(xudp_sender);
+            let mut raw_wire = Vec::new();
+            enc_tap.read_to_end(&mut raw_wire).await.unwrap();
+
+            let (mut drip_w, drip_r) = tokio::io::duplex(4096);
+            let xudp_receiver = VlessXudpDatagram::new(drip_r, None);
+            let mut received = Vec::new();
+            for &byte in &raw_wire {
+                tokio::select! {
+                    biased;
+                    res = xudp_receiver.recv_from() => {
+                        received.push(res.unwrap());
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                drip_w.write_all(&[byte]).await.unwrap();
+            }
+            while received.len() < 2 {
+                received.push(xudp_receiver.recv_from().await.unwrap());
+            }
+            assert_eq!(received[0].1, dst1);
+            assert_eq!(&received[0].0[..], b"xudp-alpha");
+            assert_eq!(received[1].1, dst2);
+            assert_eq!(&received[1].0[..], b"xudp-bravo-payload");
+        }
+    }
 }

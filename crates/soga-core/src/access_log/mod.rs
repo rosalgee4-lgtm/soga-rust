@@ -1,15 +1,15 @@
 use std::net::IpAddr;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use soga_config::Conf;
-use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 pub mod local;
 pub mod sink;
@@ -87,11 +87,11 @@ impl AccessLogRecord {
 pub struct AccessLogHub {
     conf: ArcSwap<Conf>,
     local_sink: ArcSwap<Option<Arc<dyn AccessLogSink>>>,
-    soga_panel_svc: Option<Arc<SogaPanelService>>,
+    soga_panel_svc: ArcSwapOption<SogaPanelService>,
     active_conns: Mutex<Vec<Arc<AccessLogConn>>>,
-    flush_notify: Notify,
     cancel: CancellationToken,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    panel_worker: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
+    weak_self: OnceLock<Weak<Self>>,
 }
 
 impl AccessLogHub {
@@ -99,48 +99,92 @@ impl AccessLogHub {
         conf: Arc<Conf>,
         soga_panel_svc: Option<Arc<SogaPanelService>>,
     ) -> Result<Arc<Self>> {
+        let has_panel = soga_panel_svc.is_some();
         let sink = local::build_local_sink(&conf.access_log).await?;
         let cancel = CancellationToken::new();
         let hub = Arc::new(Self {
             conf: ArcSwap::new(conf),
             local_sink: ArcSwap::from_pointee(sink),
-            soga_panel_svc,
+            soga_panel_svc: ArcSwapOption::from(soga_panel_svc),
             active_conns: Mutex::new(Vec::new()),
-            flush_notify: Notify::new(),
-            cancel: cancel.clone(),
-            worker: Mutex::new(None),
+            cancel,
+            panel_worker: Mutex::new(None),
+            weak_self: OnceLock::new(),
         });
+        let _ = hub.weak_self.set(Arc::downgrade(&hub));
 
-        if hub.soga_panel_svc.is_some() {
-            let weak_hub: Weak<Self> = Arc::downgrade(&hub);
-            let handle = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(ACCESS_LOG_PANEL_FLUSH_INTERVAL);
-                ticker.tick().await;
-
-                loop {
-                    let Some(strong) = weak_hub.upgrade() else {
-                        break;
-                    };
-                    let is_shutdown = tokio::select! {
-                        _ = cancel.cancelled() => true,
-                        _ = strong.flush_notify.notified() => false,
-                        _ = ticker.tick() => false,
-                    };
-                    strong.flush_panel_snapshot(is_shutdown).await;
-                    if is_shutdown {
-                        break;
-                    }
-                }
-            });
-            *hub.worker.lock() = Some(handle);
+        if has_panel {
+            hub.ensure_panel_worker();
         }
 
         Ok(hub)
     }
 
+    fn ensure_panel_worker(&self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let mut guard = self.panel_worker.lock();
+        if guard.is_some() {
+            return;
+        }
+        let Some(weak_hub) = self.weak_self.get().cloned() else {
+            return;
+        };
+        let worker_cancel = self.cancel.child_token();
+        let worker_cancel_loop = worker_cancel.clone();
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(ACCESS_LOG_PANEL_FLUSH_INTERVAL);
+            ticker.tick().await;
+
+            loop {
+                let is_shutdown = tokio::select! {
+                    _ = worker_cancel_loop.cancelled() => true,
+                    _ = ticker.tick() => false,
+                };
+                let Some(strong) = weak_hub.upgrade() else {
+                    break;
+                };
+                strong.flush_panel_snapshot(is_shutdown).await;
+                if is_shutdown {
+                    break;
+                }
+            }
+        });
+        *guard = Some((worker_cancel, handle));
+    }
+
+    /// Dynamically attaches, replaces, or detaches the remote [`SogaPanelService`] during `SIGUSR1` hot reload.
+    pub async fn set_soga_panel_service(&self, svc: Option<Arc<SogaPanelService>>) {
+        match svc {
+            Some(panel_svc) => {
+                self.soga_panel_svc.store(Some(panel_svc));
+                self.ensure_panel_worker();
+            }
+            None => {
+                let old_worker = self.panel_worker.lock().take();
+                if let Some((w_cancel, handle)) = old_worker {
+                    w_cancel.cancel();
+                    let _ = handle.await;
+                }
+                self.soga_panel_svc.store(None);
+                self.active_conns.lock().clear();
+            }
+        }
+    }
+
+    /// Pre-validates `new_conf.access_log` before `Services::reload` mutates any subsystem.
+    pub fn validate_reload_conf(&self, new_conf: &Conf) -> Result<()> {
+        let prev_conf = self.conf.load_full();
+        if prev_conf.access_log != new_conf.access_log && new_conf.access_log.enable {
+            local::validate_local_sink_conf(&new_conf.access_log)?;
+        }
+        Ok(())
+    }
+
     pub async fn update_conf(&self, conf: Arc<Conf>) -> Result<()> {
         let prev_conf = self.conf.load_full();
-        if let Some(ref panel_svc) = self.soga_panel_svc {
+        if let Some(panel_svc) = self.soga_panel_svc.load_full() {
             panel_svc.update_conf(Arc::clone(&conf));
         }
 
@@ -165,19 +209,13 @@ impl AccessLogHub {
     #[inline]
     pub fn is_remote_enabled(&self) -> bool {
         self.soga_panel_svc
+            .load()
             .as_ref()
             .is_some_and(|svc| svc.is_access_log_enabled())
     }
 
     fn push_active_conn(&self, conn: Arc<AccessLogConn>) {
-        let should_notify = {
-            let mut guard = self.active_conns.lock();
-            guard.push(conn);
-            guard.len() >= SOGA_PANEL_MAX_BATCH_SIZE
-        };
-        if should_notify {
-            self.flush_notify.notify_one();
-        }
+        self.active_conns.lock().push(conn);
     }
 
     /// Opens a live connection access-log session ( ->):
@@ -271,7 +309,7 @@ impl AccessLogHub {
     ///   while emitting still-open connections (`closed_at_ms == 0`) with `is_closed = false` (`event_time_ms = now_ms`)
     ///   and retaining them in `active_conns` for subsequent 30-second delta windows.
     pub async fn flush_panel_snapshot(&self, force_close_all: bool) {
-        let Some(ref panel_svc) = self.soga_panel_svc else {
+        let Some(panel_svc) = self.soga_panel_svc.load_full() else {
             self.active_conns.lock().clear();
             return;
         };
@@ -332,8 +370,11 @@ impl AccessLogHub {
             }
         }
 
-        if panel_svc.is_access_log_enabled() && !items.is_empty() {
-            let _ = panel_svc.submit_access_log_items(&items).await;
+        if panel_svc.is_access_log_enabled()
+            && !items.is_empty()
+            && let Err(e) = panel_svc.submit_access_log_items(&items).await
+        {
+            warn!("submit access log to soga_panel failed: {e:#}");
         }
     }
 
@@ -343,15 +384,16 @@ impl AccessLogHub {
             local.flush().await;
         }
         self.flush_panel_snapshot(false).await;
-        if let Some(ref remote) = self.soga_panel_svc {
+        if let Some(remote) = self.soga_panel_svc.load_full() {
             remote.flush_access_logs().await;
         }
     }
 
     pub async fn shutdown(&self) {
         self.cancel.cancel();
-        let handle = self.worker.lock().take();
-        if let Some(h) = handle {
+        let worker = self.panel_worker.lock().take();
+        if let Some((w_cancel, h)) = worker {
+            w_cancel.cancel();
             let _ = h.await;
         }
         self.flush_panel_snapshot(true).await;
@@ -359,7 +401,7 @@ impl AccessLogHub {
         if let Some(ref local) = *local_opt {
             local.shutdown().await;
         }
-        if let Some(ref remote) = self.soga_panel_svc {
+        if let Some(remote) = self.soga_panel_svc.load_full() {
             remote.flush_access_logs().await;
         }
     }
@@ -368,7 +410,8 @@ impl AccessLogHub {
 impl Drop for AccessLogHub {
     fn drop(&mut self) {
         self.cancel.cancel();
-        if let Some(h) = self.worker.get_mut().take() {
+        if let Some((w_cancel, h)) = self.panel_worker.get_mut().take() {
+            w_cancel.cancel();
             h.abort();
         }
     }
@@ -691,5 +734,76 @@ mod tests {
         assert!(reqs[2].contains(r#""host":"openai.com""#));
         assert!(reqs[2].contains(r#""host":"dns.google""#));
         assert!(!reqs[2].contains(r#""timestamp":"#));
+    }
+
+    #[tokio::test]
+    async fn test_push_active_conn_above_5000_does_not_trigger_immediate_http_storm() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let submit_posts = Arc::new(AtomicUsize::new(0));
+        let submit_posts_srv = Arc::clone(&submit_posts);
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = Arc::clone(&submit_posts_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let body = if head.starts_with("GET /soga/getConfig") {
+                        r#"{"success":true,"data":{"access_log_enable":true}}"#
+                    } else {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        r#"{"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let conf_str = format!(
+            "node_id=1\nwebapi_url=https://site.test/\nsoga_panel_url=http://{addr}\nsoga_panel_key=k"
+        );
+        let conf = Arc::new(load_with_env(&CliArgs::default(), Some(&conf_str), &[]).unwrap());
+        let panel_svc = SogaPanelService::new(Arc::clone(&conf)).unwrap();
+        assert!(panel_svc.poll_config_once().await.unwrap());
+
+        let hub = AccessLogHub::new(conf, Some(panel_svc)).await.unwrap();
+        let mut guards = Vec::with_capacity(SOGA_PANEL_MAX_BATCH_SIZE + 50);
+        for i in 0..(SOGA_PANEL_MAX_BATCH_SIZE + 50) {
+            let g = hub
+                .open_tcp_session(
+                    1,
+                    (i as u32) + 1,
+                    "198.51.100.1".parse().unwrap(),
+                    "example.com",
+                    None,
+                    443,
+                )
+                .unwrap();
+            guards.push(g);
+        }
+
+        // Wait 80ms (< 30s periodic interval): ZERO submitAccessLog POSTs must have fired!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            submit_posts.load(Ordering::SeqCst),
+            0,
+            ">= 5000 active connections must not trigger per-connection immediate HTTP POST storms"
+        );
+
+        drop(guards);
+        hub.shutdown().await;
+        srv_task.abort();
     }
 }

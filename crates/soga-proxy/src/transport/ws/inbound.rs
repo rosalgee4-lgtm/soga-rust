@@ -88,14 +88,25 @@ impl InboundTransportLayer for WsInbound {
             let raw_uri = req.path.ok_or_else(|| anyhow!("missing WebSocket request URI"))?;
             let (req_path, req_query) = raw_uri.split_once('?').unwrap_or((raw_uri, ""));
 
-            if !self.config.path.is_empty() && self.config.path != "/" {
-                let expected = self.config.path.split('?').next().unwrap_or(&self.config.path);
-                if req_path != expected {
-                    bail!(
-                        "WebSocket path mismatch: expected '{}', got '{}'",
-                        expected,
-                        req_path
-                    );
+            let cfg_path_trimmed = self.config.path.trim();
+            if !cfg_path_trimmed.is_empty() && cfg_path_trimmed != "/" {
+                let raw_expected = cfg_path_trimmed
+                    .split('?')
+                    .next()
+                    .unwrap_or(cfg_path_trimmed);
+                if !raw_expected.is_empty() && raw_expected != "/" {
+                    let expected = if raw_expected.starts_with('/') {
+                        std::borrow::Cow::Borrowed(raw_expected)
+                    } else {
+                        std::borrow::Cow::Owned(format!("/{raw_expected}"))
+                    };
+                    if req_path != expected.as_ref() {
+                        bail!(
+                            "WebSocket path mismatch: expected '{}', got '{}'",
+                            expected,
+                            req_path
+                        );
+                    }
                 }
             }
 

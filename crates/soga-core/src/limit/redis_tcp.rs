@@ -41,7 +41,10 @@ pub struct RedisTcpLimiter {
 impl RedisTcpLimiter {
     pub fn new(conf: &RedisTcpLimitConf) -> Result<Arc<Self>> {
         let redis = RedisClient::new(&conf.addr, &conf.password, conf.db, conf.tls)?;
-        let instance_id: u64 = rand::thread_rng().r#gen();
+        let mut instance_id: u64 = rand::thread_rng().r#gen();
+        if instance_id == 0 {
+            instance_id = 1;
+        }
         Ok(Arc::new(Self {
             redis,
             instance_id,
@@ -52,6 +55,27 @@ impl RedisTcpLimiter {
 
     pub fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    pub(crate) fn increment_local_count(&self, user_id: u32, delta: u32) {
+        if user_id == 0 || delta == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut entry = self.users.entry(user_id).or_insert(UserTcpSlot {
+            local_tcp_count: 0,
+            remote_tcp_count: 0,
+            last_active: now,
+        });
+        entry.local_tcp_count = entry.local_tcp_count.saturating_add(delta);
+        entry.last_active = now;
+    }
+
+    pub(crate) fn decrement_local_count(&self, user_id: u32) {
+        if let Some(mut slot) = self.users.get_mut(&user_id) {
+            slot.local_tcp_count = slot.local_tcp_count.saturating_sub(1);
+            slot.last_active = Instant::now();
+        }
     }
 
     pub fn is_paused(&self) -> bool {

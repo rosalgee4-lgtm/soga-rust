@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -9,38 +11,46 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use soga_crypto::AeadCipher;
+use soga_crypto::aead::AEAD_TAG_LEN;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::protocol::mieru::entropy::{LowEntropyMode, MAX_MIERU_PDU, TrafficPattern};
-use crate::protocol::mieru::secret::generate_tagged_nonce;
+use crate::protocol::mieru::entropy::{LowEntropyMode, TrafficPattern, low_entropy_encoded_len};
+use crate::protocol::mieru::secret::{MIERU_NONCE_LEN, generate_tagged_nonce};
 use crate::protocol::mieru::segment::{
-    DecodedSegment, ProtocolType, SegmentMetadata, seal_stream_segment,
+    DecodedSegment, MIERU_MIN_PACKET_LEN, ProtocolType, SegmentMetadata, seal_stream_segment,
 };
 use crate::protocol::mieru::stream::{
-    LogicalStreamHandle, MIERU_WRITE_CHANNEL_CAP, MieruLogicalStream, STREAM_RECV_BUDGET,
+    LogicalStreamHandle, LogicalStreamShared, MieruLogicalStream, STREAM_RECV_BUDGET,
     StreamWriteEvent,
 };
 use crate::protocol::mieru::tcp::now_unix_secs;
 use crate::protocol::mieru::tunnel::accept_mieru_session_stream;
 use crate::{ConnectionMeta, InboundOutcome};
 
-/// Idle eviction window for Mieru v3 native UDP sessions (`60` seconds, matching).
+/// Idle eviction window for Mieru v3 native UDP sessions (`60` seconds).
 pub const MIERU_UDP_IDLE_TIMEOUT_SECS: u64 = 60;
 
-/// Initial congestion window in segments (`64`, matching).
+/// Initial congestion window in segments (`64`).
 pub const MIERU_UDP_INIT_CWND: usize = 64;
-/// Minimum congestion window in segments (`16`, matching).
+/// Minimum congestion window in segments (`16`).
 pub const MIERU_UDP_MIN_CWND: usize = 16;
-/// Maximum congestion window in segments (`4096`, matching).
+/// Maximum congestion window in segments (`4096`).
 pub const MIERU_UDP_MAX_CWND: usize = 4096;
-/// Hard cap on unacknowledged in-flight UDP segments per peer session (`256`, matching).
+/// Hard cap on unacknowledged in-flight UDP segments per peer session (`256`).
 pub const MIERU_UDP_MAX_INFLIGHT: usize = 256;
-/// Default initial retransmission timeout for unacknowledged server UDP segments.
+/// Default initial retransmission timeout for unacknowledged UDP segments.
 pub const MIERU_UDP_INITIAL_RTO: Duration = Duration::from_millis(400);
+/// Default maximum UDP plaintext fragment size when low-entropy mode is off (`1200` bytes).
+pub const MIERU_UDP_DEFAULT_MAX_FRAGMENT: usize = 1200;
+
 const MIERU_UDP_MAX_RTO: Duration = Duration::from_millis(2000);
 const MIERU_UDP_MAX_RETRIES: u8 = 8;
+/// Safe wire UDP payload ceiling (`1500 MTU - 40B IPv6 - 8B UDP = 1452B`) preventing IP fragmentation.
+const MIERU_UDP_WIRE_PAYLOAD_CAP: usize = 1452;
+/// Per-logical-session outbound write queue capacity.
+const PER_SUB_WRITE_QUEUE_CAP: usize = 64;
 
 /// Maximum buffered out-of-order segments per UDP logical session.
 const MAX_REORDER_BUFFER: usize = 128;
@@ -50,6 +60,83 @@ fn wrapping_seq_lt(a: u32, b: u32) -> bool {
     a != b && b.wrapping_sub(a) < (1u32 << 31)
 }
 
+/// Computes the MTU-safe UDP plaintext `max_frag` for `pattern`:
+/// `mode * 164 + 492` (`656B`, `820B`, `984B`, `1148B`) for low-entropy modes `1..=4`,
+/// and `1200B` when low-entropy mode is disabled.
+#[inline]
+pub fn udp_max_fragment_for_pattern(pattern: Option<&TrafficPattern>) -> usize {
+    pattern
+        .map(TrafficPattern::max_udp_data_fragment)
+        .unwrap_or(MIERU_UDP_DEFAULT_MAX_FRAGMENT)
+}
+
+fn seal_udp_segment(
+    cipher: &AeadCipher,
+    nonce: &mut [u8; MIERU_NONCE_LEN],
+    meta: SegmentMetadata,
+    plaintext: &[u8],
+    pattern: Option<&TrafficPattern>,
+    enable_low_entropy: bool,
+) -> Result<Bytes> {
+    let wire_body_len = if enable_low_entropy
+        && !plaintext.is_empty()
+        && let Some(pat) = pattern
+        && pat.low_entropy_mode != LowEntropyMode::Off
+    {
+        low_entropy_encoded_len(plaintext.len(), pat.low_entropy_mode as u8)?
+    } else {
+        plaintext.len()
+    };
+
+    let fixed_overhead = MIERU_MIN_PACKET_LEN
+        + if plaintext.is_empty() {
+            0
+        } else {
+            wire_body_len + AEAD_TAG_LEN
+        };
+    let pad_budget = MIERU_UDP_WIRE_PAYLOAD_CAP.saturating_sub(fixed_overhead);
+
+    let mut clamped_storage: TrafficPattern;
+    let effective_pattern = match pattern {
+        Some(pat) => {
+            if usize::from(pat.max_middle_padding) + usize::from(pat.max_end_padding) > pad_budget {
+                clamped_storage = pat.clone();
+                let mid = usize::from(pat.max_middle_padding).min(pad_budget / 3) as u8;
+                let end = usize::from(pat.max_end_padding)
+                    .min(pad_budget.saturating_sub(usize::from(mid)))
+                    as u8;
+                clamped_storage.max_middle_padding = mid;
+                clamped_storage.max_end_padding = end;
+                Some(&clamped_storage)
+            } else {
+                Some(pat)
+            }
+        }
+        None => {
+            if 64 + 128 > pad_budget {
+                clamped_storage = TrafficPattern::default();
+                let mid = 64usize.min(pad_budget / 3) as u8;
+                let end = 128usize.min(pad_budget.saturating_sub(usize::from(mid))) as u8;
+                clamped_storage.max_middle_padding = mid;
+                clamped_storage.max_end_padding = end;
+                Some(&clamped_storage)
+            } else {
+                None
+            }
+        }
+    };
+
+    seal_stream_segment(
+        cipher,
+        nonce,
+        true,
+        meta,
+        plaintext,
+        effective_pattern,
+        enable_low_entropy,
+    )
+}
+
 struct UdpLogicalSlot {
     handle: LogicalStreamHandle,
     tx_seq: Arc<AtomicU32>,
@@ -57,6 +144,7 @@ struct UdpLogicalSlot {
     reorder_buf: BTreeMap<u32, Bytes>,
     open_waiter: Option<oneshot::Sender<Result<()>>>,
     local_write_closed: bool,
+    close_queued: bool,
     peer_closed: bool,
 }
 
@@ -88,15 +176,24 @@ impl UdpLogicalSlot {
             return MIERU_UDP_MAX_CWND as u16;
         }
         let rem = STREAM_RECV_BUDGET.saturating_sub(queued);
-        (rem / 1200).min(MIERU_UDP_MAX_CWND) as u16
+        let frag = self.handle.shared.max_fragment.max(512);
+        (rem / frag).min(MIERU_UDP_MAX_CWND) as u16
     }
+}
+
+#[derive(Clone, Debug)]
+enum InflightKind {
+    Data {
+        payload: Bytes,
+        low_entropy: bool,
+    },
+    CloseSessionRequest,
 }
 
 struct InflightSegment {
     session_id: u32,
     seq: u32,
-    payload: Bytes,
-    low_entropy: bool,
+    kind: InflightKind,
     sent_at: Instant,
     rto: Duration,
     retries: u8,
@@ -104,7 +201,7 @@ struct InflightSegment {
 
 struct UdpSendWindow {
     cwnd: usize,
-    peer_window: usize,
+    peer_windows: HashMap<u32, usize>,
     total_inflight: usize,
     by_session: HashMap<u32, BTreeMap<u32, InflightSegment>>,
 }
@@ -113,23 +210,54 @@ impl UdpSendWindow {
     fn new() -> Self {
         Self {
             cwnd: MIERU_UDP_INIT_CWND,
-            peer_window: MIERU_UDP_MAX_CWND,
+            peer_windows: HashMap::new(),
             total_inflight: 0,
             by_session: HashMap::new(),
         }
     }
 
     #[inline]
-    fn effective_window(&self) -> usize {
+    fn global_window_limit(&self) -> usize {
         self.cwnd
             .clamp(MIERU_UDP_MIN_CWND, MIERU_UDP_MAX_CWND)
-            .min(self.peer_window)
             .min(MIERU_UDP_MAX_INFLIGHT)
     }
 
     #[inline]
-    fn can_send(&self) -> bool {
-        self.total_inflight < self.effective_window()
+    fn can_send_global(&self) -> bool {
+        self.total_inflight < self.global_window_limit()
+    }
+
+    #[inline]
+    fn peer_window_for(&self, sid: u32) -> usize {
+        self.peer_windows
+            .get(&sid)
+            .copied()
+            .unwrap_or(MIERU_UDP_MAX_CWND)
+    }
+
+    #[inline]
+    fn summary_peer_window(&self) -> usize {
+        self.peer_windows
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(MIERU_UDP_MAX_CWND)
+    }
+
+    #[inline]
+    fn session_inflight(&self, sid: u32) -> usize {
+        self.by_session.get(&sid).map_or(0, BTreeMap::len)
+    }
+
+    #[inline]
+    fn has_inflight_for_session(&self, sid: u32) -> bool {
+        self.session_inflight(sid) > 0
+    }
+
+    #[inline]
+    fn can_send_for_session(&self, sid: u32) -> bool {
+        self.can_send_global() && self.session_inflight(sid) < self.peer_window_for(sid)
     }
 
     fn record_sent(&mut self, seg: InflightSegment) {
@@ -144,6 +272,7 @@ impl UdpSendWindow {
     }
 
     fn remove_session(&mut self, sid: u32) -> bool {
+        self.peer_windows.remove(&sid);
         if let Some(map) = self.by_session.remove(&sid) {
             let n = map.len();
             self.total_inflight = self.total_inflight.saturating_sub(n);
@@ -154,14 +283,19 @@ impl UdpSendWindow {
 
     fn clear_all(&mut self) {
         self.by_session.clear();
+        self.peer_windows.clear();
         self.total_inflight = 0;
     }
 
-    fn on_ack(&mut self, sid: u32, unack_seq: u32, advertised_win: u16) -> bool {
-        let prev_can_send = self.can_send();
-        self.peer_window = usize::from(advertised_win);
+    /// Updates per-session `peer_window` and acknowledges segments with `seq < unack_seq`.
+    /// Returns `(should_wake_writer, session_inflight_now_empty)`.
+    fn on_ack(&mut self, sid: u32, unack_seq: u32, advertised_win: u16) -> (bool, bool) {
+        let prev_can_send_sid = self.can_send_for_session(sid);
+        let prev_can_send_global = self.can_send_global();
+        self.peer_windows.insert(sid, usize::from(advertised_win));
 
         let mut acked = 0usize;
+        let mut now_empty = true;
         if let Some(map) = self.by_session.get_mut(&sid) {
             let acked_seqs: Vec<u32> = map
                 .keys()
@@ -173,7 +307,8 @@ impl UdpSendWindow {
                     acked += 1;
                 }
             }
-            if map.is_empty() {
+            now_empty = map.is_empty();
+            if now_empty {
                 self.by_session.remove(&sid);
             }
         }
@@ -181,7 +316,10 @@ impl UdpSendWindow {
         if acked > 0 {
             self.cwnd = (self.cwnd + acked).clamp(MIERU_UDP_MIN_CWND, MIERU_UDP_MAX_CWND);
         }
-        acked > 0 || (!prev_can_send && self.can_send())
+        let wake = acked > 0
+            || (!prev_can_send_sid && self.can_send_for_session(sid))
+            || (!prev_can_send_global && self.can_send_global());
+        (wake, now_empty)
     }
 
     fn next_rto_instant(&self) -> Option<Instant> {
@@ -192,11 +330,10 @@ impl UdpSendWindow {
             .min()
     }
 
-    #[allow(clippy::type_complexity)]
     fn collect_expired_for_retransmit(
         &mut self,
         now: Instant,
-    ) -> (Vec<(u32, u32, Bytes, bool)>, Vec<u32>) {
+    ) -> (Vec<(u32, u32, InflightKind)>, Vec<u32>) {
         let mut retransmits = Vec::new();
         let mut dead_sids = Vec::new();
         let mut saw_timeout = false;
@@ -213,19 +350,14 @@ impl UdpSendWindow {
                         seg.retries += 1;
                         seg.rto = (seg.rto * 2).min(MIERU_UDP_MAX_RTO);
                         seg.sent_at = now;
-                        retransmits.push((
-                            seg.session_id,
-                            seg.seq,
-                            seg.payload.clone(),
-                            seg.low_entropy,
-                        ));
+                        retransmits.push((seg.session_id, seg.seq, seg.kind.clone()));
                     }
                 }
             }
         }
 
         if saw_timeout {
-            // Multiplicative congestion backoff (`cwnd * 0.7`, clamped to `[16, 4096]`, matching)
+            // Multiplicative congestion backoff (`cwnd * 0.7`, clamped to `[16, 4096]`).
             self.cwnd =
                 ((self.cwnd as f64 * 0.7) as usize).clamp(MIERU_UDP_MIN_CWND, MIERU_UDP_MAX_CWND);
         }
@@ -234,14 +366,638 @@ impl UdpSendWindow {
             for &dead_sid in &dead_sids {
                 self.remove_session(dead_sid);
             }
-            retransmits.retain(|(sid, _, _, _)| !dead_sids.contains(sid));
+            retransmits.retain(|(sid, _, _)| !dead_sids.contains(sid));
         }
 
         (retransmits, dead_sids)
     }
 }
 
-/// Server-side v3 native Mieru UDP peer session state (, dispatch table).
+struct NewSubStreamReg {
+    sid: u32,
+    rx: mpsc::Receiver<StreamWriteEvent>,
+    shared: Arc<LogicalStreamShared>,
+}
+
+struct SubStreamQueue {
+    rx: mpsc::Receiver<StreamWriteEvent>,
+    shared: Arc<LogicalStreamShared>,
+    pending_data: Option<Bytes>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transmit_udp_data_segment(
+    is_server: bool,
+    peer_addr: SocketAddr,
+    username: &str,
+    cipher_swap: &ArcSwap<AeadCipher>,
+    pattern: Option<&TrafficPattern>,
+    socket: &UdpSocket,
+    sessions: &Mutex<HashMap<u32, UdpLogicalSlot>>,
+    send_window: &Mutex<UdpSendWindow>,
+    low_ent: bool,
+    rto_base: Duration,
+    session_id: u32,
+    payload: Bytes,
+) {
+    let slot_info = sessions.lock().get(&session_id).and_then(|s| {
+        (!s.local_write_closed).then(|| {
+            (
+                s.tx_seq.fetch_add(1, Ordering::Relaxed),
+                s.next_expected_rx_seq,
+                s.advertised_window(),
+            )
+        })
+    });
+    if let Some((seq, unack_seq, win_sz)) = slot_info {
+        send_window.lock().record_sent(InflightSegment {
+            session_id,
+            seq,
+            kind: InflightKind::Data {
+                payload: payload.clone(),
+                low_entropy: low_ent,
+            },
+            sent_at: Instant::now(),
+            rto: rto_base,
+            retries: 0,
+        });
+        let proto = if is_server {
+            ProtocolType::DataServerToClient
+        } else {
+            ProtocolType::DataClientToServer
+        };
+        let meta =
+            SegmentMetadata::new_data(proto, session_id, seq, unack_seq, win_sz, now_unix_secs());
+        let mut pkt_nonce = generate_tagged_nonce(Some(username.as_bytes()), pattern);
+        let cipher_cur = cipher_swap.load_full();
+        if let Ok(dgram) =
+            seal_udp_segment(&cipher_cur, &mut pkt_nonce, meta, &payload, pattern, low_ent)
+        {
+            let _ = socket.send_to(&dgram, peer_addr).await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transmit_udp_close_event(
+    peer_addr: SocketAddr,
+    username: &str,
+    cipher_swap: &ArcSwap<AeadCipher>,
+    pattern: Option<&TrafficPattern>,
+    socket: &UdpSocket,
+    sessions: &Mutex<HashMap<u32, UdpLogicalSlot>>,
+    send_window: &Mutex<UdpSendWindow>,
+    rto_base: Duration,
+    session_id: u32,
+    is_full_close: bool,
+) -> bool {
+    enum CloseAction {
+        SendReliableRequest(u32),
+        SendImmediateResponse(u32),
+        None,
+    }
+
+    let (action, remove_sub_queue) = {
+        let mut guard = sessions.lock();
+        if let Some(slot) = guard.get_mut(&session_id) {
+            if !slot.local_write_closed {
+                slot.local_write_closed = true;
+                slot.close_queued = true;
+                let seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
+                if slot.peer_closed {
+                    guard.remove(&session_id);
+                    (CloseAction::SendImmediateResponse(seq), true)
+                } else {
+                    (CloseAction::SendReliableRequest(seq), is_full_close)
+                }
+            } else {
+                slot.close_queued = true;
+                let done =
+                    slot.peer_closed || !send_window.lock().has_inflight_for_session(session_id);
+                if done {
+                    guard.remove(&session_id);
+                }
+                (CloseAction::None, is_full_close || done)
+            }
+        } else {
+            (CloseAction::None, true)
+        }
+    };
+
+    match action {
+        CloseAction::SendReliableRequest(seq) => {
+            send_window.lock().record_sent(InflightSegment {
+                session_id,
+                seq,
+                kind: InflightKind::CloseSessionRequest,
+                sent_at: Instant::now(),
+                rto: rto_base,
+                retries: 0,
+            });
+            let meta = SegmentMetadata::new_session_ctrl(
+                ProtocolType::CloseSessionRequest,
+                session_id,
+                seq,
+                now_unix_secs(),
+            );
+            let mut pkt_nonce = generate_tagged_nonce(Some(username.as_bytes()), pattern);
+            let cipher_cur = cipher_swap.load_full();
+            if let Ok(dgram) =
+                seal_udp_segment(&cipher_cur, &mut pkt_nonce, meta, &[], pattern, false)
+            {
+                let _ = socket.send_to(&dgram, peer_addr).await;
+            }
+        }
+        CloseAction::SendImmediateResponse(seq) => {
+            send_window.lock().remove_session(session_id);
+            let meta = SegmentMetadata::new_session_ctrl(
+                ProtocolType::CloseSessionResponse,
+                session_id,
+                seq,
+                now_unix_secs(),
+            );
+            let mut pkt_nonce = generate_tagged_nonce(Some(username.as_bytes()), pattern);
+            let cipher_cur = cipher_swap.load_full();
+            if let Ok(dgram) =
+                seal_udp_segment(&cipher_cur, &mut pkt_nonce, meta, &[], pattern, false)
+            {
+                let _ = socket.send_to(&dgram, peer_addr).await;
+            }
+        }
+        CloseAction::None => {}
+    }
+
+    remove_sub_queue
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_udp_session_writer(
+    is_server: bool,
+    peer_addr: SocketAddr,
+    username: String,
+    cipher_w: Arc<ArcSwap<AeadCipher>>,
+    pattern_w: Option<Arc<TrafficPattern>>,
+    socket_w: Arc<UdpSocket>,
+    sessions_w: Arc<Mutex<HashMap<u32, UdpLogicalSlot>>>,
+    send_win_w: Arc<Mutex<UdpSendWindow>>,
+    win_notify_w: Arc<Notify>,
+    mut new_sub_rx: mpsc::UnboundedReceiver<NewSubStreamReg>,
+    low_ent_w: Arc<AtomicBool>,
+    active_w: Option<Arc<AtomicU64>>,
+    closed_w: Arc<AtomicBool>,
+    cancel_w: CancellationToken,
+    exited_w: Option<Arc<AtomicBool>>,
+    rto_base: Duration,
+) {
+    let mut sub_queues: HashMap<u32, SubStreamQueue> = HashMap::new();
+    let mut new_sub_closed = false;
+    let mut rr_cursor: usize = 0;
+
+    loop {
+        if cancel_w.is_cancelled() {
+            break;
+        }
+
+        while let Ok(reg) = new_sub_rx.try_recv() {
+            sub_queues.insert(
+                reg.sid,
+                SubStreamQueue {
+                    rx: reg.rx,
+                    shared: reg.shared,
+                    pending_data: None,
+                },
+            );
+        }
+
+        // 1. Process RTO retransmissions and max-retry dead sessions
+        let (retransmits, dead_sids) = {
+            let now_inst = Instant::now();
+            send_win_w.lock().collect_expired_for_retransmit(now_inst)
+        };
+
+        if !dead_sids.is_empty() {
+            let mut guard = sessions_w.lock();
+            for &dead_sid in &dead_sids {
+                sub_queues.remove(&dead_sid);
+                if let Some(mut slot) = guard.remove(&dead_sid) {
+                    if let Some(waiter) = slot.open_waiter.take() {
+                        let _ = waiter.send(Err(anyhow::anyhow!(
+                            "mieru udp session retransmission limit exceeded"
+                        )));
+                    }
+                    slot.handle.mark_remote_closed();
+                }
+            }
+        }
+
+        if !retransmits.is_empty() {
+            let cipher_cur = cipher_w.load_full();
+            let data_proto = if is_server {
+                ProtocolType::DataServerToClient
+            } else {
+                ProtocolType::DataClientToServer
+            };
+            for (sid, seq, kind) in retransmits {
+                match kind {
+                    InflightKind::Data {
+                        payload,
+                        low_entropy,
+                    } => {
+                        let slot_ack = sessions_w
+                            .lock()
+                            .get(&sid)
+                            .map(|s| (s.next_expected_rx_seq, s.advertised_window()));
+                        let Some((unack_seq, win_sz)) = slot_ack else {
+                            send_win_w.lock().remove_session(sid);
+                            continue;
+                        };
+                        let meta = SegmentMetadata::new_data(
+                            data_proto,
+                            sid,
+                            seq,
+                            unack_seq,
+                            win_sz,
+                            now_unix_secs(),
+                        );
+                        let mut pkt_nonce = generate_tagged_nonce(
+                            Some(username.as_bytes()),
+                            pattern_w.as_deref(),
+                        );
+                        if let Ok(dgram) = seal_udp_segment(
+                            &cipher_cur,
+                            &mut pkt_nonce,
+                            meta,
+                            &payload,
+                            pattern_w.as_deref(),
+                            low_entropy,
+                        ) {
+                            let _ = socket_w.send_to(&dgram, peer_addr).await;
+                        }
+                    }
+                    InflightKind::CloseSessionRequest => {
+                        let meta = SegmentMetadata::new_session_ctrl(
+                            ProtocolType::CloseSessionRequest,
+                            sid,
+                            seq,
+                            now_unix_secs(),
+                        );
+                        let mut pkt_nonce = generate_tagged_nonce(
+                            Some(username.as_bytes()),
+                            pattern_w.as_deref(),
+                        );
+                        if let Ok(dgram) = seal_udp_segment(
+                            &cipher_cur,
+                            &mut pkt_nonce,
+                            meta,
+                            &[],
+                            pattern_w.as_deref(),
+                            false,
+                        ) {
+                            let _ = socket_w.send_to(&dgram, peer_addr).await;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2. Round-robin non-blocking drain across active sub-streams so a window-0 paused
+        //    stream never blocks healthy sibling sub-streams (#82).
+        let mut did_work = false;
+        if !sub_queues.is_empty() {
+            let mut sids: Vec<u32> = sub_queues.keys().copied().collect();
+            let rot = rr_cursor % sids.len();
+            sids.rotate_left(rot);
+
+            for sid in sids {
+                if !sessions_w.lock().contains_key(&sid) {
+                    sub_queues.remove(&sid);
+                    continue;
+                }
+
+                let mut remove_q = false;
+                enum ReadyAction {
+                    None,
+                    SendData(Bytes),
+                    SendClose { full_close: bool },
+                }
+                let mut ready_action = ReadyAction::None;
+
+                if let Some(q) = sub_queues.get_mut(&sid) {
+                    if q.pending_data.is_some() && q.shared.closed.load(Ordering::Acquire) {
+                        // Local stream dropped while paused on `peer_window == 0`: drop unsent chunk
+                        // so `CloseSessionRequest` can proceed without hanging.
+                        q.pending_data = None;
+                    }
+
+                    if q.pending_data.is_some() {
+                        if send_win_w.lock().can_send_for_session(sid) {
+                            ready_action = ReadyAction::SendData(q.pending_data.take().unwrap());
+                        }
+                    } else {
+                        match q.rx.try_recv() {
+                            Ok(StreamWriteEvent::Data { payload, .. }) => {
+                                if send_win_w.lock().can_send_for_session(sid) {
+                                    ready_action = ReadyAction::SendData(payload);
+                                } else {
+                                    q.pending_data = Some(payload);
+                                }
+                            }
+                            Ok(StreamWriteEvent::HalfClose { .. }) => {
+                                ready_action = ReadyAction::SendClose { full_close: false };
+                            }
+                            Ok(StreamWriteEvent::Close { .. }) => {
+                                ready_action = ReadyAction::SendClose { full_close: true };
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => {}
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                if q.shared.closed.load(Ordering::Acquire) {
+                                    ready_action = ReadyAction::SendClose { full_close: true };
+                                }
+                                remove_q = true;
+                            }
+                        }
+                    }
+                }
+
+                match ready_action {
+                    ReadyAction::None => {}
+                    ReadyAction::SendData(payload) => {
+                        if let Some(ref ts) = active_w {
+                            ts.store(now_unix_secs(), Ordering::Relaxed);
+                        }
+                        let low_ent = low_ent_w.load(Ordering::Acquire);
+                        transmit_udp_data_segment(
+                            is_server,
+                            peer_addr,
+                            &username,
+                            &cipher_w,
+                            pattern_w.as_deref(),
+                            &socket_w,
+                            &sessions_w,
+                            &send_win_w,
+                            low_ent,
+                            rto_base,
+                            sid,
+                            payload,
+                        )
+                        .await;
+                        did_work = true;
+                    }
+                    ReadyAction::SendClose { full_close } => {
+                        if let Some(ref ts) = active_w {
+                            ts.store(now_unix_secs(), Ordering::Relaxed);
+                        }
+                        let should_remove = transmit_udp_close_event(
+                            peer_addr,
+                            &username,
+                            &cipher_w,
+                            pattern_w.as_deref(),
+                            &socket_w,
+                            &sessions_w,
+                            &send_win_w,
+                            rto_base,
+                            sid,
+                            full_close,
+                        )
+                        .await;
+                        if should_remove {
+                            remove_q = true;
+                        }
+                        did_work = true;
+                    }
+                }
+
+                if remove_q {
+                    sub_queues.remove(&sid);
+                }
+            }
+        }
+
+        if did_work {
+            rr_cursor = rr_cursor.wrapping_add(1);
+            continue;
+        }
+
+        if new_sub_closed && sub_queues.is_empty() && send_win_w.lock().total_inflight == 0 {
+            break;
+        }
+
+        // 3. Suspend until cancelled, ACK/window notification arrives, RTO expires, or a writable sub-stream emits an event.
+        let win_notified = win_notify_w.notified();
+        tokio::pin!(win_notified);
+        win_notified.as_mut().enable();
+
+        // Re-check if an ACK opened window concurrently right before `win_notified.enable()`
+        let any_unblocked = sub_queues.iter().any(|(&sid, q)| {
+            q.pending_data.is_some()
+                && (q.shared.closed.load(Ordering::Acquire)
+                    || send_win_w.lock().can_send_for_session(sid))
+        });
+        if any_unblocked {
+            continue;
+        }
+
+        let has_blocked_pending = sub_queues.values().any(|q| q.pending_data.is_some());
+        let next_deadline = match send_win_w.lock().next_rto_instant() {
+            Some(dl) => Some(dl),
+            None if has_blocked_pending => Some(Instant::now() + Duration::from_millis(50)),
+            None => None,
+        };
+
+        let cancel_fut = cancel_w.cancelled();
+        tokio::pin!(cancel_fut);
+        let rto_sleep = async {
+            match next_deadline {
+                Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(rto_sleep);
+
+        enum WaitWake {
+            Cancelled,
+            Woken,
+            NewSub(NewSubStreamReg),
+            NewSubClosed,
+            SubEvent(u32, StreamWriteEvent),
+            SubDisconnected(u32),
+        }
+
+        let wake = poll_fn(|cx| {
+            if cancel_fut.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(WaitWake::Cancelled);
+            }
+            if win_notified.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(WaitWake::Woken);
+            }
+            if rto_sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(WaitWake::Woken);
+            }
+            if !new_sub_closed {
+                match new_sub_rx.poll_recv(cx) {
+                    Poll::Ready(Some(reg)) => return Poll::Ready(WaitWake::NewSub(reg)),
+                    Poll::Ready(None) => return Poll::Ready(WaitWake::NewSubClosed),
+                    Poll::Pending => {}
+                }
+            }
+            for (&sid, q) in &mut sub_queues {
+                if q.pending_data.is_none() {
+                    match q.rx.poll_recv(cx) {
+                        Poll::Ready(Some(ev)) => return Poll::Ready(WaitWake::SubEvent(sid, ev)),
+                        Poll::Ready(None) => return Poll::Ready(WaitWake::SubDisconnected(sid)),
+                        Poll::Pending => {}
+                    }
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+
+        match wake {
+            WaitWake::Cancelled => break,
+            WaitWake::Woken => {}
+            WaitWake::NewSub(reg) => {
+                sub_queues.insert(
+                    reg.sid,
+                    SubStreamQueue {
+                        rx: reg.rx,
+                        shared: reg.shared,
+                        pending_data: None,
+                    },
+                );
+            }
+            WaitWake::NewSubClosed => {
+                new_sub_closed = true;
+            }
+            WaitWake::SubEvent(sid, ev) => match ev {
+                StreamWriteEvent::Data { payload, .. } => {
+                    if send_win_w.lock().can_send_for_session(sid) {
+                        if let Some(ref ts) = active_w {
+                            ts.store(now_unix_secs(), Ordering::Relaxed);
+                        }
+                        let low_ent = low_ent_w.load(Ordering::Acquire);
+                        transmit_udp_data_segment(
+                            is_server,
+                            peer_addr,
+                            &username,
+                            &cipher_w,
+                            pattern_w.as_deref(),
+                            &socket_w,
+                            &sessions_w,
+                            &send_win_w,
+                            low_ent,
+                            rto_base,
+                            sid,
+                            payload,
+                        )
+                        .await;
+                    } else if let Some(q) = sub_queues.get_mut(&sid) {
+                        q.pending_data = Some(payload);
+                    }
+                }
+                StreamWriteEvent::HalfClose { .. } => {
+                    if let Some(ref ts) = active_w {
+                        ts.store(now_unix_secs(), Ordering::Relaxed);
+                    }
+                    if transmit_udp_close_event(
+                        peer_addr,
+                        &username,
+                        &cipher_w,
+                        pattern_w.as_deref(),
+                        &socket_w,
+                        &sessions_w,
+                        &send_win_w,
+                        rto_base,
+                        sid,
+                        false,
+                    )
+                    .await
+                    {
+                        sub_queues.remove(&sid);
+                    }
+                }
+                StreamWriteEvent::Close { .. } => {
+                    if let Some(ref ts) = active_w {
+                        ts.store(now_unix_secs(), Ordering::Relaxed);
+                    }
+                    let _ = transmit_udp_close_event(
+                        peer_addr,
+                        &username,
+                        &cipher_w,
+                        pattern_w.as_deref(),
+                        &socket_w,
+                        &sessions_w,
+                        &send_win_w,
+                        rto_base,
+                        sid,
+                        true,
+                    )
+                    .await;
+                    sub_queues.remove(&sid);
+                }
+            },
+            WaitWake::SubDisconnected(sid) => {
+                let closed_by_drop = sub_queues
+                    .get(&sid)
+                    .is_some_and(|q| q.shared.closed.load(Ordering::Acquire));
+                sub_queues.remove(&sid);
+                if closed_by_drop {
+                    let _ = transmit_udp_close_event(
+                        peer_addr,
+                        &username,
+                        &cipher_w,
+                        pattern_w.as_deref(),
+                        &socket_w,
+                        &sessions_w,
+                        &send_win_w,
+                        rto_base,
+                        sid,
+                        true,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    closed_w.store(true, Ordering::Release);
+    let remaining: HashMap<u32, UdpLogicalSlot> = std::mem::take(&mut *sessions_w.lock());
+    for (_, mut slot) in remaining {
+        if let Some(waiter) = slot.open_waiter.take() {
+            let _ = waiter.send(Err(anyhow::anyhow!("mieru udp session shut down")));
+        }
+        slot.handle.mark_closed();
+    }
+    send_win_w.lock().clear_all();
+    if let Some(exited) = exited_w {
+        exited.store(true, Ordering::Release);
+    }
+}
+
+fn handle_peer_ack_common(
+    sessions: &Mutex<HashMap<u32, UdpLogicalSlot>>,
+    send_window: &Mutex<UdpSendWindow>,
+    window_notify: &Notify,
+    sid: u32,
+    unack_seq: u32,
+    window_size: u16,
+) {
+    let (should_wake, inflight_empty) = send_window.lock().on_ack(sid, unack_seq, window_size);
+    if inflight_empty {
+        let mut guard = sessions.lock();
+        if guard.get(&sid).is_some_and(|s| s.close_queued) {
+            guard.remove(&sid);
+            send_window.lock().remove_session(sid);
+        }
+    }
+    if should_wake {
+        window_notify.notify_waiters();
+        window_notify.notify_one();
+    }
+}
+
+/// Server-side v3 native Mieru UDP peer session state.
 pub struct MieruServerUdpSession {
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
@@ -255,7 +1011,7 @@ pub struct MieruServerUdpSession {
     sessions: Arc<Mutex<HashMap<u32, UdpLogicalSlot>>>,
     send_window: Arc<Mutex<UdpSendWindow>>,
     window_notify: Arc<Notify>,
-    stream_ev_tx: mpsc::Sender<StreamWriteEvent>,
+    new_sub_tx: mpsc::UnboundedSender<NewSubStreamReg>,
     client_low_entropy: Arc<AtomicBool>,
     last_active_secs: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
@@ -357,8 +1113,7 @@ impl MieruServerUdpSession {
             Arc::new(Mutex::new(HashMap::new()));
         let send_window = Arc::new(Mutex::new(UdpSendWindow::new()));
         let window_notify = Arc::new(Notify::new());
-        let (stream_ev_tx, mut stream_ev_rx) =
-            mpsc::channel::<StreamWriteEvent>(MIERU_WRITE_CHANNEL_CAP);
+        let (new_sub_tx, new_sub_rx) = mpsc::unbounded_channel::<NewSubStreamReg>();
         let client_low_entropy = Arc::new(AtomicBool::new(false));
         let last_active_secs = Arc::new(AtomicU64::new(now_unix_secs()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -368,266 +1123,26 @@ impl MieruServerUdpSession {
         };
         let writer_exited = Arc::new(AtomicBool::new(false));
         let cipher_swap = Arc::new(ArcSwap::from(cipher));
-
-        let sessions_w = Arc::clone(&sessions);
-        let send_win_w = Arc::clone(&send_window);
-        let win_notify_w = Arc::clone(&window_notify);
-        let cipher_w = Arc::clone(&cipher_swap);
-        let pattern_w = pattern.clone();
-        let socket_w = Arc::clone(&socket);
-        let low_ent_w = Arc::clone(&client_low_entropy);
-        let active_w = Arc::clone(&last_active_secs);
-        let username_w = username.clone();
-        let cancel_w = cancel.clone();
-        let closed_w = Arc::clone(&closed);
-        let exited_w = Arc::clone(&writer_exited);
         let rto_base = initial_rto.max(Duration::from_millis(10));
 
-        let writer_handle = tokio::spawn(async move {
-            loop {
-                if cancel_w.is_cancelled() {
-                    break;
-                }
-
-                let (retransmits, dead_sids, next_deadline, can_send_now) = {
-                    let now_inst = Instant::now();
-                    let mut win = send_win_w.lock();
-                    let (rtx, dead) = win.collect_expired_for_retransmit(now_inst);
-                    let deadline = win.next_rto_instant();
-                    let can_send = win.can_send();
-                    (rtx, dead, deadline, can_send)
-                };
-
-                if !dead_sids.is_empty() {
-                    let mut guard = sessions_w.lock();
-                    for dead_sid in dead_sids {
-                        if let Some(slot) = guard.remove(&dead_sid) {
-                            slot.handle.mark_remote_closed();
-                        }
-                    }
-                }
-
-                if !retransmits.is_empty() {
-                    let cipher_cur = cipher_w.load_full();
-                    for (sid, seq, payload, low_ent) in retransmits {
-                        let slot_ack = sessions_w
-                            .lock()
-                            .get(&sid)
-                            .map(|s| (s.next_expected_rx_seq, s.advertised_window()));
-                        let Some((unack_seq, win_sz)) = slot_ack else {
-                            send_win_w.lock().remove_session(sid);
-                            continue;
-                        };
-                        let meta = SegmentMetadata::new_data(
-                            ProtocolType::DataServerToClient,
-                            sid,
-                            seq,
-                            unack_seq,
-                            win_sz,
-                            now_unix_secs(),
-                        );
-                        let mut pkt_nonce = generate_tagged_nonce(
-                            Some(username_w.as_bytes()),
-                            pattern_w.as_deref(),
-                        );
-                        if let Ok(dgram) = seal_stream_segment(
-                            &cipher_cur,
-                            &mut pkt_nonce,
-                            true,
-                            meta,
-                            &payload,
-                            pattern_w.as_deref(),
-                            low_ent,
-                        ) {
-                            let _ = socket_w.send_to(&dgram, peer_addr).await;
-                        }
-                    }
-                    continue;
-                }
-
-                let rto_sleep = async {
-                    match next_deadline {
-                        Some(dl) => {
-                            tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-
-                if can_send_now {
-                    tokio::select! {
-                        _ = cancel_w.cancelled() => break,
-                        _ = rto_sleep => continue,
-                        maybe_ev = stream_ev_rx.recv() => {
-                            let Some(ev) = maybe_ev else {
-                                break;
-                            };
-                            active_w.store(now_unix_secs(), Ordering::Relaxed);
-                            match ev {
-                                StreamWriteEvent::Data {
-                                    session_id,
-                                    payload,
-                                } => {
-                                    let slot_info = sessions_w.lock().get(&session_id).and_then(|s| {
-                                        (!s.local_write_closed).then(|| {
-                                            (
-                                                s.tx_seq.fetch_add(1, Ordering::Relaxed),
-                                                s.next_expected_rx_seq,
-                                                s.advertised_window(),
-                                            )
-                                        })
-                                    });
-                                    if let Some((seq, unack_seq, win_sz)) = slot_info {
-                                        let low_ent = low_ent_w.load(Ordering::Acquire);
-                                        send_win_w.lock().record_sent(InflightSegment {
-                                            session_id,
-                                            seq,
-                                            payload: payload.clone(),
-                                            low_entropy: low_ent,
-                                            sent_at: Instant::now(),
-                                            rto: rto_base,
-                                            retries: 0,
-                                        });
-                                        let meta = SegmentMetadata::new_data(
-                                            ProtocolType::DataServerToClient,
-                                            session_id,
-                                            seq,
-                                            unack_seq,
-                                            win_sz,
-                                            now_unix_secs(),
-                                        );
-                                        let mut pkt_nonce = generate_tagged_nonce(
-                                            Some(username_w.as_bytes()),
-                                            pattern_w.as_deref(),
-                                        );
-                                        let cipher_cur = cipher_w.load_full();
-                                        if let Ok(dgram) = seal_stream_segment(
-                                            &cipher_cur,
-                                            &mut pkt_nonce,
-                                            true,
-                                            meta,
-                                            &payload,
-                                            pattern_w.as_deref(),
-                                            low_ent,
-                                        ) {
-                                            let _ = socket_w.send_to(&dgram, peer_addr).await;
-                                        }
-                                    }
-                                }
-                                StreamWriteEvent::HalfClose { session_id } => {
-                                    let ctrl_opt = {
-                                        let mut guard = sessions_w.lock();
-                                        if let Some(slot) = guard.get_mut(&session_id)
-                                            && !slot.local_write_closed
-                                        {
-                                            slot.local_write_closed = true;
-                                            let seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
-                                            let peer_closed = slot.peer_closed;
-                                            let proto = if peer_closed {
-                                                ProtocolType::CloseSessionResponse
-                                            } else {
-                                                ProtocolType::CloseSessionRequest
-                                            };
-                                            if peer_closed {
-                                                guard.remove(&session_id);
-                                            }
-                                            Some((proto, seq, peer_closed))
-                                        } else {
-                                            None
-                                        }
-                                    };
-                                    if let Some((proto, seq, remove_win)) = ctrl_opt {
-                                        if remove_win {
-                                            send_win_w.lock().remove_session(session_id);
-                                        }
-                                        let meta = SegmentMetadata::new_session_ctrl(
-                                            proto,
-                                            session_id,
-                                            seq,
-                                            now_unix_secs(),
-                                        );
-                                        let mut pkt_nonce = generate_tagged_nonce(
-                                            Some(username_w.as_bytes()),
-                                            pattern_w.as_deref(),
-                                        );
-                                        let cipher_cur = cipher_w.load_full();
-                                        if let Ok(dgram) = seal_stream_segment(
-                                            &cipher_cur,
-                                            &mut pkt_nonce,
-                                            true,
-                                            meta,
-                                            &[],
-                                            pattern_w.as_deref(),
-                                            false,
-                                        ) {
-                                            let _ = socket_w.send_to(&dgram, peer_addr).await;
-                                        }
-                                    }
-                                }
-                                StreamWriteEvent::Close { session_id } => {
-                                    let removed = sessions_w.lock().remove(&session_id);
-                                    send_win_w.lock().remove_session(session_id);
-                                    if let Some(slot) = removed
-                                        && !slot.local_write_closed
-                                    {
-                                        let seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
-                                        let proto = if slot.peer_closed {
-                                            ProtocolType::CloseSessionResponse
-                                        } else {
-                                            ProtocolType::CloseSessionRequest
-                                        };
-                                        let meta = SegmentMetadata::new_session_ctrl(
-                                            proto,
-                                            session_id,
-                                            seq,
-                                            now_unix_secs(),
-                                        );
-                                        let mut pkt_nonce = generate_tagged_nonce(
-                                            Some(username_w.as_bytes()),
-                                            pattern_w.as_deref(),
-                                        );
-                                        let cipher_cur = cipher_w.load_full();
-                                        if let Ok(dgram) = seal_stream_segment(
-                                            &cipher_cur,
-                                            &mut pkt_nonce,
-                                            true,
-                                            meta,
-                                            &[],
-                                            pattern_w.as_deref(),
-                                            false,
-                                        ) {
-                                            let _ = socket_w.send_to(&dgram, peer_addr).await;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let notified = win_notify_w.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if send_win_w.lock().can_send() {
-                        continue;
-                    }
-                    tokio::select! {
-                        _ = cancel_w.cancelled() => break,
-                        _ = rto_sleep => continue,
-                        _ = notified => continue,
-                    }
-                }
-            }
-            closed_w.store(true, Ordering::Release);
-            let remaining: HashMap<u32, UdpLogicalSlot> = std::mem::take(&mut *sessions_w.lock());
-            for (_, mut slot) in remaining {
-                if let Some(waiter) = slot.open_waiter.take() {
-                    let _ = waiter.send(Err(anyhow::anyhow!("mieru udp session shut down")));
-                }
-                slot.handle.mark_closed();
-            }
-            send_win_w.lock().clear_all();
-            exited_w.store(true, Ordering::Release);
-        });
+        let writer_handle = tokio::spawn(run_udp_session_writer(
+            true,
+            peer_addr,
+            username.clone(),
+            Arc::clone(&cipher_swap),
+            pattern.clone(),
+            Arc::clone(&socket),
+            Arc::clone(&sessions),
+            Arc::clone(&send_window),
+            Arc::clone(&window_notify),
+            new_sub_rx,
+            Arc::clone(&client_low_entropy),
+            Some(Arc::clone(&last_active_secs)),
+            Arc::clone(&closed),
+            cancel.clone(),
+            Some(Arc::clone(&writer_exited)),
+            rto_base,
+        ));
 
         Arc::new(Self {
             peer_addr,
@@ -642,7 +1157,7 @@ impl MieruServerUdpSession {
             sessions,
             send_window,
             window_notify,
-            stream_ev_tx,
+            new_sub_tx,
             client_low_entropy,
             last_active_secs,
             closed,
@@ -686,7 +1201,12 @@ impl MieruServerUdpSession {
 
     #[inline]
     pub fn peer_window(&self) -> usize {
-        self.send_window.lock().peer_window
+        self.send_window.lock().summary_peer_window()
+    }
+
+    #[inline]
+    pub fn session_peer_window(&self, sid: u32) -> usize {
+        self.send_window.lock().peer_window_for(sid)
     }
 
     #[inline]
@@ -704,7 +1224,7 @@ impl MieruServerUdpSession {
         self.cancel.is_cancelled()
     }
 
-    /// Explicitly cancels background tasks, drains all logical sub-sessions, and marks streams closed (`M5`).
+    /// Explicitly cancels background tasks, drains all logical sub-sessions, and marks streams closed.
     pub fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
@@ -743,24 +1263,23 @@ impl MieruServerUdpSession {
     }
 
     fn on_peer_ack(&self, sid: u32, unack_seq: u32, window_size: u16) {
-        let should_wake = self
-            .send_window
-            .lock()
-            .on_ack(sid, unack_seq, window_size);
-        if should_wake {
-            self.window_notify.notify_waiters();
-            self.window_notify.notify_one();
-        }
+        handle_peer_ack_common(
+            &self.sessions,
+            &self.send_window,
+            &self.window_notify,
+            sid,
+            unack_seq,
+            window_size,
+        );
     }
 
     async fn send_ctrl_datagram(&self, meta: SegmentMetadata) {
         let mut pkt_nonce =
             generate_tagged_nonce(Some(self.username.as_bytes()), self.pattern.as_deref());
         let cipher_cur = self.cipher.load_full();
-        if let Ok(dgram) = seal_stream_segment(
+        if let Ok(dgram) = seal_udp_segment(
             &cipher_cur,
             &mut pkt_nonce,
-            true,
             meta,
             &[],
             self.pattern.as_deref(),
@@ -786,12 +1305,7 @@ impl MieruServerUdpSession {
         self.last_active_secs
             .store(now_unix_secs(), Ordering::Relaxed);
         let sid = seg.meta.session_id;
-        let max_frag = self
-            .pattern
-            .as_deref()
-            .map(TrafficPattern::max_data_fragment)
-            .unwrap_or(1200)
-            .min(1200);
+        let max_frag = udp_max_fragment_for_pattern(self.pattern.as_deref());
 
         match seg.meta.protocol {
             ProtocolType::OpenSessionRequest => {
@@ -799,8 +1313,9 @@ impl MieruServerUdpSession {
                     return;
                 }
                 let tx_seq = Arc::new(AtomicU32::new(0));
-                let (logical_stream, handle) =
-                    MieruLogicalStream::pair(sid, max_frag, self.stream_ev_tx.clone());
+                let (sub_tx, sub_rx) = mpsc::channel::<StreamWriteEvent>(PER_SUB_WRITE_QUEUE_CAP);
+                let (logical_stream, handle) = MieruLogicalStream::pair(sid, max_frag, sub_tx);
+                let shared = Arc::clone(&handle.shared);
 
                 let (is_new, resp_seq) = {
                     let mut guard = self.sessions.lock();
@@ -818,12 +1333,19 @@ impl MieruServerUdpSession {
                                 reorder_buf: BTreeMap::new(),
                                 open_waiter: None,
                                 local_write_closed: false,
+                                close_queued: false,
                                 peer_closed: false,
                             },
                         );
                         (true, seq0)
                     }
                 };
+
+                if is_new && self.new_sub_tx.send(NewSubStreamReg { sid, rx: sub_rx, shared }).is_err()
+                {
+                    self.sessions.lock().remove(&sid);
+                    return;
+                }
 
                 let resp_meta = SegmentMetadata::new_session_ctrl(
                     ProtocolType::OpenSessionResponse,
@@ -874,7 +1396,6 @@ impl MieruServerUdpSession {
                     }
                 };
                 if let Some((cum_ack, win_sz)) = ack_state {
-                    // Send cumulative AckServerToClient so reliable Mieru UDP peers advance send window
                     let ack = SegmentMetadata::new_data(
                         ProtocolType::AckServerToClient,
                         sid,
@@ -890,35 +1411,26 @@ impl MieruServerUdpSession {
                 self.on_peer_ack(sid, seg.meta.unack_seq, seg.meta.window_size);
             }
             ProtocolType::CloseSessionRequest => {
-                let (resp_seq_opt, removed_both) = {
+                let resp_seq = {
                     let mut guard = self.sessions.lock();
-                    if let Some(slot) = guard.get_mut(&sid) {
+                    if let Some(slot) = guard.remove(&sid) {
                         slot.handle.mark_remote_closed();
-                        slot.peer_closed = true;
-                        if slot.local_write_closed {
-                            let seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
-                            guard.remove(&sid);
-                            (Some(seq), true)
-                        } else {
-                            (None, false)
-                        }
+                        slot.tx_seq.fetch_add(1, Ordering::Relaxed)
                     } else {
-                        (Some(0), false)
+                        0
                     }
                 };
-                if removed_both && self.send_window.lock().remove_session(sid) {
+                if self.send_window.lock().remove_session(sid) {
                     self.window_notify.notify_waiters();
                     self.window_notify.notify_one();
                 }
-                if let Some(seq) = resp_seq_opt {
-                    let resp = SegmentMetadata::new_session_ctrl(
-                        ProtocolType::CloseSessionResponse,
-                        sid,
-                        seq,
-                        now_unix_secs(),
-                    );
-                    self.send_ctrl_datagram(resp).await;
-                }
+                let resp = SegmentMetadata::new_session_ctrl(
+                    ProtocolType::CloseSessionResponse,
+                    sid,
+                    resp_seq,
+                    now_unix_secs(),
+                );
+                self.send_ctrl_datagram(resp).await;
             }
             ProtocolType::CloseSessionResponse => {
                 let removed = self.sessions.lock().remove(&sid);
@@ -954,16 +1466,19 @@ impl Drop for MieruServerUdpSession {
     }
 }
 
-/// Client-side v3 native Mieru UDP multiplexed underlay.
+/// Client-side v3 native Mieru UDP multiplexed underlay with reliable `UdpSendWindow` and RTO timer.
 pub struct MieruClientUdpUnderlay {
+    self_weak: Weak<Self>,
     socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
     username: String,
-    cipher: Arc<AeadCipher>,
+    cipher: Arc<ArcSwap<AeadCipher>>,
     pattern: Option<Arc<TrafficPattern>>,
     next_session_id: AtomicU32,
     sessions: Arc<Mutex<HashMap<u32, UdpLogicalSlot>>>,
-    stream_ev_tx: mpsc::Sender<StreamWriteEvent>,
+    send_window: Arc<Mutex<UdpSendWindow>>,
+    window_notify: Arc<Notify>,
+    new_sub_tx: mpsc::UnboundedSender<NewSubStreamReg>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
     max_fragment: usize,
@@ -979,168 +1494,67 @@ impl MieruClientUdpUnderlay {
         cipher: Arc<AeadCipher>,
         pattern: Option<Arc<TrafficPattern>>,
     ) -> Arc<Self> {
+        Self::connect_with_rto(
+            socket,
+            server_addr,
+            username,
+            cipher,
+            pattern,
+            MIERU_UDP_INITIAL_RTO,
+        )
+    }
+
+    pub fn connect_with_rto(
+        socket: Arc<UdpSocket>,
+        server_addr: SocketAddr,
+        username: String,
+        cipher: Arc<AeadCipher>,
+        pattern: Option<Arc<TrafficPattern>>,
+        initial_rto: Duration,
+    ) -> Arc<Self> {
         let sessions: Arc<Mutex<HashMap<u32, UdpLogicalSlot>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (stream_ev_tx, mut stream_ev_rx) =
-            mpsc::channel::<StreamWriteEvent>(MIERU_WRITE_CHANNEL_CAP);
+        let send_window = Arc::new(Mutex::new(UdpSendWindow::new()));
+        let window_notify = Arc::new(Notify::new());
+        let (new_sub_tx, new_sub_rx) = mpsc::unbounded_channel::<NewSubStreamReg>();
         let closed = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
-        let max_fragment = pattern
-            .as_deref()
-            .map(TrafficPattern::max_data_fragment)
-            .unwrap_or(MAX_MIERU_PDU)
-            .min(1200);
-
-        // Writer loop
-        let writer_task = {
-            let sessions_w = Arc::clone(&sessions);
-            let socket_w = Arc::clone(&socket);
-            let cipher_w = Arc::clone(&cipher);
-            let pattern_w = pattern.clone();
-            let username_w = username.clone();
-            let cancel_w = cancel.clone();
-            let use_low_ent = pattern_w
+        let max_fragment = udp_max_fragment_for_pattern(pattern.as_deref());
+        let use_low_ent = Arc::new(AtomicBool::new(
+            pattern
                 .as_deref()
                 .map(|p| p.low_entropy_mode != LowEntropyMode::Off)
-                .unwrap_or(false);
+                .unwrap_or(false),
+        ));
+        let cipher_swap = Arc::new(ArcSwap::from(cipher));
+        let rto_base = initial_rto.max(Duration::from_millis(10));
 
-            tokio::spawn(async move {
-                loop {
-                    let ev = tokio::select! {
-                        _ = cancel_w.cancelled() => break,
-                        maybe_ev = stream_ev_rx.recv() => match maybe_ev {
-                            Some(ev) => ev,
-                            None => break,
-                        },
-                    };
-                    match ev {
-                        StreamWriteEvent::Data {
-                            session_id,
-                            payload,
-                        } => {
-                            let slot_info = sessions_w.lock().get(&session_id).and_then(|s| {
-                                (!s.local_write_closed).then(|| {
-                                    (
-                                        s.tx_seq.fetch_add(1, Ordering::Relaxed),
-                                        s.next_expected_rx_seq,
-                                        s.advertised_window(),
-                                    )
-                                })
-                            });
-                            if let Some((seq, unack_seq, win_sz)) = slot_info {
-                                let meta = SegmentMetadata::new_data(
-                                    ProtocolType::DataClientToServer,
-                                    session_id,
-                                    seq,
-                                    unack_seq,
-                                    win_sz,
-                                    now_unix_secs(),
-                                );
-                                let mut pkt_nonce = generate_tagged_nonce(
-                                    Some(username_w.as_bytes()),
-                                    pattern_w.as_deref(),
-                                );
-                                if let Ok(dgram) = seal_stream_segment(
-                                    &cipher_w,
-                                    &mut pkt_nonce,
-                                    true,
-                                    meta,
-                                    &payload,
-                                    pattern_w.as_deref(),
-                                    use_low_ent,
-                                ) {
-                                    let _ = socket_w.send_to(&dgram, server_addr).await;
-                                }
-                            }
-                        }
-                        StreamWriteEvent::HalfClose { session_id } => {
-                            let ctrl_opt = {
-                                let mut guard = sessions_w.lock();
-                                if let Some(slot) = guard.get_mut(&session_id)
-                                    && !slot.local_write_closed
-                                {
-                                    slot.local_write_closed = true;
-                                    let seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
-                                    let proto = if slot.peer_closed {
-                                        ProtocolType::CloseSessionResponse
-                                    } else {
-                                        ProtocolType::CloseSessionRequest
-                                    };
-                                    if slot.peer_closed {
-                                        guard.remove(&session_id);
-                                    }
-                                    Some((proto, seq))
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some((proto, seq)) = ctrl_opt {
-                                let meta = SegmentMetadata::new_session_ctrl(
-                                    proto,
-                                    session_id,
-                                    seq,
-                                    now_unix_secs(),
-                                );
-                                let mut pkt_nonce = generate_tagged_nonce(
-                                    Some(username_w.as_bytes()),
-                                    pattern_w.as_deref(),
-                                );
-                                if let Ok(dgram) = seal_stream_segment(
-                                    &cipher_w,
-                                    &mut pkt_nonce,
-                                    true,
-                                    meta,
-                                    &[],
-                                    pattern_w.as_deref(),
-                                    false,
-                                ) {
-                                    let _ = socket_w.send_to(&dgram, server_addr).await;
-                                }
-                            }
-                        }
-                        StreamWriteEvent::Close { session_id } => {
-                            let removed = sessions_w.lock().remove(&session_id);
-                            if let Some(slot) = removed
-                                && !slot.local_write_closed
-                            {
-                                let seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
-                                let proto = if slot.peer_closed {
-                                    ProtocolType::CloseSessionResponse
-                                } else {
-                                    ProtocolType::CloseSessionRequest
-                                };
-                                let meta = SegmentMetadata::new_session_ctrl(
-                                    proto,
-                                    session_id,
-                                    seq,
-                                    now_unix_secs(),
-                                );
-                                let mut pkt_nonce = generate_tagged_nonce(
-                                    Some(username_w.as_bytes()),
-                                    pattern_w.as_deref(),
-                                );
-                                if let Ok(dgram) = seal_stream_segment(
-                                    &cipher_w,
-                                    &mut pkt_nonce,
-                                    true,
-                                    meta,
-                                    &[],
-                                    pattern_w.as_deref(),
-                                    false,
-                                ) {
-                                    let _ = socket_w.send_to(&dgram, server_addr).await;
-                                }
-                            }
-                        }
-                    }
-                }
-            })
-        };
+        // Reliable RTO + per-session window-controlled writer loop (#41, #82, #83, #120)
+        let writer_task = tokio::spawn(run_udp_session_writer(
+            false,
+            server_addr,
+            username.clone(),
+            Arc::clone(&cipher_swap),
+            pattern.clone(),
+            Arc::clone(&socket),
+            Arc::clone(&sessions),
+            Arc::clone(&send_window),
+            Arc::clone(&window_notify),
+            new_sub_rx,
+            use_low_ent,
+            None,
+            Arc::clone(&closed),
+            cancel.clone(),
+            None,
+            rto_base,
+        ));
 
-        // Receiver loop
+        // Receiver loop handling `AckServerToClient`, piggybacked data ACKs, and reliable close
         let socket_r = Arc::clone(&socket);
-        let cipher_r = Arc::clone(&cipher);
+        let cipher_r = Arc::clone(&cipher_swap);
         let sessions_r = Arc::clone(&sessions);
+        let send_win_r = Arc::clone(&send_window);
+        let win_notify_r = Arc::clone(&window_notify);
         let closed_r = Arc::clone(&closed);
         let cancel_r = cancel.clone();
         let username_r = username.clone();
@@ -1155,8 +1569,9 @@ impl MieruClientUdpUnderlay {
                 let Ok((n, _src)) = recv_res else {
                     break;
                 };
+                let cipher_cur = cipher_r.load_full();
                 let Ok(seg) =
-                    crate::protocol::mieru::udp::decode_udp_datagram(&cipher_r, &buf[..n])
+                    crate::protocol::mieru::udp::decode_udp_datagram(&cipher_cur, &buf[..n])
                 else {
                     continue;
                 };
@@ -1166,7 +1581,9 @@ impl MieruClientUdpUnderlay {
                         let waiter = {
                             let mut guard = sessions_r.lock();
                             guard.get_mut(&sid).and_then(|slot| {
-                                slot.next_expected_rx_seq = seg.meta.seq.wrapping_add(1);
+                                if slot.next_expected_rx_seq == 0 {
+                                    slot.next_expected_rx_seq = seg.meta.seq.wrapping_add(1);
+                                }
                                 if !seg.payload.is_empty() {
                                     let _ = slot.handle.try_deliver(seg.payload.clone());
                                 }
@@ -1185,6 +1602,14 @@ impl MieruClientUdpUnderlay {
                     }
                     ProtocolType::DataServerToClient
                     | ProtocolType::DataServerToClientLowEntropy => {
+                        handle_peer_ack_common(
+                            &sessions_r,
+                            &send_win_r,
+                            &win_notify_r,
+                            sid,
+                            seg.meta.unack_seq,
+                            seg.meta.window_size,
+                        );
                         let ack_state = {
                             let mut guard = sessions_r.lock();
                             if let Some(slot) = guard.get_mut(&sid) {
@@ -1209,10 +1634,9 @@ impl MieruClientUdpUnderlay {
                                 Some(username_r.as_bytes()),
                                 pattern_r.as_deref(),
                             );
-                            if let Ok(dgram) = seal_stream_segment(
-                                &cipher_r,
+                            if let Ok(dgram) = seal_udp_segment(
+                                &cipher_cur,
                                 &mut pkt_nonce,
-                                true,
                                 ack,
                                 &[],
                                 pattern_r.as_deref(),
@@ -1222,71 +1646,92 @@ impl MieruClientUdpUnderlay {
                             }
                         }
                     }
+                    ProtocolType::AckServerToClient => {
+                        handle_peer_ack_common(
+                            &sessions_r,
+                            &send_win_r,
+                            &win_notify_r,
+                            sid,
+                            seg.meta.unack_seq,
+                            seg.meta.window_size,
+                        );
+                    }
                     ProtocolType::CloseSessionRequest => {
-                        let resp_seq_opt = {
+                        let resp_seq = {
                             let mut guard = sessions_r.lock();
-                            if let Some(slot) = guard.get_mut(&sid) {
+                            if let Some(slot) = guard.remove(&sid) {
                                 slot.handle.mark_remote_closed();
-                                slot.peer_closed = true;
-                                if slot.local_write_closed {
-                                    let seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
-                                    guard.remove(&sid);
-                                    Some(seq)
-                                } else {
-                                    None
-                                }
+                                slot.tx_seq.fetch_add(1, Ordering::Relaxed)
                             } else {
-                                Some(0)
+                                0
                             }
                         };
-                        if let Some(seq) = resp_seq_opt {
-                            let resp = SegmentMetadata::new_session_ctrl(
-                                ProtocolType::CloseSessionResponse,
-                                sid,
-                                seq,
-                                now_unix_secs(),
-                            );
-                            let mut pkt_nonce = generate_tagged_nonce(
-                                Some(username_r.as_bytes()),
-                                pattern_r.as_deref(),
-                            );
-                            if let Ok(dgram) = seal_stream_segment(
-                                &cipher_r,
-                                &mut pkt_nonce,
-                                true,
-                                resp,
-                                &[],
-                                pattern_r.as_deref(),
-                                false,
-                            ) {
-                                let _ = socket_r.send_to(&dgram, server_addr).await;
-                            }
+                        if send_win_r.lock().remove_session(sid) {
+                            win_notify_r.notify_waiters();
+                            win_notify_r.notify_one();
+                        }
+                        let resp = SegmentMetadata::new_session_ctrl(
+                            ProtocolType::CloseSessionResponse,
+                            sid,
+                            resp_seq,
+                            now_unix_secs(),
+                        );
+                        let mut pkt_nonce = generate_tagged_nonce(
+                            Some(username_r.as_bytes()),
+                            pattern_r.as_deref(),
+                        );
+                        if let Ok(dgram) = seal_udp_segment(
+                            &cipher_cur,
+                            &mut pkt_nonce,
+                            resp,
+                            &[],
+                            pattern_r.as_deref(),
+                            false,
+                        ) {
+                            let _ = socket_r.send_to(&dgram, server_addr).await;
                         }
                     }
                     ProtocolType::CloseSessionResponse => {
-                        if let Some(slot) = sessions_r.lock().remove(&sid) {
+                        let removed = sessions_r.lock().remove(&sid);
+                        if send_win_r.lock().remove_session(sid) {
+                            win_notify_r.notify_waiters();
+                            win_notify_r.notify_one();
+                        }
+                        if let Some(slot) = removed {
                             slot.handle.mark_remote_closed();
                         }
+                    }
+                    ProtocolType::CloseConnRequest | ProtocolType::CloseConnResponse => {
+                        break;
                     }
                     _ => {}
                 }
             }
             closed_r.store(true, Ordering::Release);
+            cancel_r.cancel();
             let remaining: HashMap<u32, UdpLogicalSlot> = std::mem::take(&mut *sessions_r.lock());
-            for (_, slot) in remaining {
+            for (_, mut slot) in remaining {
+                if let Some(waiter) = slot.open_waiter.take() {
+                    let _ = waiter.send(Err(anyhow::anyhow!("mieru udp underlay closed")));
+                }
                 slot.handle.mark_closed();
             }
+            send_win_r.lock().clear_all();
+            win_notify_r.notify_waiters();
         });
 
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             socket,
             server_addr,
             username,
-            cipher,
+            cipher: cipher_swap,
             pattern,
             next_session_id: AtomicU32::new(1),
             sessions,
-            stream_ev_tx,
+            send_window,
+            window_notify,
+            new_sub_tx,
             closed,
             cancel,
             max_fragment,
@@ -1296,7 +1741,29 @@ impl MieruClientUdpUnderlay {
     }
 
     pub fn is_healthy(&self) -> bool {
-        !self.closed.load(Ordering::Acquire) && self.sessions.lock().len() < 256
+        !self.closed.load(Ordering::Acquire)
+            && self
+                .sessions
+                .lock()
+                .values()
+                .filter(|s| !s.close_queued)
+                .count()
+                < 256
+    }
+
+    #[inline]
+    pub fn cwnd(&self) -> usize {
+        self.send_window.lock().cwnd
+    }
+
+    #[inline]
+    pub fn session_peer_window(&self, sid: u32) -> usize {
+        self.send_window.lock().peer_window_for(sid)
+    }
+
+    #[inline]
+    pub fn inflight_count(&self) -> usize {
+        self.send_window.lock().total_inflight
     }
 
     pub async fn open_session(&self) -> Result<MieruLogicalStream> {
@@ -1311,8 +1778,12 @@ impl MieruClientUdpUnderlay {
         };
 
         let tx_seq = Arc::new(AtomicU32::new(0));
-        let (stream, handle) =
-            MieruLogicalStream::pair(sid, self.max_fragment, self.stream_ev_tx.clone());
+        let (sub_tx, sub_rx) = mpsc::channel::<StreamWriteEvent>(PER_SUB_WRITE_QUEUE_CAP);
+        let (mut stream, handle) = MieruLogicalStream::pair(sid, self.max_fragment, sub_tx);
+        if let Some(guard) = self.self_weak.upgrade() {
+            stream.set_underlay_guard(guard);
+        }
+        let shared = Arc::clone(&handle.shared);
         let (open_tx, mut open_rx) = oneshot::channel();
 
         let open_seq = tx_seq.fetch_add(1, Ordering::Relaxed);
@@ -1325,9 +1796,22 @@ impl MieruClientUdpUnderlay {
                 reorder_buf: BTreeMap::new(),
                 open_waiter: Some(open_tx),
                 local_write_closed: false,
+                close_queued: false,
                 peer_closed: false,
             },
         );
+        if self
+            .new_sub_tx
+            .send(NewSubStreamReg {
+                sid,
+                rx: sub_rx,
+                shared,
+            })
+            .is_err()
+        {
+            self.sessions.lock().remove(&sid);
+            bail!("mieru udp underlay writer closed");
+        }
 
         let open_meta = SegmentMetadata::new_session_ctrl(
             ProtocolType::OpenSessionRequest,
@@ -1336,16 +1820,14 @@ impl MieruClientUdpUnderlay {
             now_unix_secs(),
         );
 
-        // Retransmit OpenSessionRequest up to 3 times (RTO 400ms) over UDP in case of packet loss
+        let cipher_cur = self.cipher.load_full();
+        // Retransmit OpenSessionRequest up to 3 times over UDP in case of packet loss
         for attempt in 0..3 {
-            let mut pkt_nonce = generate_tagged_nonce(
-                Some(self.username.as_bytes()),
-                self.pattern.as_deref(),
-            );
-            let dgram = seal_stream_segment(
-                &self.cipher,
+            let mut pkt_nonce =
+                generate_tagged_nonce(Some(self.username.as_bytes()), self.pattern.as_deref());
+            let dgram = seal_udp_segment(
+                &cipher_cur,
                 &mut pkt_nonce,
-                true,
                 open_meta,
                 &[],
                 self.pattern.as_deref(),
@@ -1384,5 +1866,7 @@ impl Drop for MieruClientUdpUnderlay {
         for (_, slot) in remaining {
             slot.handle.mark_closed();
         }
+        self.send_window.lock().clear_all();
+        self.window_notify.notify_waiters();
     }
 }

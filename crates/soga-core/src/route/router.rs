@@ -207,7 +207,7 @@ impl CompiledRouteEntry {
     }
 }
 
-struct CompiledRouteTable {
+pub(crate) struct CompiledRouteTable {
     enable: bool,
     has_explicit_default_out: bool,
     entries: Vec<CompiledRouteEntry>,
@@ -326,6 +326,21 @@ impl Router {
             named_outs.insert(compiled.name().to_string(), Arc::clone(&compiled));
         }
 
+        let builtin_direct = CompiledOutbound::builtin_direct(conf, Some(Arc::clone(dns)));
+        let builtin_block = CompiledOutbound::builtin_block();
+        let resolve_named_out = |key: &str| -> Option<Arc<CompiledOutbound>> {
+            if let Some(found) = named_outs.get(key) {
+                return Some(Arc::clone(found));
+            }
+            if key.eq_ignore_ascii_case("direct") {
+                return Some(Arc::clone(&builtin_direct));
+            }
+            if key.eq_ignore_ascii_case("block") {
+                return Some(Arc::clone(&builtin_block));
+            }
+            None
+        };
+
         // 2. Compile ordered `[[routes]]` rules ( +)
         let mut entries = Vec::with_capacity(cfg.routes.len());
         for raw_route in &cfg.routes {
@@ -334,20 +349,19 @@ impl Router {
                 && !single_name.trim().is_empty()
             {
                 let key = single_name.trim();
-                let found = named_outs
-                    .get(key)
+                let found = resolve_named_out(key)
                     .ok_or_else(|| anyhow::anyhow!("unknown outbound '{key}' in [[routes]]"))?;
-                route_outs.push(Arc::clone(found));
+                route_outs.push(found);
             }
 
             for entry in &raw_route.outs {
                 match entry {
                     RouteOutEntry::Named(name) => {
                         let key = name.trim();
-                        let found = named_outs.get(key).ok_or_else(|| {
+                        let found = resolve_named_out(key).ok_or_else(|| {
                             anyhow::anyhow!("unknown outbound '{key}' in [[routes]].outs")
                         })?;
-                        route_outs.push(Arc::clone(found));
+                        route_outs.push(found);
                     }
                     RouteOutEntry::Inline(inline_raw) => {
                         let compiled = CompiledOutbound::build_with_dns(
@@ -409,10 +423,15 @@ impl Router {
                 let trimmed = raw_rule.trim();
                 if trimmed.is_empty() || trimmed == "*" {
                     match_all = true;
-                } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("node_id:") {
-                    for part in trimmed[8..].split(',') {
-                        if let Ok(id) = part.trim().parse::<u32>() {
-                            node_ids.insert(id);
+                } else if trimmed
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("node_id:"))
+                {
+                    if let Some(rest) = trimmed.get(8..) {
+                        for part in rest.split(',') {
+                            if let Ok(id) = part.trim().parse::<u32>() {
+                                node_ids.insert(id);
+                            }
                         }
                     }
                 } else {
@@ -447,24 +466,17 @@ impl Router {
             DnsStrategy,
         ) = if has_explicit_default_out {
             let def_name = cfg.default_out.trim();
-            if def_name.eq_ignore_ascii_case("direct") {
-                (
-                    global_direct,
-                    "direct".to_string(),
-                    true,
-                    conf.dns.dns_strategy,
-                )
-            } else if let Some(found) = named_outs.get(def_name) {
+            if let Some(found) = resolve_named_out(def_name) {
                 if found.probe_target().is_some()
-                    && !health_targets.iter().any(|e| Arc::ptr_eq(e, found))
+                    && !health_targets.iter().any(|e| Arc::ptr_eq(e, &found))
                 {
-                    health_targets.push(Arc::clone(found));
+                    health_targets.push(Arc::clone(&found));
                 }
                 let is_dir = found.is_direct();
                 let out_name = found.name().to_string();
                 let strat = found.dns_strategy();
                 (
-                    Arc::clone(found) as Arc<dyn OutboundConnector>,
+                    found as Arc<dyn OutboundConnector>,
                     out_name,
                     is_dir,
                     strat,
@@ -514,14 +526,23 @@ impl Router {
         Ok(())
     }
 
-    /// Updates global `Conf` socket parameters (`tfo`, `mptcp`, `auto_out_ip`, `dns_strategy`) on `SIGUSR1`.
-    pub fn update_global_conf(&self, conf: &Conf) -> Result<()> {
+    /// Pre-compiles an updated [`CompiledRouteTable`] for `conf` without mutating active state.
+    pub(crate) fn prepare_global_conf(&self, conf: &Conf) -> Result<CompiledRouteTable> {
         let routes = self.raw_routes.lock().clone();
-        let next_table =
-            Self::compile_table(conf, &routes, &self.geo, &self.dns, &self.parent_cancel)?;
+        Self::compile_table(conf, &routes, &self.geo, &self.dns, &self.parent_cancel)
+    }
+
+    /// Commits a pre-compiled [`CompiledRouteTable`] prepared by [`Router::prepare_global_conf`].
+    pub(crate) fn commit_global_conf(&self, conf: &Conf, next_table: CompiledRouteTable) {
         *self.raw_conf.lock() = conf.clone();
         let old = self.table.swap(Arc::new(next_table));
         old.health_cancel.cancel();
+    }
+
+    /// Updates global `Conf` socket parameters (`tfo`, `mptcp`, `auto_out_ip`, `dns_strategy`) on `SIGUSR1`.
+    pub fn update_global_conf(&self, conf: &Conf) -> Result<()> {
+        let next_table = self.prepare_global_conf(conf)?;
+        self.commit_global_conf(conf, next_table);
         Ok(())
     }
 
@@ -1071,6 +1092,71 @@ rules = ["*"]
             err_proto.to_string().contains("invalid route protocol"),
             "unexpected error: {err_proto}"
         );
+
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn test_chinese_utf8_route_rules_and_builtin_direct_or_block_without_outs_definition() {
+        let conf = load_with_env(
+            &CliArgs::default(),
+            Some("nodes=vless:1\ndns_strategy=ipv6_first"),
+            &[],
+        )
+        .unwrap();
+        let geo = GeoStore::from_in_memory(None, None).unwrap();
+        let dns = DnsResolver::new(&conf, Arc::clone(&geo));
+        let cancel = CancellationToken::new();
+        let router = Router::new(&conf, geo, dns, cancel.clone()).unwrap();
+
+        // 1. 3-character UTF-8 Chinese rule ("中文网" = 9 bytes >= 8, byte 8 inside 3rd char!)
+        //    plus `out = "direct"` / `outs = ["DIRECT"]` / `out = "block"` without `[[outs]]`!
+        let toml_doc = r#"
+enable = true
+default_out = "direct"
+
+[[routes]]
+rules = ["中文网", "中文网站", "domain:测试.cn"]
+out = "direct"
+
+[[routes]]
+rules = ["Node_Id: 42, 43"]
+outs = ["BLOCK"]
+"#;
+        router
+            .reload_routes_toml_bytes(toml_doc.as_bytes())
+            .expect("Chinese rules and builtin direct/block outbounds must compile cleanly");
+
+        let hit_cn = router
+            .select_outbound_for_node(
+                &TargetAddr::new("sub.中文网站.com", 443),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(1),
+                false,
+            )
+            .unwrap();
+        assert!(hit_cn.is_direct);
+        assert_eq!(hit_cn.name, "direct");
+        assert_eq!(hit_cn.dns_strategy(), DnsStrategy::Ipv6First);
+
+        let hit_blk = router
+            .select_outbound_for_node(
+                &TargetAddr::new("example.com", 80),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(42),
+                false,
+            )
+            .unwrap();
+        assert!(!hit_blk.is_direct);
+        assert_eq!(hit_blk.name, "block");
 
         cancel.cancel();
     }

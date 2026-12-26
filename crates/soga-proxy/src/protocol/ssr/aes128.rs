@@ -26,19 +26,17 @@ pub struct AuthAes128Codec {
 impl AuthAes128Codec {
     pub fn new(
         mac_kind: SsrMacKind,
-        read_iv: &[u8],
-        write_iv: &[u8],
+        _read_iv: &[u8],
+        _write_iv: &[u8],
         user_key: &[u8],
         initial_read_pack_id: u32,
         initial_write_pack_id: u32,
     ) -> Self {
-        let mut read_base_key = Vec::with_capacity(read_iv.len() + user_key.len() + 4);
-        read_base_key.extend_from_slice(read_iv);
+        let mut read_base_key = Vec::with_capacity(user_key.len() + 4);
         read_base_key.extend_from_slice(user_key);
         read_base_key.extend_from_slice(&0u32.to_le_bytes());
 
-        let mut write_base_key = Vec::with_capacity(write_iv.len() + user_key.len() + 4);
-        write_base_key.extend_from_slice(write_iv);
+        let mut write_base_key = Vec::with_capacity(user_key.len() + 4);
         write_base_key.extend_from_slice(user_key);
         write_base_key.extend_from_slice(&0u32.to_le_bytes());
 
@@ -52,9 +50,8 @@ impl AuthAes128Codec {
         }
     }
 
-    pub fn set_read_iv(&mut self, read_iv: &[u8], user_key: &[u8]) {
+    pub fn set_read_iv(&mut self, _read_iv: &[u8], user_key: &[u8]) {
         self.read_base_key.clear();
-        self.read_base_key.extend_from_slice(read_iv);
         self.read_base_key.extend_from_slice(user_key);
         self.read_base_key.extend_from_slice(&0u32.to_le_bytes());
     }
@@ -229,11 +226,12 @@ impl AuthAes128Codec {
 }
 
 /// Encodes the client's first `auth_aes128_md5` / `auth_aes128_sha1` handshake frame:
-/// - 7-byte header: `[check_head (1B)] [mac0[0..6] (6B)]` where `mac0 = HMAC(client_iv || node_key, &[check_head])`
-/// - 4-byte O(1) obfuscated UID: `(uid ^ u32_le(mac0[6..10])).to_le_bytes()`
-/// - 16-byte AES-128 `AuthData` encrypted under `user_md5_key`
-/// - 4-byte header MAC: `HMAC(client_iv || user_md5_key, &hdr[7..27])[0..4]`
-/// - `[random_padding (rand_len B)] [initial_payload] [4B packet_mac]`
+/// - 7-byte Part 1: `[check_head (1B)] [mac0[0..6] (6B)]` where `mac0 = HMAC(client_iv || node_key, &[check_head])`
+/// - 24-byte Part 2:
+///   - 4-byte plaintext little-endian `UID` (`uid.to_le_bytes()`)
+///   - 16-byte AES-128 `AuthData` encrypted under `user_md5_key`
+///   - 4-byte header MAC: `HMAC(client_iv || node_key, &hdr[7..27])[0..4]`
+/// - Part 3: `[random_padding (rand_len B)] [initial_payload] [4B HMAC(user_md5_key || 0u32_le, &out[..])[0..4]]`
 pub fn encode_client_first_frame(
     mac_kind: SsrMacKind,
     client_iv: &[u8],
@@ -255,14 +253,13 @@ pub fn encode_client_first_frame(
     node_mac_key.extend_from_slice(client_iv);
     node_mac_key.extend_from_slice(node_key);
 
-    let mut user_mac_key = Vec::with_capacity(client_iv.len() + 16);
-    user_mac_key.extend_from_slice(client_iv);
-    user_mac_key.extend_from_slice(&user_md5);
+    let mut pack0_mac_key = [0u8; 20];
+    pack0_mac_key[..16].copy_from_slice(&user_md5);
+    pack0_mac_key[16..20].copy_from_slice(&0u32.to_le_bytes());
 
     let check_head: u8 = rand::random();
     let mac0 = mac_kind.compute(&node_mac_key, &[&[check_head]]);
-    let uid_mask = u32::from_le_bytes(mac0[6..10].try_into().unwrap());
-    let uid_enc = (uid ^ uid_mask).to_le_bytes();
+    let uid_le = uid.to_le_bytes();
 
     let auth_data = SsrAuthData {
         utc_time: ssr_unix_now_u32(),
@@ -276,10 +273,10 @@ pub fn encode_client_first_frame(
     let mut out = BytesMut::with_capacity(pack_len);
     out.put_u8(check_head);
     out.extend_from_slice(&mac0[0..6]);
-    out.extend_from_slice(&uid_enc);
+    out.extend_from_slice(&uid_le);
     out.extend_from_slice(&enc_auth);
 
-    let part2_mac = mac_kind.compute(&user_mac_key, &[&out[7..27]]);
+    let part2_mac = mac_kind.compute(&node_mac_key, &[&out[7..27]]);
     out.extend_from_slice(&part2_mac[0..4]);
 
     let pad_start = out.len();
@@ -288,7 +285,7 @@ pub fn encode_client_first_frame(
 
     out.extend_from_slice(initial_payload);
 
-    let full_mac = mac_kind.compute(&user_mac_key, &[&out[..]]);
+    let full_mac = mac_kind.compute(&pack0_mac_key, &[&out[..]]);
     out.extend_from_slice(&full_mac[0..4]);
 
     Ok((out, user_md5))
@@ -301,7 +298,7 @@ pub struct DecodedAes128Handshake {
     pub initial_payload: BytesMut,
 }
 
-/// Decodes the 31-byte SSR `auth_aes128_*` header with **O(1) 4-byte UID extraction** from the 7-byte header MAC,
+/// Decodes the 31-byte SSR `auth_aes128_*` header with O(1) 4-byte plaintext LE UID lookup,
 /// then verifies and extracts the initial payload once `pack_len` bytes are buffered.
 pub fn try_decode_server_first_frame(
     mac_kind: SsrMacKind,
@@ -338,16 +335,19 @@ pub fn try_decode_server_first_frame_with_fallback(
     node_mac_key.extend_from_slice(client_iv);
     node_mac_key.extend_from_slice(node_key);
 
-    // 1. Verify 7-byte Part 1 header: `[check_head (1B)] [mac0[0..6] (6B)]`
+    // 1. Verify 7-byte Part 1 header (`[check_head (1B)] [mac0[0..6] (6B)]`)
+    // and 24-byte Part 2 header MAC (`HMAC(client_iv || node_key, buf[7..27])[0..4]`).
     let mac0 = mac_kind.compute(&node_mac_key, &[&decrypted_buf[0..1]]);
     if mac0[0..6] != decrypted_buf[1..7] {
         bail!("ssr auth header mismatch");
     }
+    let part2_mac = mac_kind.compute(&node_mac_key, &[&decrypted_buf[7..27]]);
+    if part2_mac[0..4] != decrypted_buf[27..31] {
+        bail!("ssr auth header mismatch");
+    }
 
-    // 2. O(1) 4-byte UID extraction using `mac0[6..10]` mask, plus optional `obfs_host` fallback
-    let uid_mask = u32::from_le_bytes(mac0[6..10].try_into().unwrap());
-    let raw_uid_field = u32::from_le_bytes(decrypted_buf[7..11].try_into().unwrap());
-    let raw_uid = raw_uid_field ^ uid_mask;
+    // 2. O(1) 4-byte plaintext LE UID lookup, plus optional `obfs_host` fallback.
+    let raw_uid = u32::from_le_bytes(decrypted_buf[7..11].try_into().unwrap());
 
     let mut candidates: SmallVec<[(u32, &[u8]); 3]> = SmallVec::new();
     if let Some(user) = users_by_uid.get(&raw_uid) {
@@ -368,61 +368,59 @@ pub fn try_decode_server_first_frame_with_fallback(
 
     let enc_auth: &[u8; 16] = decrypted_buf[11..27].try_into().unwrap();
     let now_secs = ssr_unix_now_u64();
-    let mut matched: Option<(u32, &[u8], Vec<u8>, SsrAuthData)> = None;
     let mut last_err = None;
 
     for (cand_uid, cand_key) in candidates {
-        let mut user_mac_key = Vec::with_capacity(client_iv.len() + cand_key.len());
-        user_mac_key.extend_from_slice(client_iv);
-        user_mac_key.extend_from_slice(cand_key);
+        let auth_data =
+            match SsrAuthData::decrypt_and_verify(enc_auth, cand_key, mac_kind.salt_str(), now_secs)
+            {
+                Ok(ad) => ad,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
 
-        let part2_mac = mac_kind.compute(&user_mac_key, &[&decrypted_buf[7..27]]);
-        if part2_mac[0..4] != decrypted_buf[27..31] {
+        let pack_len = usize::from(auth_data.pack_or_overhead);
+        let rand_len = usize::from(auth_data.rand_or_reserve);
+        if pack_len < 35 + rand_len || pack_len > 0x4000 {
+            last_err = Some(anyhow!("invalid first ssr frame length: {pack_len}"));
             continue;
         }
-        match SsrAuthData::decrypt_and_verify(enc_auth, cand_key, mac_kind.salt_str(), now_secs) {
-            Ok(ad) => {
-                matched = Some((cand_uid, cand_key, user_mac_key, ad));
-                break;
-            }
-            Err(e) => last_err = Some(e),
+
+        if decrypted_buf.len() < pack_len {
+            return Ok(None);
         }
-    }
 
-    let Some((uid, user_key_slice, user_mac_key, auth_data)) = matched else {
-        if let Some(e) = last_err {
-            return Err(e);
+        let mut pack0_mac_key: SmallVec<[u8; 36]> = SmallVec::with_capacity(cand_key.len() + 4);
+        pack0_mac_key.extend_from_slice(cand_key);
+        pack0_mac_key.extend_from_slice(&0u32.to_le_bytes());
+
+        let expected_full_mac =
+            mac_kind.compute(&pack0_mac_key, &[&decrypted_buf[..pack_len - 4]]);
+        if expected_full_mac[0..4] != decrypted_buf[pack_len - 4..pack_len] {
+            last_err = Some(anyhow!("ssr first frame mac mismatch"));
+            continue;
         }
-        bail!("ssr auth header mismatch");
-    };
 
-    let pack_len = usize::from(auth_data.pack_or_overhead);
-    let rand_len = usize::from(auth_data.rand_or_reserve);
-    if pack_len < 35 + rand_len || pack_len > 0x4000 {
-        bail!("invalid first ssr frame length: {pack_len}");
+        let first_pack = decrypted_buf.split_to(pack_len);
+        let initial_payload = BytesMut::from(&first_pack[31 + rand_len..pack_len - 4]);
+        return Ok(Some(DecodedAes128Handshake {
+            uid: cand_uid,
+            client_id: auth_data.client_id,
+            user_key: SmallVec::from_slice(cand_key),
+            initial_payload,
+        }));
     }
 
-    if decrypted_buf.len() < pack_len {
-        return Ok(None);
+    if let Some(e) = last_err {
+        return Err(e);
     }
-
-    let first_pack = decrypted_buf.split_to(pack_len);
-    let expected_full_mac = mac_kind.compute(&user_mac_key, &[&first_pack[..pack_len - 4]]);
-    if expected_full_mac[0..4] != first_pack[pack_len - 4..] {
-        bail!("ssr first frame mac mismatch");
-    }
-
-    let initial_payload = BytesMut::from(&first_pack[31 + rand_len..pack_len - 4]);
-    Ok(Some(DecodedAes128Handshake {
-        uid,
-        client_id: auth_data.client_id,
-        user_key: SmallVec::from_slice(user_key_slice),
-        initial_payload,
-    }))
+    bail!("ssr auth header mismatch")
 }
 
-/// Encodes a client->server SSR `auth_aes128_*` UDP payload (inside outer stream cipher):
-/// `[UID_LE (4B)][SOCKS5 TargetAddr][Payload][4B HMAC(user_md5_key,..)]`.
+/// Encodes a client->server SSR `auth_aes128_*` UDP payload (inside outer cipher):
+/// `[SOCKS5 TargetAddr][Payload][UID_LE (4B)][4B HMAC(user_md5_key, ..)]`.
 pub fn encode_aes128_udp_client(
     mac_kind: SsrMacKind,
     uid: u32,
@@ -430,38 +428,40 @@ pub fn encode_aes128_udp_client(
     target: &TargetAddr,
     payload: &[u8],
 ) -> Result<BytesMut> {
-    let mut buf = BytesMut::with_capacity(4 + 32 + payload.len() + 4);
-    buf.put_u32_le(uid);
+    let mut buf = BytesMut::with_capacity(32 + payload.len() + 4 + 4);
     target.encode_socks5(&mut buf)?;
     buf.extend_from_slice(payload);
+    buf.put_u32_le(uid);
     let mac = mac_kind.compute(user_md5_key, &[&buf]);
     buf.extend_from_slice(&mac[0..4]);
     Ok(buf)
 }
 
-/// Decodes a client->server SSR `auth_aes128_*` UDP payload with O(1) UID lookup.
+/// Decodes a client->server SSR `auth_aes128_*` UDP payload with O(1) trailing UID lookup.
 pub fn decode_aes128_udp_server(
     mac_kind: SsrMacKind,
     users_by_uid: &HashMap<u32, Arc<SsrUser>>,
     decrypted_body: &[u8],
 ) -> Result<(u32, TargetAddr, Bytes)> {
-    if decrypted_body.len() < 4 + 7 + 4 {
+    if decrypted_body.len() < 7 + 4 + 4 {
         bail!("ssr aes128 udp packet too short");
     }
-    let uid = u32::from_le_bytes(decrypted_body[0..4].try_into().unwrap());
+    let len = decrypted_body.len();
+    let uid_pos = len - 8;
+    let mac_pos = len - 4;
+    let uid = u32::from_le_bytes(decrypted_body[uid_pos..mac_pos].try_into().unwrap());
     let user = users_by_uid
         .get(&uid)
         .ok_or_else(|| anyhow!("no ssr user with id {uid}"))?;
-    let body_end = decrypted_body.len() - 4;
-    let mac = mac_kind.compute(&user.md5_password, &[&decrypted_body[..body_end]]);
-    if mac[0..4] != decrypted_body[body_end..] {
+    let mac = mac_kind.compute(&user.md5_password, &[&decrypted_body[..mac_pos]]);
+    if mac[0..4] != decrypted_body[mac_pos..] {
         bail!("ssr aes128 udp mac mismatch");
     }
-    let (addr, consumed) = TargetAddr::decode_socks5_slice(&decrypted_body[4..body_end])?;
+    let (addr, consumed) = TargetAddr::decode_socks5_slice(&decrypted_body[..uid_pos])?;
     Ok((
         uid,
         addr,
-        Bytes::copy_from_slice(&decrypted_body[4 + consumed..body_end]),
+        Bytes::copy_from_slice(&decrypted_body[consumed..uid_pos]),
     ))
 }
 

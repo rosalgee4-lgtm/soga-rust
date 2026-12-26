@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -35,6 +35,8 @@ pub struct DeferredWriteStream<S = BoxStream> {
     needs_timer_flush: bool,
     /// 100ms deadline timer; dropped (`None`) once coalesced or flushed.
     timer: Option<Pin<Box<Sleep>>>,
+    /// Saved waker of an active suspended `poll_write` / `poll_flush` / `poll_shutdown` task.
+    write_waker: Option<Waker>,
 }
 
 impl<S: std::fmt::Debug> std::fmt::Debug for DeferredWriteStream<S> {
@@ -64,6 +66,7 @@ impl<S> DeferredWriteStream<S> {
                 flushing_buf: BytesMut::new(),
                 needs_timer_flush: false,
                 timer: None,
+                write_waker: None,
             };
         }
 
@@ -77,6 +80,7 @@ impl<S> DeferredWriteStream<S> {
                 flushing_buf: pending,
                 needs_timer_flush: true,
                 timer: None,
+                write_waker: None,
             }
         } else {
             Self {
@@ -85,6 +89,7 @@ impl<S> DeferredWriteStream<S> {
                 flushing_buf: BytesMut::new(),
                 needs_timer_flush: false,
                 timer: Some(Box::pin(tokio::time::sleep(delay))),
+                write_waker: None,
             }
         }
     }
@@ -116,6 +121,13 @@ impl<S> DeferredWriteStream<S> {
     pub fn has_pending_header(&self) -> bool {
         !self.pending_header.is_empty() || !self.flushing_buf.is_empty()
     }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
+        }
+    }
 }
 
 impl<S: AsyncWrite + Unpin> DeferredWriteStream<S> {
@@ -142,27 +154,41 @@ impl<S: AsyncWrite + Unpin> DeferredWriteStream<S> {
         Poll::Ready(Ok(()))
     }
 
-    /// Checks the 100ms timer and, once fired, promotes `pending_header` into `flushing_buf`
-    /// and flushes it to the underlying transport.
+    /// Checks the 100ms timer and, once fired, promotes `pending_header` into `flushing_buf`.
+    /// Only flushes from `poll_read` when no active write task is parked (`write_waker.is_none()`),
+    /// preventing `poll_read` from overwriting the underlying transport's write waker.
     fn poll_timer_progress(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if let Some(timer) = &mut self.timer {
-            if timer.as_mut().poll(cx).is_ready() {
-                self.timer = None;
-                if !self.pending_header.is_empty() {
-                    self.flushing_buf = std::mem::take(&mut self.pending_header);
-                    self.needs_timer_flush = true;
+        let mut timer_fired = false;
+        if let Some(timer) = &mut self.timer
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            self.timer = None;
+            if !self.pending_header.is_empty() {
+                self.flushing_buf = std::mem::take(&mut self.pending_header);
+                self.needs_timer_flush = true;
+                timer_fired = true;
+            }
+        }
+
+        if let Some(ref w) = self.write_waker {
+            if timer_fired {
+                w.wake_by_ref();
+            }
+            return Ok(());
+        }
+
+        if self.needs_timer_flush {
+            if !self.flushing_buf.is_empty() {
+                match self.poll_drain_flushing_buf(cx) {
+                    Poll::Pending => return Ok(()),
+                    Poll::Ready(Err(e)) => return Err(e),
+                    Poll::Ready(Ok(())) => {}
                 }
             }
-        }
 
-        if !self.flushing_buf.is_empty() {
-            if let Poll::Ready(Err(e)) = self.poll_drain_flushing_buf(cx) {
-                return Err(e);
-            }
-        }
-
-        if self.flushing_buf.is_empty() && self.needs_timer_flush {
-            if let Poll::Ready(res) = Pin::new(&mut self.inner).poll_flush(cx) {
+            if self.flushing_buf.is_empty()
+                && let Poll::Ready(res) = Pin::new(&mut self.inner).poll_flush(cx)
+            {
                 res?;
                 self.needs_timer_flush = false;
             }
@@ -199,8 +225,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DeferredWriteStream<S> {
         // First drain any previously queued coalesced/timer bytes.
         if !this.flushing_buf.is_empty() {
             match this.poll_drain_flushing_buf(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(())) => {}
             }
         }
@@ -210,6 +242,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DeferredWriteStream<S> {
             this.timer = None;
             this.needs_timer_flush = false;
             if buf.is_empty() {
+                this.write_waker = None;
                 return Poll::Ready(Ok(0));
             }
             let take_len = buf.len().min(MAX_COALESCE_PAYLOAD);
@@ -219,39 +252,66 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DeferredWriteStream<S> {
 
             // Attempt immediate single-syscall write; any remainder stays queued in `flushing_buf`.
             if let Poll::Ready(Err(e)) = this.poll_drain_flushing_buf(cx) {
+                this.write_waker = None;
                 return Poll::Ready(Err(e));
             }
+            this.write_waker = None;
             return Poll::Ready(Ok(take_len));
         }
 
-        Pin::new(&mut this.inner).poll_write(cx, buf)
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         // Note: explicit `poll_flush` drains `flushing_buf` if coalescing or timer has already triggered,
         // while keeping `pending_header` deferred until either payload arrives or the 100ms timer fires!
-        if let Some(timer) = &mut this.timer {
-            if timer.as_mut().poll(cx).is_ready() {
-                this.timer = None;
-                if !this.pending_header.is_empty() {
-                    this.flushing_buf = std::mem::take(&mut this.pending_header);
-                }
+        if let Some(timer) = &mut this.timer
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            this.timer = None;
+            if !this.pending_header.is_empty() {
+                this.flushing_buf = std::mem::take(&mut this.pending_header);
             }
         }
 
         if !this.flushing_buf.is_empty() {
             match this.poll_drain_flushing_buf(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(())) => {}
             }
         }
         this.needs_timer_flush = false;
 
         if this.pending_header.is_empty() {
-            Pin::new(&mut this.inner).poll_flush(cx)
+            match Pin::new(&mut this.inner).poll_flush(cx) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            }
         } else {
+            this.write_waker = None;
             Poll::Ready(Ok(()))
         }
     }
@@ -269,12 +329,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DeferredWriteStream<S> {
         }
         if !this.flushing_buf.is_empty() {
             match this.poll_drain_flushing_buf(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(())) => {}
             }
         }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_write_vectored(
@@ -283,7 +358,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DeferredWriteStream<S> {
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         if self.pending_header.is_empty() && self.flushing_buf.is_empty() {
-            return Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs);
+            let this = self.get_mut();
+            return match Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            };
         }
         let first_non_empty = bufs
             .iter()
@@ -391,5 +476,47 @@ mod tests {
 
         client.write_all(b"after-hdr").await.unwrap();
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_deferred_write_split_duplex64_concurrent_read_never_clobbers_write_waker() {
+        let (mut peer, raw) = tokio::io::duplex(64);
+        let deferred = DeferredWriteStream::new(raw, Bytes::from_static(b"\x00\x00"));
+        let (mut rd, mut wr) = tokio::io::split(deferred);
+
+        let payload = vec![0x7Au8; 4096];
+        let expected_payload = payload.clone();
+
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let write_task = tokio::spawn(async move {
+            let _ = parked_tx.send(());
+            wr.write_all(&payload).await.unwrap();
+            wr.flush().await.unwrap();
+            wr.shutdown().await.unwrap();
+        });
+
+        parked_rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        // Concurrent read task polls `poll_read` while `wr` is parked on the full 64B pipe.
+        let read_task = tokio::spawn(async move {
+            let mut got = [0u8; 12];
+            rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"uplink-probe");
+        });
+
+        tokio::task::yield_now().await;
+        peer.write_all(b"uplink-probe").await.unwrap();
+        read_task.await.unwrap();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), peer.read_to_end(&mut received))
+            .await
+            .expect("write task deadlocked because poll_read clobbered write_waker")
+            .unwrap();
+        write_task.await.unwrap();
+
+        assert_eq!(&received[..2], b"\x00\x00");
+        assert_eq!(&received[2..], expected_payload.as_slice());
     }
 }

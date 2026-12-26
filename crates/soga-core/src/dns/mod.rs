@@ -77,7 +77,22 @@ impl<'de> Deserialize<'de> for OrderedDnsConfig {
                 while let Some((key, value_opt)) =
                     access.next_entry::<String, Option<DnsYamlEntry>>()?
                 {
-                    let value = value_opt.unwrap_or_else(|| DnsYamlEntry::Legacy(Vec::new()));
+                    let value = match value_opt {
+                        Some(entry) => {
+                            let is_empty_rules = match &entry {
+                                DnsYamlEntry::Current { rules, .. } => rules.is_empty(),
+                                DnsYamlEntry::Legacy(rules) => rules.is_empty(),
+                            };
+                            if is_empty_rules {
+                                tracing::warn!(
+                                    upstream = %key,
+                                    "dns.yml upstream entry has empty rules and will not match any domain"
+                                );
+                            }
+                            entry
+                        }
+                        None => DnsYamlEntry::Legacy(Vec::new()),
+                    };
                     entries.push((key, value));
                 }
                 Ok(OrderedDnsConfig(entries))
@@ -90,7 +105,7 @@ impl<'de> Deserialize<'de> for OrderedDnsConfig {
 
 /// Single entry inside `dns.yml` supporting both modern `{ strategy, rules }` and legacy `[rules...]` syntax.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum DnsYamlEntry {
     /// v2.7.6+ & v3 standard format: `{ strategy: ipv4_first, rules: [...] }`.
     Current {
@@ -659,5 +674,30 @@ mod tests {
         let ips = resolver.resolve("localhost").await.unwrap();
         assert!(!ips.is_empty());
         assert!(ips.iter().all(|ip| ip.is_loopback()));
+    }
+
+    #[test]
+    fn test_dns_yml_rejects_unknown_fields_in_mapping() {
+        let typo_rules = br#"
+"udp://8.8.8.8:53":
+  strategy: ipv4_only
+  rule:
+    - "domain:google.com"
+"#;
+        assert!(
+            parse_dns_yaml(typo_rules).is_err(),
+            "unknown field `rule` (typo for `rules`) in dns.yml must return parse error"
+        );
+
+        let typo_strategy = br#"
+"udp://1.1.1.1:53":
+  stratgy: ipv6_first
+  rules:
+    - "domain:cloudflare.com"
+"#;
+        assert!(
+            parse_dns_yaml(typo_strategy).is_err(),
+            "unknown field `stratgy` in dns.yml must return parse error"
+        );
     }
 }

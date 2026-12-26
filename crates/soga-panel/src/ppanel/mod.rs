@@ -10,8 +10,8 @@ use soga_config::{Conf, ServerType};
 use url::Url;
 
 use crate::ppanel::user::{
-    PpanelOnlineItem, PpanelOnlinePayload, PpanelPushPayload, PpanelStatusPayload,
-    PpanelTrafficItem, check_ppanel_post, parse_full_pull,
+    PpanelPushPayload, PpanelStatusPayload, PpanelTrafficItem, build_ppanel_online_payload,
+    check_ppanel_post, parse_full_pull,
 };
 use crate::{NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, validate_webapi_base};
 
@@ -136,19 +136,12 @@ impl PpanelPanel {
         }
 
         if !batch.alive_ips.is_empty() {
-            let url = self.build_v1_url(node_id, server_type, "online")?;
-            let payload = PpanelOnlinePayload {
-                users: batch
-                    .alive_ips
-                    .iter()
-                    .map(|r| PpanelOnlineItem {
-                        uid: r.user_id,
-                        ip: &r.ips,
-                    })
-                    .collect(),
-            };
-            let resp = post_json(&self.client, url.as_str(), None, &payload).await?;
-            check_ppanel_post(&resp)?;
+            let payload = build_ppanel_online_payload(&batch.alive_ips);
+            if !payload.users.is_empty() {
+                let url = self.build_v1_url(node_id, server_type, "online")?;
+                let resp = post_json(&self.client, url.as_str(), None, &payload).await?;
+                check_ppanel_post(&resp)?;
+            }
         }
 
         Ok(())

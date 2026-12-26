@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -271,6 +271,17 @@ struct FailureBackoff {
     retry_after: Instant,
 }
 
+struct BgRenewalGuard {
+    mgr: Arc<CertManager>,
+    key: String,
+}
+
+impl Drop for BgRenewalGuard {
+    fn drop(&mut self) {
+        self.mgr.bg_renewing.remove(&self.key);
+    }
+}
+
 /// Central TLS certificate provisioning, `acme.lock` synchronization, and 12h/12m graded renewal manager.
 pub struct CertManager {
     conf: ArcSwap<Conf>,
@@ -278,21 +289,71 @@ pub struct CertManager {
     managed: DashMap<String, ManagedPolicyEntry>,
     node_bindings: DashMap<NodeSpec, String>,
     backoff: DashMap<String, FailureBackoff>,
+    bg_renewing: DashMap<String, ()>,
+    weak_self: OnceLock<Weak<Self>>,
 }
 
 impl CertManager {
     pub fn new(conf: Arc<Conf>) -> Arc<Self> {
-        Arc::new(Self {
+        let mgr = Arc::new(Self {
             conf: ArcSwap::new(conf),
             acme_task_mutex: Mutex::new(()),
             managed: DashMap::new(),
             node_bindings: DashMap::new(),
             backoff: DashMap::new(),
-        })
+            bg_renewing: DashMap::new(),
+            weak_self: OnceLock::new(),
+        });
+        let _ = mgr.weak_self.set(Arc::downgrade(&mgr));
+        mgr
     }
 
     pub fn update_conf(&self, conf: Arc<Conf>) {
         self.conf.store(conf);
+    }
+
+    fn is_key_referenced(&self, key: &str) -> bool {
+        self.node_bindings
+            .iter()
+            .any(|entry| entry.value() == key)
+    }
+
+    fn prune_key_if_unreferenced(&self, key: &str) {
+        if !self.is_key_referenced(key) {
+            self.managed.remove(key);
+            self.backoff.remove(key);
+        }
+    }
+
+    /// Unbinds `spec` when a node stops or is removed, pruning any certificate policy entry
+    /// no longer referenced by any active node so stale certificates are never renewed in the background.
+    pub fn remove_node(&self, spec: &NodeSpec) {
+        if let Some((_, old_key)) = self.node_bindings.remove(spec) {
+            self.prune_key_if_unreferenced(&old_key);
+        }
+    }
+
+    fn spawn_async_renewal(&self, key: String, policy: EffectiveCertMode) {
+        let Some(mgr) = self.weak_self.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if self.bg_renewing.insert(key.clone(), ()).is_some() {
+            return;
+        }
+        tokio::spawn(async move {
+            let _guard = BgRenewalGuard {
+                mgr: Arc::clone(&mgr),
+                key: key.clone(),
+            };
+            if !mgr.is_key_referenced(&key) {
+                mgr.prune_key_if_unreferenced(&key);
+                return;
+            }
+            match mgr.resolve_policy(&key, &policy, true).await {
+                Ok(_) => info!("background async certificate renewal completed for '{key}'"),
+                Err(err) => warn!("background async certificate renewal failed for '{key}': {err:#}"),
+            }
+        });
     }
 
     /// Resolves TLS certificates for `(spec, panel_node)`.
@@ -304,13 +365,17 @@ impl CertManager {
     ) -> Result<Option<Arc<ResolvedTlsMaterial>>> {
         let conf = self.conf.load_full();
         let Some(policy) = resolve_node_cert_policy(&conf, spec, panel_node)? else {
-            self.node_bindings.remove(&spec);
+            self.remove_node(&spec);
             return Ok(None);
         };
 
         let key = policy.cache_key();
+        if let Some(prev_key) = self.node_bindings.insert(spec, key.clone())
+            && prev_key != key
+        {
+            self.prune_key_if_unreferenced(&prev_key);
+        }
         let material = self.resolve_policy(&key, &policy, false).await?;
-        self.node_bindings.insert(spec, key);
         Ok(Some(material))
     }
 
@@ -440,36 +505,57 @@ impl CertManager {
                     .acme_disk_paths()
                     .expect("ACME modes always yield disk paths");
 
-                // First lock-free check on disk certificate before acquiring `acme.lock`.
+                // First lock-free check on disk certificate before touching backoff or `acme.lock`.
                 if let Some((disk_mat, status)) =
                     Self::try_load_valid_disk_cert(&crt_path, &key_path).await
                     && !status.is_expired
-                    && !status.needs_renewal
                 {
-                    self.managed.insert(
-                        cache_key.to_owned(),
-                        ManagedPolicyEntry {
-                            policy: policy.clone(),
-                            material: Arc::clone(&disk_mat),
-                            manual_mtimes: None,
-                        },
-                    );
-                    return Ok(disk_mat);
+                    if !background_only || self.is_key_referenced(cache_key) {
+                        self.managed.insert(
+                            cache_key.to_owned(),
+                            ManagedPolicyEntry {
+                                policy: policy.clone(),
+                                material: Arc::clone(&disk_mat),
+                                manual_mtimes: None,
+                            },
+                        );
+                    }
+                    if !status.needs_renewal {
+                        self.backoff.remove(cache_key);
+                        return Ok(disk_mat);
+                    }
+                    // Existing certificate is still valid (`!is_expired`) but within `< 1/3` renewal window:
+                    // trigger non-blocking background renewal for foreground node resolution!
+                    if !background_only {
+                        let in_backoff = self
+                            .backoff
+                            .get(cache_key)
+                            .is_some_and(|bo| Instant::now() < bo.retry_after);
+                        if !in_backoff {
+                            self.spawn_async_renewal(cache_key.to_owned(), policy.clone());
+                        }
+                        return Ok(disk_mat);
+                    }
                 }
 
-                // Respect graded failure backoff during background renewal ticks or when a valid fallback exists.
-                if let Some(bo) = self.backoff.get(cache_key)
-                    && Instant::now() < bo.retry_after
-                {
+                // Enforce graded failure backoff (`720s` when missing/expired, `12h` when valid fallback exists)
+                // for BOTH background ticks and foreground `resolve_for_node` calls so 60s panel pulls
+                // never hammer Let's Encrypt during transient failures.
+                let backoff_remaining = self.backoff.get(cache_key).and_then(|bo| {
+                    let now = Instant::now();
+                    (now < bo.retry_after).then(|| bo.retry_after.saturating_duration_since(now))
+                });
+                if let Some(rem) = backoff_remaining {
                     if let Some((disk_mat, status)) =
                         Self::try_load_valid_disk_cert(&crt_path, &key_path).await
                         && !status.is_expired
                     {
                         return Ok(disk_mat);
                     }
-                    if background_only {
-                        bail!("ACME issuance for '{cache_key}' is in retry backoff window");
-                    }
+                    bail!(
+                        "ACME issuance for '{cache_key}' is in retry backoff window ({}s remaining)",
+                        rem.as_secs().max(1)
+                    );
                 }
 
                 // Serialize across concurrent tasks (`acme_task_mutex`) AND OS processes (`acme.lock`).
@@ -477,22 +563,40 @@ impl CertManager {
                 let _file_guard = acquire_acme_file_lock(cert_dir).await;
 
                 // Double-Checked Disk Reload ( ->): another sibling node or process
-                // may have just completed issuance while we waited on `acme.lock`!
+                // may have just completed issuance (or entered backoff) while we waited on `acme.lock`!
                 let pre_disk = Self::try_load_valid_disk_cert(&crt_path, &key_path).await;
                 if let Some((ref disk_mat, status)) = pre_disk
                     && !status.is_expired
                     && !status.needs_renewal
                 {
                     self.backoff.remove(cache_key);
-                    self.managed.insert(
-                        cache_key.to_owned(),
-                        ManagedPolicyEntry {
-                            policy: policy.clone(),
-                            material: Arc::clone(disk_mat),
-                            manual_mtimes: None,
-                        },
-                    );
+                    if !background_only || self.is_key_referenced(cache_key) {
+                        self.managed.insert(
+                            cache_key.to_owned(),
+                            ManagedPolicyEntry {
+                                policy: policy.clone(),
+                                material: Arc::clone(disk_mat),
+                                manual_mtimes: None,
+                            },
+                        );
+                    }
                     return Ok(Arc::clone(disk_mat));
+                }
+
+                let post_lock_backoff = self.backoff.get(cache_key).and_then(|bo| {
+                    let now = Instant::now();
+                    (now < bo.retry_after).then(|| bo.retry_after.saturating_duration_since(now))
+                });
+                if let Some(rem) = post_lock_backoff {
+                    if let Some((disk_mat, status)) = pre_disk
+                        && !status.is_expired
+                    {
+                        return Ok(disk_mat);
+                    }
+                    bail!(
+                        "ACME issuance for '{cache_key}' is in retry backoff window ({}s remaining)",
+                        rem.as_secs().max(1)
+                    );
                 }
 
                 let issue_res = match policy {
@@ -541,14 +645,16 @@ impl CertManager {
                     Ok(fresh) => {
                         let arc_mat = Arc::new(fresh);
                         self.backoff.remove(cache_key);
-                        self.managed.insert(
-                            cache_key.to_owned(),
-                            ManagedPolicyEntry {
-                                policy: policy.clone(),
-                                material: Arc::clone(&arc_mat),
-                                manual_mtimes: None,
-                            },
-                        );
+                        if !background_only || self.is_key_referenced(cache_key) {
+                            self.managed.insert(
+                                cache_key.to_owned(),
+                                ManagedPolicyEntry {
+                                    policy: policy.clone(),
+                                    material: Arc::clone(&arc_mat),
+                                    manual_mtimes: None,
+                                },
+                            );
+                        }
                         Ok(arc_mat)
                     }
                     Err(err) => {
@@ -561,29 +667,33 @@ impl CertManager {
                                 "ACME renewal failed for '{cache_key}' ({err:#}); continuing with existing valid certificate ({}s remaining), retry in 12h",
                                 status.remaining_secs
                             );
-                            self.backoff.insert(
-                                cache_key.to_owned(),
-                                FailureBackoff {
-                                    retry_after: Instant::now() + CERT_RENEWAL_CHECK_INTERVAL,
-                                },
-                            );
-                            self.managed.insert(
-                                cache_key.to_owned(),
-                                ManagedPolicyEntry {
-                                    policy: policy.clone(),
-                                    material: Arc::clone(&fallback_mat),
-                                    manual_mtimes: None,
-                                },
-                            );
+                            if !background_only || self.is_key_referenced(cache_key) {
+                                self.backoff.insert(
+                                    cache_key.to_owned(),
+                                    FailureBackoff {
+                                        retry_after: Instant::now() + CERT_RENEWAL_CHECK_INTERVAL,
+                                    },
+                                );
+                                self.managed.insert(
+                                    cache_key.to_owned(),
+                                    ManagedPolicyEntry {
+                                        policy: policy.clone(),
+                                        material: Arc::clone(&fallback_mat),
+                                        manual_mtimes: None,
+                                    },
+                                );
+                            }
                             return Ok(fallback_mat);
                         }
 
-                        self.backoff.insert(
-                            cache_key.to_owned(),
-                            FailureBackoff {
-                                retry_after: Instant::now() + CERT_TRANSIENT_RETRY_BACKOFF,
-                            },
-                        );
+                        if !background_only || self.is_key_referenced(cache_key) {
+                            self.backoff.insert(
+                                cache_key.to_owned(),
+                                FailureBackoff {
+                                    retry_after: Instant::now() + CERT_TRANSIENT_RETRY_BACKOFF,
+                                },
+                            );
+                        }
                         Err(err)
                     }
                 }
@@ -599,6 +709,10 @@ impl CertManager {
             .collect();
 
         for (key, policy) in active_keys {
+            if !self.is_key_referenced(&key) {
+                self.prune_key_if_unreferenced(&key);
+                continue;
+            }
             if let Err(err) = self.resolve_policy(&key, &policy, true).await {
                 warn!("background certificate renewal check for '{key}' failed: {err:#}");
             } else {
@@ -835,6 +949,176 @@ mod tests {
             tokio::fs::read_to_string(&secret_path).await.unwrap(),
             "{\"secret\":true}"
         );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_acme_720s_foreground_backoff_and_non_blocking_async_renewal() {
+        let dir = std::env::temp_dir().join(format!(
+            "soga_cert_backoff_async_{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "node_id=1\nlog_file_dir={}\ncert_mode=dns\ndns_provider=cloudflare",
+                    dir.display()
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        let mgr = CertManager::new(conf);
+        let spec1 = NodeSpec::new(1, ServerType::Vless);
+
+        // 1. No valid cert on disk: 1st resolve_for_node fails offline (missing Cloudflare credentials) and sets 720s backoff.
+        let mut pnode_missing = PanelNodeConfig::new(ServerType::Vless, 443);
+        pnode_missing.tls_mode = TlsMode::Tls;
+        pnode_missing.host = "backoff-check.example.com".to_owned();
+
+        let err1 = mgr
+            .resolve_for_node(spec1, &pnode_missing)
+            .await
+            .unwrap_err();
+        assert!(
+            err1.to_string().contains("Cloudflare") || err1.to_string().contains("CF_"),
+            "unexpected 1st error: {err1:#}"
+        );
+
+        // Subsequent foreground `resolve_for_node` calls (e.g. 60s panel pull) MUST hit the 720s retry backoff!
+        let err2 = mgr
+            .resolve_for_node(spec1, &pnode_missing)
+            .await
+            .unwrap_err();
+        assert!(
+            err2.to_string().contains("in retry backoff window"),
+            "foreground resolve_for_node must honor 720s backoff, got: {err2:#}"
+        );
+
+        // 2. Valid disk cert inside `< 1/3` renewal window (20d left out of 90d):
+        //    Foreground `resolve_for_node` MUST return immediately with existing cert without blocking
+        //    even while `acme_task_mutex` is held, and trigger background async renewal!
+        let now = OffsetDateTime::now_utc();
+        let kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params =
+            CertificateParams::new(vec!["async-renew.example.com".to_owned()]).unwrap();
+        params.not_before = now - TimeDuration::days(70);
+        params.not_after = now + TimeDuration::days(20);
+        let cert = params.self_signed(&kp).unwrap();
+        let cert_pem = cert.pem();
+        let key_pem = kp.serialize_pem();
+        let expected_mat = ResolvedTlsMaterial::from_pem_str(&cert_pem, &key_pem).unwrap();
+
+        atomic_write_cert_pair(
+            &dir.join("async-renew.example.com.crt"),
+            &dir.join("async-renew.example.com.key"),
+            &cert_pem,
+            &key_pem,
+        )
+        .await
+        .unwrap();
+
+        let spec2 = NodeSpec::new(2, ServerType::Vless);
+        let mut pnode_renew = PanelNodeConfig::new(ServerType::Vless, 443);
+        pnode_renew.tls_mode = TlsMode::Tls;
+        pnode_renew.host = "async-renew.example.com".to_owned();
+
+        let acme_lock_hold = mgr.acme_task_mutex.lock().await;
+        let returned_mat = tokio::time::timeout(
+            Duration::from_millis(200),
+            mgr.resolve_for_node(spec2, &pnode_renew),
+        )
+        .await
+        .expect("resolve_for_node must not block on background < 1/3 renewal")
+        .unwrap()
+        .expect("existing valid cert returned");
+        assert_eq!(
+            returned_mat.fingerprint_sha256,
+            expected_mat.fingerprint_sha256
+        );
+
+        // Release `acme_task_mutex` so the spawned background renewal task proceeds (and fails fast on occupied_port)
+        drop(acme_lock_hold);
+        for _ in 0..40 {
+            if mgr
+                .backoff
+                .iter()
+                .any(|e| e.key().contains("async-renew.example.com"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            mgr.backoff
+                .iter()
+                .any(|e| e.key().contains("async-renew.example.com")),
+            "background async renewal task must have run and recorded 12h backoff on transient failure"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_cert_manager_prunes_unreferenced_policies_on_domain_change_tls_disable_and_remove() {
+        let dir = std::env::temp_dir().join(format!(
+            "soga_cert_prune_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "node_id=1\nlog_file_dir={}\ncert_mode=self",
+                    dir.display()
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        let mgr = CertManager::new(conf);
+        let spec1 = NodeSpec::new(1, ServerType::Vless);
+        let spec2 = NodeSpec::new(2, ServerType::Trojan);
+
+        let mut p1 = PanelNodeConfig::new(ServerType::Vless, 443);
+        p1.tls_mode = TlsMode::Tls;
+        p1.host = "old-domain.example.com".to_owned();
+        mgr.resolve_for_node(spec1, &p1).await.unwrap();
+        assert_eq!(mgr.managed.len(), 1);
+        assert!(
+            mgr.managed
+                .iter()
+                .any(|e| e.key().contains("old-domain.example.com"))
+        );
+
+        // 1. Node 1 switches domain -> old-domain is immediately pruned from `managed`!
+        p1.host = "shared-domain.example.com".to_owned();
+        mgr.resolve_for_node(spec1, &p1).await.unwrap();
+        assert_eq!(mgr.managed.len(), 1);
+        assert!(
+            !mgr.managed
+                .iter()
+                .any(|e| e.key().contains("old-domain.example.com"))
+        );
+
+        // 2. Node 2 shares `shared-domain.example.com`; removing Node 1 keeps policy alive for Node 2
+        let mut p2 = PanelNodeConfig::new(ServerType::Trojan, 8443);
+        p2.tls_mode = TlsMode::Tls;
+        p2.host = "shared-domain.example.com".to_owned();
+        mgr.resolve_for_node(spec2, &p2).await.unwrap();
+        assert_eq!(mgr.managed.len(), 1);
+
+        mgr.remove_node(&spec1);
+        assert_eq!(mgr.managed.len(), 1);
+
+        // 3. Node 2 disables TLS -> last reference dropped, `managed` becomes empty!
+        p2.tls_mode = TlsMode::None;
+        assert!(mgr.resolve_for_node(spec2, &p2).await.unwrap().is_none());
+        assert!(mgr.managed.is_empty());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

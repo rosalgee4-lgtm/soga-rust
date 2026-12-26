@@ -1,5 +1,6 @@
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use anyhow::{Result, bail};
@@ -9,6 +10,7 @@ use soga_crypto::stream::StreamCipher;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::buffer::PooledBuf;
+use crate::transport::tls::VisionDirectControl;
 /// Maximum plaintext bytes per written record (: `0x2000`).
 pub const VLESS_ENC_MAX_RECORD_PLAINTEXT: usize = 0x2000;
 
@@ -36,11 +38,43 @@ pub enum PendingClientReadState {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DirectWriteXorState {
+    Header { buf: [u8; 5], filled: usize },
+    Body { remaining: usize },
+    RawPassthrough,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DirectReadXorState {
+    ExpectHeader,
+    DeliverHeader {
+        hdr: [u8; 5],
+        offset: usize,
+        body_remaining: usize,
+        passthrough_after: bool,
+    },
+    Body {
+        remaining: usize,
+    },
+    RawPassthrough,
+}
+
+#[inline]
+const fn is_tls_record_header_prefix(hdr: &[u8; 5]) -> bool {
+    matches!(hdr[0], 0x14..=0x17) && hdr[1] == 0x03 && hdr[2] <= 0x04
+}
+
 /// Post-Quantum VLESS Native Encryption AEAD record stream.
 ///
 /// Frames application data into `[0x17, 0x03, 0x03, CipherLen: u16 BE][AEAD_Ciphertext + 16B Tag]`
 /// with plaintext 5-byte AAD, big-endian 12B nonces, and optional stateful `Aes256Ctr` 5-byte
 /// record header XOR obfuscation (`xor_mode == Random`).
+///
+/// When paired with `xtls-rprx-vision` via a shared [`VisionDirectControl`], switches cleanly
+/// out of AEAD record framing once `VISION_CMD_DIRECT (0x02)` transitions each direction into
+/// direct TLS 1.3 record passthrough (preserving 5-byte TLS record header XOR masking when
+/// `xor_mode == Random`).
 pub struct VlessEncryptedStream<S> {
     inner: S,
     read_aead: AeadCipher,
@@ -55,6 +89,9 @@ pub struct VlessEncryptedStream<S> {
     write_wire_buf: BytesMut,
     write_offset: usize,
     pending_client_read: Option<PendingClientReadState>,
+    direct_ctrl: Option<Arc<VisionDirectControl>>,
+    direct_write_xor: DirectWriteXorState,
+    direct_read_xor: DirectReadXorState,
 }
 
 impl<S> VlessEncryptedStream<S> {
@@ -89,6 +126,91 @@ impl<S> VlessEncryptedStream<S> {
             write_wire_buf: initial_write_prefix,
             write_offset: 0,
             pending_client_read,
+            direct_ctrl: None,
+            direct_write_xor: DirectWriteXorState::Header {
+                buf: [0u8; 5],
+                filled: 0,
+            },
+            direct_read_xor: DirectReadXorState::ExpectHeader,
+        }
+    }
+
+    pub fn with_direct_control(
+        mut self,
+        direct_ctrl: Option<Arc<VisionDirectControl>>,
+    ) -> Self {
+        self.direct_ctrl = direct_ctrl;
+        self
+    }
+
+    #[inline]
+    fn is_read_direct(&self) -> bool {
+        self.direct_ctrl
+            .as_ref()
+            .is_some_and(|c| c.is_read_direct())
+    }
+
+    #[inline]
+    fn is_write_direct(&self) -> bool {
+        self.direct_ctrl
+            .as_ref()
+            .is_some_and(|c| c.is_write_direct())
+    }
+
+    fn encode_direct_xor(&mut self, mut src: &[u8]) {
+        while !src.is_empty() {
+            match &mut self.direct_write_xor {
+                DirectWriteXorState::Header { buf, filled } => {
+                    let take = (5 - *filled).min(src.len());
+                    buf[*filled..*filled + take].copy_from_slice(&src[..take]);
+                    *filled += take;
+                    src = &src[take..];
+                    if *filled == 5 {
+                        let hdr = *buf;
+                        if is_tls_record_header_prefix(&hdr) {
+                            let body_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+                            let mut masked = hdr;
+                            if let Some(xor_stream) = &mut self.write_hdr_xor {
+                                xor_stream.apply_keystream(&mut masked);
+                            }
+                            self.write_wire_buf.extend_from_slice(&masked);
+                            self.direct_write_xor = if body_len > 0 {
+                                DirectWriteXorState::Body {
+                                    remaining: body_len,
+                                }
+                            } else {
+                                DirectWriteXorState::Header {
+                                    buf: [0u8; 5],
+                                    filled: 0,
+                                }
+                            };
+                        } else {
+                            self.write_wire_buf.extend_from_slice(&hdr);
+                            if !src.is_empty() {
+                                self.write_wire_buf.extend_from_slice(src);
+                            }
+                            self.direct_write_xor = DirectWriteXorState::RawPassthrough;
+                            break;
+                        }
+                    }
+                }
+                DirectWriteXorState::Body { remaining } => {
+                    let take = (*remaining).min(src.len());
+                    self.write_wire_buf.extend_from_slice(&src[..take]);
+                    *remaining -= take;
+                    src = &src[take..];
+                    if *remaining == 0 {
+                        self.direct_write_xor = DirectWriteXorState::Header {
+                            buf: [0u8; 5],
+                            filled: 0,
+                        };
+                    }
+                }
+                DirectWriteXorState::RawPassthrough => {
+                    self.write_wire_buf.extend_from_slice(src);
+                    break;
+                }
+            }
         }
     }
 
@@ -302,6 +424,146 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessEncryptedStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
+            if this.is_read_direct() && this.pending_record_header.is_none() {
+                if this.read_hdr_xor.is_none() {
+                    if !this.read_wire_buf.is_empty() {
+                        let n = buf.remaining().min(this.read_wire_buf.len());
+                        buf.put_slice(&this.read_wire_buf.split_to(n));
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Pin::new(&mut this.inner).poll_read(cx, buf);
+                }
+
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+
+                loop {
+                    match this.direct_read_xor {
+                        DirectReadXorState::RawPassthrough => {
+                            if !this.read_wire_buf.is_empty() {
+                                let n = buf.remaining().min(this.read_wire_buf.len());
+                                buf.put_slice(&this.read_wire_buf.split_to(n));
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Pin::new(&mut this.inner).poll_read(cx, buf);
+                        }
+                        DirectReadXorState::DeliverHeader {
+                            hdr,
+                            mut offset,
+                            body_remaining,
+                            passthrough_after,
+                        } => {
+                            let n = (5 - offset).min(buf.remaining());
+                            buf.put_slice(&hdr[offset..offset + n]);
+                            offset += n;
+                            if offset == 5 {
+                                this.direct_read_xor = if passthrough_after {
+                                    DirectReadXorState::RawPassthrough
+                                } else if body_remaining > 0 {
+                                    DirectReadXorState::Body {
+                                        remaining: body_remaining,
+                                    }
+                                } else {
+                                    DirectReadXorState::ExpectHeader
+                                };
+                            } else {
+                                this.direct_read_xor = DirectReadXorState::DeliverHeader {
+                                    hdr,
+                                    offset,
+                                    body_remaining,
+                                    passthrough_after,
+                                };
+                            }
+                            return Poll::Ready(Ok(()));
+                        }
+                        DirectReadXorState::Body { mut remaining } => {
+                            if !this.read_wire_buf.is_empty() {
+                                let n = remaining
+                                    .min(this.read_wire_buf.len())
+                                    .min(buf.remaining());
+                                buf.put_slice(&this.read_wire_buf.split_to(n));
+                                remaining -= n;
+                                this.direct_read_xor = if remaining > 0 {
+                                    DirectReadXorState::Body { remaining }
+                                } else {
+                                    DirectReadXorState::ExpectHeader
+                                };
+                                return Poll::Ready(Ok(()));
+                            }
+                            if buf.remaining() <= remaining {
+                                let before = buf.filled().len();
+                                match Pin::new(&mut this.inner).poll_read(cx, buf) {
+                                    Poll::Ready(Ok(())) => {
+                                        let got = buf.filled().len() - before;
+                                        remaining -= got;
+                                        this.direct_read_xor = if remaining > 0 {
+                                            DirectReadXorState::Body { remaining }
+                                        } else {
+                                            DirectReadXorState::ExpectHeader
+                                        };
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    other => return other,
+                                }
+                            }
+                        }
+                        DirectReadXorState::ExpectHeader => {
+                            if this.read_wire_buf.len() >= 5 {
+                                let raw5 = this.read_wire_buf.split_to(5);
+                                let raw_arr = [raw5[0], raw5[1], raw5[2], raw5[3], raw5[4]];
+                                let mut mask = [0u8; 5];
+                                if let Some(xor_stream) = &mut this.read_hdr_xor {
+                                    xor_stream.apply_keystream(&mut mask);
+                                }
+                                let unmasked = [
+                                    raw_arr[0] ^ mask[0],
+                                    raw_arr[1] ^ mask[1],
+                                    raw_arr[2] ^ mask[2],
+                                    raw_arr[3] ^ mask[3],
+                                    raw_arr[4] ^ mask[4],
+                                ];
+                                if is_tls_record_header_prefix(&unmasked) {
+                                    let body_len =
+                                        usize::from(u16::from_be_bytes([unmasked[3], unmasked[4]]));
+                                    this.direct_read_xor = DirectReadXorState::DeliverHeader {
+                                        hdr: unmasked,
+                                        offset: 0,
+                                        body_remaining: body_len,
+                                        passthrough_after: false,
+                                    };
+                                } else {
+                                    this.direct_read_xor = DirectReadXorState::DeliverHeader {
+                                        hdr: raw_arr,
+                                        offset: 0,
+                                        body_remaining: 0,
+                                        passthrough_after: true,
+                                    };
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    this.read_wire_buf.reserve(8192);
+                    match tokio_util::io::poll_read_buf(
+                        Pin::new(&mut this.inner),
+                        cx,
+                        &mut *this.read_wire_buf,
+                    ) {
+                        Poll::Ready(Ok(0)) => {
+                            if this.read_wire_buf.is_empty() {
+                                return Poll::Ready(Ok(()));
+                            }
+                            this.direct_read_xor = DirectReadXorState::RawPassthrough;
+                        }
+                        Poll::Ready(Ok(_)) => {}
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+            }
+
             match this.try_decode_record() {
                 Ok(Some(plain)) => {
                     if plain.is_empty() {
@@ -346,6 +608,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
+        if this.is_write_direct() {
+            if this.write_hdr_xor.is_none()
+                || matches!(this.direct_write_xor, DirectWriteXorState::RawPassthrough)
+            {
+                if !this.write_wire_buf.is_empty() {
+                    match this.poll_drain_writes(cx) {
+                        Poll::Ready(Ok(())) => {}
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+
+            if this.write_wire_buf.len() >= 32 * 1024 {
+                match this.poll_drain_writes(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+
+            let take = buf.len().min(0x4000);
+            this.encode_direct_xor(&buf[..take]);
+            let _ = this.poll_drain_writes(cx)?;
+            return Poll::Ready(Ok(take));
+        }
+
         if this.write_wire_buf.len() >= 32 * 1024 {
             match this.poll_drain_writes(cx) {
                 Poll::Ready(Ok(())) => {}
@@ -383,6 +676,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        if let DirectWriteXorState::Header { buf, filled } = this.direct_write_xor
+            && filled > 0
+        {
+            this.write_wire_buf.extend_from_slice(&buf[..filled]);
+            this.direct_write_xor = DirectWriteXorState::RawPassthrough;
+        }
         match this.poll_drain_writes(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),

@@ -149,7 +149,19 @@ impl InboundChain {
         mut meta: ConnectionMeta,
     ) -> Result<InboundOutcome> {
         for (idx, layer) in self.transports.iter().enumerate() {
-            match layer.upgrade_outcome(stream, meta).await? {
+            let upgraded = match layer.upgrade_outcome(stream, meta).await {
+                Ok(u) => u,
+                Err(err) => {
+                    if err
+                        .downcast_ref::<crate::transport::reality::inbound::RealityMirroredError>()
+                        .is_some()
+                    {
+                        return Ok(InboundOutcome::Drained);
+                    }
+                    return Err(err);
+                }
+            };
+            match upgraded {
                 InboundUpgrade::Single(next_stream, next_meta) => {
                     stream = next_stream;
                     meta = next_meta;

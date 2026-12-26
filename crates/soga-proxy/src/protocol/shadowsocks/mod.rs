@@ -96,6 +96,43 @@ pub fn decode_ss2022_psk(raw: &str, expected_len: usize) -> Result<Vec<u8>> {
     Ok(digest[..expected_len].to_vec())
 }
 
+/// Decodes a Shadowsocks-2022 user `uPSK` of `expected_len` bytes (`16` or `32`):
+/// 1. Tries standard Base64 decoding (`STANDARD` or `STANDARD_NO_PAD`):
+///    - returns `decoded` when `decoded.len() == expected_len`;
+///    - derives `SHA-256(decoded)[..expected_len]` when `decoded` is a longer Base64 PSK;
+/// 2. Falls back to raw UTF-8 prefix `&secret.as_bytes()[..expected_len]` when Base64 decoding
+///    fails or does not yield `expected_len` bytes and `secret.len() >= expected_len`
+///    (e.g. 36-byte UUID strings issued by v2board / Xboard / xiaov2board / PPanel);
+/// 3. Rejects credentials shorter than `expected_len`.
+pub fn decode_ss2022_user_psk(raw: &str, expected_len: usize) -> Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    if let Ok(decoded) = STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed.trim_end_matches('=')))
+    {
+        if decoded.len() == expected_len {
+            return Ok(decoded);
+        }
+        if decoded.len() > expected_len && (decoded.len() == 32 || trimmed.ends_with('=')) {
+            let digest = Sha256::digest(&decoded);
+            if expected_len > digest.len() {
+                bail!("unsupported ss2022 expected key length: {expected_len}");
+            }
+            return Ok(digest[..expected_len].to_vec());
+        }
+    }
+    if trimmed.len() >= expected_len {
+        return Ok(trimmed.as_bytes()[..expected_len].to_vec());
+    }
+    if raw.len() >= expected_len {
+        return Ok(raw.as_bytes()[..expected_len].to_vec());
+    }
+    bail!(
+        "ss2022 user key is too short ({} bytes, needs {expected_len})",
+        trimmed.len()
+    )
+}
+
 /// Parses a `:`-delimited Shadowsocks-2022 PSK chain (`iPSK_0:iPSK_1:...:uPSK`).
 pub fn decode_ss2022_psk_chain(spec: &str, expected_len: usize) -> Result<Vec<Vec<u8>>> {
     let parts: Vec<&str> = spec
@@ -1484,5 +1521,224 @@ mod tests {
             assert_eq!(&resp, b"srv-resp");
         };
         tokio::join!(srv_fut, cli_fut);
+    }
+
+    #[tokio::test]
+    async fn test_ss2022_uuid_plaintext_upsk_and_per_session_outbound_udp_session_id() {
+        use crate::{BoxDatagram, BoxFuture, BoxStream, OutboundConnector};
+
+        // 1. `#7`: UUID / plaintext `uPSK` fallback for both AES-128 (16B) and AES-256 (32B),
+        //    while skipping too-short invalid credentials.
+        for (cipher_name, key_len) in [
+            ("2022-blake3-aes-128-gcm", 16usize),
+            ("2022-blake3-aes-256-gcm", 32usize),
+        ] {
+            let method = ShadowsocksMethod::from_name(cipher_name).unwrap();
+            let i_psk_b64 = STANDARD.encode(vec![0x3Au8; key_len]);
+            let panel_uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+            let hex_no_dash = "e10adc3949ba59abbe56e057f20f883e";
+            let short_invalid = "too-short";
+
+            let inbound = Arc::new(
+                ShadowsocksInbound::new(
+                    ShadowsocksInboundConfig {
+                        method,
+                        server_psk: Some(i_psk_b64.clone()),
+                        invalid_access: BanConfig::default(),
+                        ip_cache: None,
+                    },
+                    &[
+                        ss_user(501, panel_uuid),
+                        ss_user(502, hex_no_dash),
+                        ss_user(503, short_invalid),
+                    ],
+                )
+                .unwrap(),
+            );
+
+            for (expected_uid, raw_secret) in [(501u32, panel_uuid), (502u32, hex_no_dash)] {
+                let client_upsk_b64 = STANDARD.encode(&raw_secret.as_bytes()[..key_len]);
+                let outbound = ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
+                    server_addr: TargetAddr::new("127.0.0.1", 9400),
+                    method,
+                    password: format!("{i_psk_b64}:{client_upsk_b64}"),
+                })
+                .unwrap();
+
+                let (cli_io, srv_io) = tokio::io::duplex(32 * 1024);
+                let dst = TargetAddr::new("uuid-ss2022.example", 443);
+                let in_c = Arc::clone(&inbound);
+                let srv = async move {
+                    let meta = ConnectionMeta::new(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)), 50000),
+                        "tcp",
+                    );
+                    match in_c.handle_stream(Box::new(srv_io), meta).await.unwrap() {
+                        InboundOutcome::Stream { mut stream, meta } => {
+                            assert_eq!(meta.user_id, Some(expected_uid));
+                            let mut buf = [0u8; 7];
+                            stream.read_exact(&mut buf).await.unwrap();
+                            assert_eq!(&buf, b"uuid-ok");
+                            stream.write_all(b"pong22").await.unwrap();
+                            stream.shutdown().await.unwrap();
+                        }
+                        _ => panic!("expected SS2022 stream"),
+                    }
+                };
+                let cli = async move {
+                    let mut s = outbound
+                        .handshake_stream(Box::new(cli_io), &dst)
+                        .await
+                        .unwrap();
+                    s.write_all(b"uuid-ok").await.unwrap();
+                    s.flush().await.unwrap();
+                    let mut resp = Vec::new();
+                    s.read_to_end(&mut resp).await.unwrap();
+                    assert_eq!(&resp, b"pong22");
+                };
+                tokio::join!(srv, cli);
+            }
+        }
+
+        // 2. `#73`: Concurrent `connect_datagram` calls on ONE `ShadowsocksOutbound` instance
+        //    must generate independent random `client_session_id`s without cross-stream interference.
+        struct SessionMockDatagram {
+            inbound: Arc<ShadowsocksInbound>,
+            wire_peer: SocketAddr,
+            expected_server: TargetAddr,
+            replies: tokio::sync::Mutex<Vec<Bytes>>,
+        }
+
+        impl AsyncDatagram for SessionMockDatagram {
+            fn send_to<'a>(
+                &'a self,
+                payload: &'a [u8],
+                target: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<usize>> {
+                Box::pin(async move {
+                    assert_eq!(target, &self.expected_server);
+                    let (uid, inner_dst, plain) = self
+                        .inbound
+                        .decrypt_udp_packet_from_peer(
+                            Bytes::copy_from_slice(payload),
+                            self.wire_peer,
+                            self.wire_peer.ip(),
+                        )
+                        .await
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let resp = self
+                        .inbound
+                        .encrypt_udp_packet_to_peer(uid, self.wire_peer, &inner_dst, &plain)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    self.replies.lock().await.push(resp);
+                    Ok(payload.len())
+                })
+            }
+
+            fn recv_from<'a>(&'a self) -> BoxFuture<'a, io::Result<(Bytes, TargetAddr)>> {
+                Box::pin(async move {
+                    let pkt = self
+                        .replies
+                        .lock()
+                        .await
+                        .pop()
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "empty"))?;
+                    Ok((pkt, self.expected_server.clone()))
+                })
+            }
+        }
+
+        struct SessionMockConnector {
+            inbound: Arc<ShadowsocksInbound>,
+            expected_server: TargetAddr,
+            seq: AtomicUsize,
+        }
+
+        impl OutboundConnector for SessionMockConnector {
+            fn protocol_name(&self) -> &'static str {
+                "session-mock"
+            }
+
+            fn connect_stream<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+                _meta: &'a ConnectionMeta,
+            ) -> BoxFuture<'a, Result<BoxStream>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+
+            fn connect_datagram<'a>(
+                &'a self,
+                meta: &'a ConnectionMeta,
+            ) -> BoxFuture<'a, Result<BoxDatagram>> {
+                let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let wire_peer = SocketAddr::new(meta.peer_addr.ip(), 45_000 + n as u16);
+                let inbound = Arc::clone(&self.inbound);
+                let expected_server = self.expected_server.clone();
+                Box::pin(async move {
+                    Ok(Box::new(SessionMockDatagram {
+                        inbound,
+                        wire_peer,
+                        expected_server,
+                        replies: tokio::sync::Mutex::new(Vec::new()),
+                    }) as BoxDatagram)
+                })
+            }
+        }
+
+        let method = ShadowsocksMethod::from_name("2022-blake3-aes-128-gcm").unwrap();
+        let i_psk = STANDARD.encode([0x44u8; 16]);
+        let u_psk = STANDARD.encode([0x88u8; 16]);
+        let inbound = Arc::new(
+            ShadowsocksInbound::new(
+                ShadowsocksInboundConfig {
+                    method,
+                    server_psk: Some(i_psk.clone()),
+                    invalid_access: BanConfig::default(),
+                    ip_cache: None,
+                },
+                &[ss_user(901, &u_psk)],
+            )
+            .unwrap(),
+        );
+        let server_addr = TargetAddr::new("ss2022-up.internal", 9388);
+        let lower = Arc::new(SessionMockConnector {
+            inbound: Arc::clone(&inbound),
+            expected_server: server_addr.clone(),
+            seq: AtomicUsize::new(0),
+        });
+        let outbound = ShadowsocksOutbound::with_lower(
+            ShadowsocksOutboundConfig {
+                server_addr,
+                method,
+                password: format!("{i_psk}:{u_psk}"),
+            },
+            lower,
+        )
+        .unwrap();
+
+        let meta = ConnectionMeta::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 8, 7)), 30000),
+            "udp",
+        );
+        let sess_a = outbound.connect_datagram(&meta).await.unwrap();
+        let sess_b = outbound.connect_datagram(&meta).await.unwrap();
+
+        let dst_a = TargetAddr::new("1.1.1.1", 53);
+        let dst_b = TargetAddr::new("8.8.8.8", 53);
+        sess_a.send_to(b"query-from-a", &dst_a).await.unwrap();
+        sess_b.send_to(b"query-from-b", &dst_b).await.unwrap();
+
+        // Inbound MUST see 2 distinct SS2022 `client_session_id`s in `udp_sessions`!
+        assert_eq!(inbound.ss2022_udp_session_counts().0, 2);
+        assert_eq!(inbound.ss2022_peer_udp_session_count(), 2);
+
+        let (rep_a, from_a) = sess_a.recv_from().await.unwrap();
+        assert_eq!(from_a, dst_a);
+        assert_eq!(&rep_a[..], b"query-from-a");
+
+        let (rep_b, from_b) = sess_b.recv_from().await.unwrap();
+        assert_eq!(from_b, dst_b);
+        assert_eq!(&rep_b[..], b"query-from-b");
     }
 }

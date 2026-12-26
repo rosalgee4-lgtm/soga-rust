@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Result, bail};
 use soga_config::{Conf, ServerType};
 
-use crate::db::{Db, escape_sql_str, row_f64, row_i64, row_string, row_u32, row_u64};
+use crate::db::{Db, escape_sql_str, row_f64, row_i64, row_opt_f64, row_string, row_u32, row_u64};
 use crate::serde_util::normalize_detect_list_rule;
 use crate::sspanel::node::{check_sspanel_protocol, parse_sspanel_node};
 use crate::sspanel::user::{RawSspanelUser, convert_sspanel_users};
@@ -72,7 +72,7 @@ pub fn sql_batch_update_user_traffic(
     if traffic.is_empty() {
         return None;
     }
-    let eff_rate = if rate.is_finite() && rate > 0.0 {
+    let eff_rate = if rate.is_finite() && rate >= 0.0 {
         rate
     } else {
         1.0
@@ -143,7 +143,7 @@ pub fn sql_insert_user_traffic_log(
     if traffic.is_empty() {
         return None;
     }
-    let eff_rate = if rate.is_finite() && rate > 0.0 {
+    let eff_rate = if rate.is_finite() && rate >= 0.0 {
         rate
     } else {
         1.0
@@ -444,10 +444,10 @@ impl SspanelDbPanel {
                 .query_rows(&sql_select_traffic_rate(node_id))
                 .await?;
             let raw_rate = match rate_rows.first() {
-                Some(r) => row_f64(r, 0).unwrap_or(1.0),
+                Some(r) => row_opt_f64(r, 0).ok().flatten().unwrap_or(1.0),
                 None => 1.0,
             };
-            let rate = if raw_rate.is_finite() && raw_rate > 0.0 {
+            let rate = if raw_rate.is_finite() && raw_rate >= 0.0 {
                 raw_rate
             } else {
                 1.0

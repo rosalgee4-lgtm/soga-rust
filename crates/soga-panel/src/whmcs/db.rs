@@ -46,7 +46,7 @@ pub fn sql_batch_update_whmcs_traffic(
     if traffic.is_empty() {
         return Ok(None);
     }
-    let eff_rate = if rate.is_finite() && rate > 0.0 {
+    let eff_rate = if rate.is_finite() && rate >= 0.0 {
         rate
     } else {
         1.0
@@ -84,7 +84,7 @@ pub fn build_whmcs_db_node_config(
     }
 
     let mut node = PanelNodeConfig::new(server_type, whmcs.port as u16);
-    node.traffic_rate = if whmcs.rate.is_finite() && whmcs.rate > 0.0 {
+    node.traffic_rate = if whmcs.rate.is_finite() && whmcs.rate >= 0.0 {
         whmcs.rate
     } else {
         1.0

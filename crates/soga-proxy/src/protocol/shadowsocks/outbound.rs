@@ -41,7 +41,7 @@ enum OutboundKeys {
     Aead2022 {
         kind: AeadCipherKind,
         /// Identity PSKs (`0..n-1`) followed by user PSK (`last`).
-        psk_chain: Vec<Vec<u8>>,
+        psk_chain: Arc<[Vec<u8>]>,
         udp_client_session_id: u64,
         udp_packet_counter: AtomicU64,
     },
@@ -82,7 +82,7 @@ impl ShadowsocksOutbound {
                 }
                 OutboundKeys::Aead2022 {
                     kind,
-                    psk_chain,
+                    psk_chain: psk_chain.into(),
                     udp_client_session_id: rand::random::<u64>(),
                     udp_packet_counter: AtomicU64::new(0),
                 }
@@ -181,6 +181,22 @@ impl ShadowsocksOutbound {
     /// Decodes a server->client Shadowsocks UDP response packet.
     pub fn decode_udp_packet(&self, packet: &[u8]) -> Result<(TargetAddr, Bytes)> {
         decode_outbound_udp_packet(&self.keys, packet)
+    }
+
+    /// Creates per-session UDP keys with a fresh random `client_session_id` and zeroed packet counter
+    /// for SS2022 so concurrent UDP sessions never share a fixed session ID.
+    fn session_udp_keys(&self) -> Arc<OutboundKeys> {
+        match self.keys.as_ref() {
+            OutboundKeys::Aead { .. } => Arc::clone(&self.keys),
+            OutboundKeys::Aead2022 {
+                kind, psk_chain, ..
+            } => Arc::new(OutboundKeys::Aead2022 {
+                kind: *kind,
+                psk_chain: Arc::clone(psk_chain),
+                udp_client_session_id: rand::random::<u64>(),
+                udp_packet_counter: AtomicU64::new(0),
+            }),
+        }
     }
 }
 
@@ -432,12 +448,13 @@ impl OutboundConnector for ShadowsocksOutbound {
         meta: &'a ConnectionMeta,
     ) -> BoxFuture<'a, Result<BoxDatagram>> {
         Box::pin(async move {
+            let session_keys = self.session_udp_keys();
             if let Some(lower) = &self.lower {
                 let inner = lower.connect_datagram(meta).await?;
                 return Ok(Box::new(SsLowerDatagram {
                     inner,
                     server_addr: self.config.server_addr.clone(),
-                    keys: Arc::clone(&self.keys),
+                    keys: session_keys,
                 }) as BoxDatagram);
             }
 
@@ -457,7 +474,7 @@ impl OutboundConnector for ShadowsocksOutbound {
             socket.connect(remote).await?;
             Ok(Box::new(SsUdpSocketDatagram {
                 socket,
-                keys: Arc::clone(&self.keys),
+                keys: session_keys,
             }) as BoxDatagram)
         })
     }

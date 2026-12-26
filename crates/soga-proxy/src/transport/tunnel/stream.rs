@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use anyhow::{Result, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -103,6 +103,7 @@ pub struct TunnelCipherStream<S = BoxStream> {
     read_raw: BytesMut,
     decoded_queue: VecDeque<Bytes>,
     write_buf: BytesMut,
+    write_waker: Option<Waker>,
     eof: bool,
 }
 
@@ -145,7 +146,15 @@ impl<S> TunnelCipherStream<S> {
             read_raw: BytesMut::with_capacity(16 * 1024),
             decoded_queue: VecDeque::new(),
             write_buf: BytesMut::with_capacity(16 * 1024),
+            write_waker: None,
             eof: false,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -195,9 +204,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TunnelCipherStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.write_buf.is_empty() {
-            let _ = this.poll_drain_write_buf(cx, "tunnel cipher stream write zero");
-        }
         if matches!(this.read_state, ReadCipherState::Plain) {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
@@ -352,14 +358,34 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TunnelCipherStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if matches!(this.write_state, WriteCipherState::Plain) {
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
+            return match Pin::new(&mut this.inner).poll_write(cx, buf) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            };
         }
 
         if !this.write_buf.is_empty() {
-            std::task::ready!(this.poll_drain_write_buf(cx, "tunnel cipher stream write zero"))?;
+            match this.poll_drain_write_buf(cx, "tunnel cipher stream write zero") {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -429,21 +455,56 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TunnelCipherStream<S> {
         if let Poll::Ready(Err(e)) =
             this.poll_drain_write_buf(cx, "tunnel cipher stream write zero")
         {
+            this.write_waker = None;
             return Poll::Ready(Err(e));
         }
+        this.write_waker = None;
         Poll::Ready(Ok(take))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        std::task::ready!(this.poll_drain_write_buf(cx, "tunnel cipher stream flush zero"))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match this.poll_drain_write_buf(cx, "tunnel cipher stream flush zero") {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut this = self;
-        std::task::ready!(this.as_mut().poll_flush(cx))?;
-        Pin::new(&mut this.get_mut().inner).poll_shutdown(cx)
+        match this.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        let this_mut = this.get_mut();
+        match Pin::new(&mut this_mut.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this_mut.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this_mut.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 }
 
@@ -515,5 +576,49 @@ mod tests {
             assert_eq!(&got[..512], &[0x41u8; 512]);
             assert_eq!(&got[512..], b"end");
         }
+    }
+
+    #[tokio::test]
+    async fn test_tunnel_cipher_stream_split_duplex64_concurrent_read_never_clobbers_write_waker() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let method = TunnelCipherMethod::Aead(AeadCipherKind::Aes128Gcm);
+        let (a, b) = tokio::io::duplex(64);
+        let srv = TunnelCipherStream::new(a, method, "waker-pw");
+        let mut peer = TunnelCipherStream::new(b, method, "waker-pw");
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+
+        let large = vec![0x9Au8; 8192];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut got = [0u8; 4];
+            srv_rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping");
+        });
+        tokio::task::yield_now().await;
+
+        peer.write_all(b"ping").await.unwrap();
+        peer.flush().await.unwrap();
+        r_task.await.unwrap();
+
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), peer.read_to_end(&mut downloaded))
+            .await
+            .expect("TunnelCipherStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        assert_eq!(downloaded, expected);
     }
 }

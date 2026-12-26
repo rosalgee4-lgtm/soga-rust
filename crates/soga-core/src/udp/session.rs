@@ -94,12 +94,14 @@ impl soga_proxy::AsyncDatagram for PpV2OutboundDatagram {
 }
 
 /// Returns `true` for per-destination transient UDP `send_to` errors (such as an unreachable route,
-/// unsupported address family on a single packet, or oversized datagram `EMSGSIZE`) that must drop
-/// only the offending packet rather than tearing down the entire multi-target UDP association.
+/// broadcast `EACCES` permission denial, unsupported address family on a single packet, or oversized
+/// datagram `EMSGSIZE`) that must drop only the offending packet rather than tearing down the entire
+/// multi-target UDP association.
 fn is_per_destination_udp_send_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
-        io::ErrorKind::NetworkUnreachable
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::HostUnreachable
             | io::ErrorKind::AddrNotAvailable
             | io::ErrorKind::ConnectionRefused
@@ -111,7 +113,8 @@ fn is_per_destination_udp_send_error(err: &io::Error) -> bool {
     if let Some(code) = err.raw_os_error()
         && matches!(
             code,
-            libc::EAFNOSUPPORT
+            libc::EACCES
+                | libc::EAFNOSUPPORT
                 | libc::EMSGSIZE
                 | libc::ENETUNREACH
                 | libc::EHOSTUNREACH
@@ -124,7 +127,10 @@ fn is_per_destination_udp_send_error(err: &io::Error) -> bool {
     }
     #[cfg(windows)]
     if let Some(code) = err.raw_os_error()
-        && matches!(code, 10040 | 10047 | 10049 | 10051 | 10061 | 10064 | 10065)
+        && matches!(
+            code,
+            10013 | 10040 | 10047 | 10049 | 10051 | 10061 | 10064 | 10065
+        )
     {
         return true;
     }
@@ -155,7 +161,7 @@ impl UdpSession {
         H: FnMut(Bytes, TargetAddr) -> Fut,
         Fut: Future<Output = UdpPacketDecision>,
         FUp: FnMut(u64),
-        FDown: FnMut(u64),
+        FDown: FnMut(u64, &TargetAddr),
     {
         let mut stats = UdpSessionStats::default();
         if user_cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
@@ -203,7 +209,13 @@ impl UdpSession {
                                     stats.up_packets = stats.up_packets.saturating_add(1);
                                     on_up(pkt_len);
                                 }
-                                Err(e) if is_per_destination_udp_send_error(&e) => {}
+                                Err(e) if is_per_destination_udp_send_error(&e) => {
+                                    tracing::debug!(
+                                        target = %effective_target,
+                                        error = %e,
+                                        "dropping single UDP datagram due to per-destination send error"
+                                    );
+                                }
                                 Err(e) => return Err(e),
                             }
                         }
@@ -225,7 +237,7 @@ impl UdpSession {
                     client.send_to(&payload, &src_addr).await?;
                     stats.down_bytes = stats.down_bytes.saturating_add(pkt_len);
                     stats.down_packets = stats.down_packets.saturating_add(1);
-                    on_down(pkt_len);
+                    on_down(pkt_len, &src_addr);
                 }
 
                 _ = tokio::time::sleep(sleep_dur) => {
@@ -346,7 +358,8 @@ mod tests {
             move |n| {
                 up_c.fetch_add(n, Ordering::SeqCst);
             },
-            move |n| {
+            move |n, src| {
+                assert_eq!(*src, TargetAddr::from(echo_addr));
                 down_c.fetch_add(n, Ordering::SeqCst);
             },
         )
@@ -395,7 +408,7 @@ mod tests {
                     }
                 },
                 |_| {},
-                |_| {},
+                |_, _| {},
             ),
         )
         .await
@@ -407,10 +420,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_udp_session_ignores_per_destination_transient_send_errors() {
-        struct FlakyPerDestDatagram {
+                struct FlakyPerDestDatagram {
             inner: DirectUdpDatagram,
             unreach_port: u16,
             emsgsize_port: u16,
+            broadcast_port: u16,
         }
 
         impl soga_proxy::AsyncDatagram for FlakyPerDestDatagram {
@@ -431,6 +445,15 @@ mod tests {
                         return Err(io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
                         #[cfg(not(unix))]
                         return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "af"));
+                    }
+                    if target.port == self.broadcast_port {
+                        #[cfg(unix)]
+                        return Err(io::Error::from_raw_os_error(libc::EACCES));
+                        #[cfg(not(unix))]
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "broadcast EACCES",
+                        ));
                     }
                     self.inner.send_to(payload, target).await
                 })
@@ -465,6 +488,7 @@ mod tests {
             inner: DirectUdpDatagram::bind(&UdpSocketOptions::client_default()).unwrap(),
             unreach_port: 65531,
             emsgsize_port: 65532,
+            broadcast_port: 65533,
         });
 
         tx.send((
@@ -476,6 +500,12 @@ mod tests {
         tx.send((
             Bytes::from_static(b"drop-2"),
             TargetAddr::new("127.0.0.1", 65532),
+        ))
+        .await
+        .unwrap();
+        tx.send((
+            Bytes::from_static(b"drop-broadcast-eacces"),
+            TargetAddr::new("255.255.255.255", 65533),
         ))
         .await
         .unwrap();
@@ -496,7 +526,7 @@ mod tests {
                 }
             },
             |_| {},
-            |_| {},
+            |_, _| {},
         )
         .await
         .expect("transient per-destination send errors must not abort UDP session");

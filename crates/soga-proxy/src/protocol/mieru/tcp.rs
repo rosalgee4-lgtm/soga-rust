@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Result, bail};
@@ -508,36 +508,27 @@ pub fn spawn_server_tcp_underlay_with_cancel(
                     }
                 }
                 ProtocolType::CloseSessionRequest => {
-                    let resp_seq_opt = {
+                    let resp_seq = {
                         let mut guard = sessions.lock();
-                        if let Some(entry) = guard.get_mut(&sid) {
+                        if let Some(entry) = guard.remove(&sid) {
                             entry.handle.mark_remote_closed();
-                            entry.peer_closed = true;
-                            if entry.local_write_closed {
-                                let seq = entry.tx_seq.fetch_add(1, Ordering::Relaxed);
-                                guard.remove(&sid);
-                                Some(seq)
-                            } else {
-                                None
-                            }
+                            entry.tx_seq.fetch_add(1, Ordering::Relaxed)
                         } else {
-                            Some(0)
+                            0
                         }
                     };
-                    if let Some(seq) = resp_seq_opt {
-                        let resp = SegmentMetadata::new_session_ctrl(
-                            ProtocolType::CloseSessionResponse,
-                            sid,
-                            seq,
-                            now_unix_secs(),
-                        );
-                        tokio::select! {
-                            _ = conn_cancel.cancelled() => break,
-                            _ = writer_tx.send(TcpWriterCmd::Control {
-                                meta: resp,
-                                payload: Bytes::new(),
-                            }) => {}
-                        }
+                    let resp = SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionResponse,
+                        sid,
+                        resp_seq,
+                        now_unix_secs(),
+                    );
+                    tokio::select! {
+                        _ = conn_cancel.cancelled() => break,
+                        _ = writer_tx.send(TcpWriterCmd::Control {
+                            meta: resp,
+                            payload: Bytes::new(),
+                        }) => {}
                     }
                 }
                 ProtocolType::CloseSessionResponse => {
@@ -563,6 +554,7 @@ pub fn spawn_server_tcp_underlay_with_cancel(
 
 /// Client-side multiplexed Mieru v3 TCP underlay connection.
 pub struct MieruClientTcpUnderlay {
+    self_weak: Weak<Self>,
     next_session_id: AtomicU32,
     sessions: Arc<Mutex<HashMap<u32, SessionEntry>>>,
     writer_tx: mpsc::Sender<TcpWriterCmd>,
@@ -888,36 +880,27 @@ impl MieruClientTcpUnderlay {
                             }
                         }
                         ProtocolType::CloseSessionRequest => {
-                            let resp_seq_opt = {
+                            let resp_seq = {
                                 let mut guard = sessions_r.lock();
-                                if let Some(entry) = guard.get_mut(&sid) {
+                                if let Some(entry) = guard.remove(&sid) {
                                     entry.handle.mark_remote_closed();
-                                    entry.peer_closed = true;
-                                    if entry.local_write_closed {
-                                        let seq = entry.tx_seq.fetch_add(1, Ordering::Relaxed);
-                                        guard.remove(&sid);
-                                        Some(seq)
-                                    } else {
-                                        None
-                                    }
+                                    entry.tx_seq.fetch_add(1, Ordering::Relaxed)
                                 } else {
-                                    Some(0)
+                                    0
                                 }
                             };
-                            if let Some(seq) = resp_seq_opt {
-                                let resp = SegmentMetadata::new_session_ctrl(
-                                    ProtocolType::CloseSessionResponse,
-                                    sid,
-                                    seq,
-                                    now_unix_secs(),
-                                );
-                                let _ = writer_tx_r
-                                    .send(TcpWriterCmd::Control {
-                                        meta: resp,
-                                        payload: Bytes::new(),
-                                    })
-                                    .await;
-                            }
+                            let resp = SegmentMetadata::new_session_ctrl(
+                                ProtocolType::CloseSessionResponse,
+                                sid,
+                                resp_seq,
+                                now_unix_secs(),
+                            );
+                            let _ = writer_tx_r
+                                .send(TcpWriterCmd::Control {
+                                    meta: resp,
+                                    payload: Bytes::new(),
+                                })
+                                .await;
                         }
                         ProtocolType::CloseSessionResponse => {
                             if let Some(entry) = sessions_r.lock().remove(&sid) {
@@ -940,7 +923,8 @@ impl MieruClientTcpUnderlay {
             });
         }
 
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             next_session_id: AtomicU32::new(1),
             sessions,
             writer_tx,
@@ -968,8 +952,11 @@ impl MieruClientTcpUnderlay {
         };
 
         let tx_seq = Arc::new(AtomicU32::new(0));
-        let (stream, handle) =
+        let (mut stream, handle) =
             MieruLogicalStream::pair(sid, self.max_fragment, self.stream_ev_tx.clone());
+        if let Some(guard) = self.self_weak.upgrade() {
+            stream.set_underlay_guard(guard);
+        }
         let (open_tx, open_rx) = oneshot::channel();
 
         self.sessions.lock().insert(

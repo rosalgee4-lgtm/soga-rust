@@ -110,9 +110,29 @@ pub fn generate_self_signed(
     ResolvedTlsMaterial::from_pem_str(&cert_pem, &key_pem)
 }
 
-/// Sanitizes a domain name for safe filesystem persistence (`*.example.com` -> `wildcard.example.com`).
-pub fn sanitize_domain_filename(domain: &str) -> String {
+/// Converts a non-IP domain name (including `*.domain` wildcards) to Punycode ASCII via IDNA,
+/// falling back to the trimmed lowercased input if IDNA conversion fails.
+pub fn to_punycode_or_lower(domain: &str) -> String {
     let trimmed = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || IpAddr::from_str(&trimmed).is_ok() {
+        return trimmed;
+    }
+    if let Some(rest) = trimmed.strip_prefix("*.") {
+        if !rest.is_empty()
+            && let Ok(puny) = idna::domain_to_ascii(rest)
+        {
+            return format!("*.{puny}");
+        }
+        return trimmed;
+    }
+    idna::domain_to_ascii(&trimmed).unwrap_or(trimmed)
+}
+
+/// Sanitizes a domain name for safe filesystem persistence (`*.example.com` -> `wildcard.example.com`,
+/// `中文.com` -> `xn--fiq228c.com`), normalizing IDN domains to Punycode ASCII first so issuance
+/// and disk cache lookups always resolve to the exact same `.crt` / `.key` paths.
+pub fn sanitize_domain_filename(domain: &str) -> String {
+    let trimmed = to_punycode_or_lower(domain);
     let replaced = if let Some(rest) = trimmed.strip_prefix("*.") {
         format!("wildcard.{rest}")
     } else if trimmed.is_empty() {

@@ -1,6 +1,6 @@
 use std::io::{self, IoSlice};
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::SystemTime;
 
 use base64::Engine;
@@ -148,6 +148,7 @@ pub struct ObfsHttpClientStream<S> {
     read_buf: SlidingReadBuf,
     write_buf: PooledBuf,
     write_pos: usize,
+    write_waker: Option<Waker>,
 }
 
 impl<S> ObfsHttpClientStream<S> {
@@ -161,6 +162,14 @@ impl<S> ObfsHttpClientStream<S> {
             read_buf: SlidingReadBuf::with_capacity(4096),
             write_buf: PooledBuf::default(),
             write_pos: 0,
+            write_waker: None,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -197,10 +206,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ObfsHttpClientStream<S> {
         let this = self.get_mut();
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
-        }
-
-        if this.write_pos < this.write_buf.len() {
-            let _ = this.poll_drain_write_buf(cx, "simple-obfs http client write zero");
         }
 
         if !this.response_stripped {
@@ -255,10 +260,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsHttpClientStream<S> {
         let this = self.get_mut();
 
         if this.write_pos < this.write_buf.len() {
-            std::task::ready!(this.poll_drain_write_buf(cx, "simple-obfs http client write zero"))?;
+            match this.poll_drain_write_buf(cx, "simple-obfs http client write zero") {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -271,22 +287,48 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsHttpClientStream<S> {
             if let Poll::Ready(Err(e)) =
                 this.poll_drain_write_buf(cx, "simple-obfs http client write zero")
             {
+                this.write_waker = None;
                 return Poll::Ready(Err(e));
             }
+            this.write_waker = None;
             return Poll::Ready(Ok(buf.len()));
         }
 
-        Pin::new(&mut this.inner).poll_write(cx, buf)
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match this.poll_drain_write_buf(cx, "simple-obfs http client flush zero") {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -296,6 +338,65 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsHttpClientStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.get_mut().inner).poll_shutdown(cx)
+        let this_mut = this.get_mut();
+        match Pin::new(&mut this_mut.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this_mut.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this_mut.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_obfs_http_client_split_duplex64_concurrent_read_never_clobbers_write_waker() {
+        let (c_raw, mut s_raw) = tokio::io::duplex(64);
+        let cli = ObfsHttpClientStream::new(c_raw, "cdn.test".to_string(), "/".to_string());
+        let (mut cli_rd, mut cli_wr) = tokio::io::split(cli);
+
+        let large = vec![0x37u8; 4096];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            cli_wr.write_all(&large).await.unwrap();
+            cli_wr.flush().await.unwrap();
+            cli_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut got = [0u8; 5];
+            cli_rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"reply");
+        });
+        tokio::task::yield_now().await;
+
+        let resp = format!("{}reply", build_nginx_upgrade_response());
+        s_raw.write_all(resp.as_bytes()).await.unwrap();
+        r_task.await.unwrap();
+
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s_raw.read_to_end(&mut wire))
+            .await
+            .expect("ObfsHttpClientStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        let body_start = find_http_header_end(&wire).unwrap();
+        assert_eq!(&wire[body_start..], expected.as_slice());
     }
 }

@@ -1,74 +1,242 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, bail};
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value};
 use soga_config::ServerType;
 use soga_proxy::{TlsMode, TransportKind};
 
-use crate::serde_util::{
-    de_bool, de_f64, de_str, de_string_vec, parse_comma_list, parse_ss_simple_obfs,
-};
+use crate::serde_util::{parse_comma_list, parse_ss_simple_obfs, value_to_f64};
 use crate::sspanel::user::RawSspanelUser;
 use crate::{PanelNodeConfig, SimpleObfsMode, mbps_to_bps};
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Default)]
 pub struct SspanelCustomConfig {
-    #[serde(
-        alias = "v2_port",
-        alias = "mu_port",
-        alias = "trojan_port",
-        alias = "offset_port_user",
-        alias = "port",
-        deserialize_with = "de_f64"
-    )]
     pub offset_port_node: f64,
-    #[serde(alias = "soga_port", deserialize_with = "de_f64")]
     pub inside_port: f64,
-    #[serde(alias = "v2_alter_id", deserialize_with = "de_f64")]
     pub alter_id: f64,
-    #[serde(alias = "v2_net", deserialize_with = "de_str")]
     pub network: String,
-    #[serde(alias = "v2_tls", deserialize_with = "de_str")]
     pub security: String,
-    #[serde(deserialize_with = "de_bool")]
     pub tls: bool,
-    #[serde(deserialize_with = "de_bool")]
     pub grpc: bool,
-    #[serde(deserialize_with = "de_bool")]
     pub ws: bool,
-    #[serde(alias = "v2_path", alias = "obfs_path", deserialize_with = "de_str")]
     pub path: String,
-    #[serde(alias = "v2_host", alias = "sni", alias = "obfs_host", deserialize_with = "de_str")]
     pub host: String,
-    #[serde(alias = "service_name", deserialize_with = "de_str")]
+    pub sni: String,
     pub servicename: String,
-    #[serde(alias = "cipher", alias = "encryption", deserialize_with = "de_str")]
     pub method: String,
-    #[serde(deserialize_with = "de_str")]
     pub mu_encryption: String,
-    #[serde(alias = "password", deserialize_with = "de_str")]
     pub server_key: String,
-    #[serde(deserialize_with = "de_str")]
     pub mu_password: String,
-    #[serde(deserialize_with = "de_str")]
     pub mu_protocol: String,
-    #[serde(deserialize_with = "de_str")]
     pub protocol: String,
-    #[serde(deserialize_with = "de_str")]
     pub mu_obfs: String,
-    #[serde(deserialize_with = "de_str")]
     pub obfs: String,
-    #[serde(deserialize_with = "de_str")]
     pub dest: String,
-    #[serde(deserialize_with = "de_string_vec")]
     pub server_names: Vec<String>,
-    #[serde(deserialize_with = "de_str")]
     pub private_key: String,
-    #[serde(deserialize_with = "de_string_vec")]
     pub short_ids: Vec<String>,
     pub header: Option<Value>,
+}
+
+fn map_val_to_str(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn map_pick_str(map: &Map<String, Value>, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(val) = map.get(*key)
+            && let Some(s) = map_val_to_str(val)
+            && !s.trim().is_empty()
+        {
+            return s;
+        }
+    }
+    String::new()
+}
+
+fn map_pick_bool(map: &Map<String, Value>, keys: &[&str]) -> bool {
+    for key in keys {
+        let Some(val) = map.get(*key) else {
+            continue;
+        };
+        let parsed = match val {
+            Value::Null => None,
+            Value::Bool(b) => Some(*b),
+            Value::Number(n) => Some(n.as_f64().unwrap_or(0.0) != 0.0),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(b) = parsed {
+            return b;
+        }
+    }
+    false
+}
+
+fn map_pick_f64(map: &Map<String, Value>, keys: &[&str]) -> f64 {
+    for key in keys {
+        if let Some(val) = map.get(*key)
+            && let Some(f) = value_to_f64(val)
+        {
+            return f;
+        }
+    }
+    0.0
+}
+
+fn map_pick_port_f64(map: &Map<String, Value>, keys: &[&str]) -> f64 {
+    for key in keys {
+        let Some(val) = map.get(*key) else {
+            continue;
+        };
+        let candidate = match val {
+            Value::String(s) => extract_offset_port_token(s).parse::<f64>().ok(),
+            other => value_to_f64(other),
+        };
+        if let Some(f) = candidate
+            && (1.0..=65535.0).contains(&f)
+        {
+            return f;
+        }
+    }
+    0.0
+}
+
+fn map_val_to_string_vec(v: &Value) -> Vec<String> {
+    match v {
+        Value::Null => Vec::new(),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            out.push(t.to_owned());
+                        }
+                    }
+                    Value::Number(n) => out.push(n.to_string()),
+                    _ => {}
+                }
+            }
+            out
+        }
+        Value::Object(obj) => {
+            let mut entries: Vec<(Option<u64>, &str, &Value)> = obj
+                .iter()
+                .map(|(k, val)| (k.trim().parse::<u64>().ok(), k.as_str(), val))
+                .collect();
+            entries.sort_by(|a, b| match (a.0, b.0) {
+                (Some(ia), Some(ib)) => ia.cmp(&ib),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.1.cmp(b.1),
+            });
+            let mut out = Vec::with_capacity(entries.len());
+            for (_, _, item) in entries {
+                match item {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            out.push(t.to_owned());
+                        }
+                    }
+                    Value::Number(n) => out.push(n.to_string()),
+                    _ => {}
+                }
+            }
+            out
+        }
+        Value::String(s) => s
+            .lines()
+            .flat_map(|line| line.split(','))
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn map_pick_string_vec(map: &Map<String, Value>, keys: &[&str]) -> Vec<String> {
+    for key in keys {
+        if let Some(val) = map.get(*key) {
+            let vec = map_val_to_string_vec(val);
+            if !vec.is_empty() {
+                return vec;
+            }
+        }
+    }
+    Vec::new()
+}
+
+impl SspanelCustomConfig {
+    /// Extracts `custom_config` fields by explicit priority from a JSON object map without
+    /// conflicting `#[serde(alias = ...)]` attributes, allowing synonymous keys (such as
+    /// `offset_port_node` + `offset_port_user`, `host` + `sni`, or `method` + `cipher`) to coexist.
+    pub fn from_map(map: &Map<String, Value>) -> Self {
+        Self {
+            offset_port_node: map_pick_port_f64(
+                map,
+                &[
+                    "offset_port_node",
+                    "v2_port",
+                    "trojan_port",
+                    "mu_port",
+                    "port",
+                    "offset_port_user",
+                ],
+            ),
+            inside_port: map_pick_port_f64(map, &["inside_port", "soga_port"]),
+            alter_id: map_pick_f64(map, &["alter_id", "v2_alter_id"]),
+            network: map_pick_str(map, &["network", "v2_net", "net"]),
+            security: map_pick_str(map, &["security", "v2_tls"]),
+            tls: map_pick_bool(map, &["tls"]),
+            grpc: map_pick_bool(map, &["grpc"]),
+            ws: map_pick_bool(map, &["ws"]),
+            path: map_pick_str(map, &["path", "v2_path", "obfs_path", "ws_path"]),
+            host: map_pick_str(map, &["host", "v2_host", "obfs_host", "sni"]),
+            sni: map_pick_str(map, &["sni", "servername", "server_name"]),
+            servicename: map_pick_str(
+                map,
+                &["servicename", "service_name", "serviceName", "grpc_service_name"],
+            ),
+            method: map_pick_str(map, &["method", "cipher", "encryption"]),
+            mu_encryption: map_pick_str(map, &["mu_encryption"]),
+            server_key: map_pick_str(map, &["server_key", "password", "passwd"]),
+            mu_password: map_pick_str(map, &["mu_password"]),
+            mu_protocol: map_pick_str(map, &["mu_protocol"]),
+            protocol: map_pick_str(map, &["protocol"]),
+            mu_obfs: map_pick_str(map, &["mu_obfs"]),
+            obfs: map_pick_str(map, &["obfs"]),
+            dest: map_pick_str(map, &["dest"]),
+            server_names: map_pick_string_vec(map, &["server_names", "serverNames"]),
+            private_key: map_pick_str(map, &["private_key", "privateKey"]),
+            short_ids: map_pick_string_vec(map, &["short_ids", "shortIds", "short_id"]),
+            header: map.get("header").cloned(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SspanelCustomConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let map = Map::<String, Value>::deserialize(deserializer)?;
+        Ok(Self::from_map(&map))
+    }
 }
 
 /// Parse SSPanel `custom_config`, which panels may return as a JSON Object, a JSON-encoded String,
@@ -78,16 +246,19 @@ pub fn parse_custom_config(raw: Option<&Value>) -> Result<Option<SspanelCustomCo
         return Ok(None);
     };
     match v {
-        Value::Null => Ok(None),
-        Value::Array(_) => Ok(None),
+        Value::Null | Value::Array(_) => Ok(None),
         Value::String(s) => {
             let trimmed = s.trim();
             if trimmed.is_empty() || trimmed == "[]" || trimmed == "null" {
                 return Ok(None);
             }
             let inner: Value = serde_json::from_str(trimmed)?;
-            if inner.is_object() {
-                Ok(Some(serde_json::from_value(inner)?))
+            if let Value::Object(map) = inner {
+                if map.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(SspanelCustomConfig::from_map(&map)))
+                }
             } else {
                 Ok(None)
             }
@@ -96,7 +267,7 @@ pub fn parse_custom_config(raw: Option<&Value>) -> Result<Option<SspanelCustomCo
             if map.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(serde_json::from_value(v.clone())?))
+                Ok(Some(SspanelCustomConfig::from_map(map)))
             }
         }
         _ => Ok(None),
@@ -380,11 +551,28 @@ pub fn parse_sspanel_node(
                 .or_else(|| segments.get(2).and_then(|s| s.parse::<u16>().ok()))
                 .unwrap_or(0);
 
+            let seg3 = segments.get(3).copied().unwrap_or("");
+            let seg3_is_transport = matches!(
+                seg3.to_ascii_lowercase().as_str(),
+                "tcp" | "ws" | "h2" | "http" | "grpc"
+            );
+            let (seg_tls, seg_net) = if seg3_is_transport {
+                (
+                    segments.get(4).copied().filter(|s| !s.is_empty()),
+                    Some(seg3),
+                )
+            } else {
+                (
+                    segments.get(3).copied().filter(|s| !s.is_empty()),
+                    segments.get(4).copied().filter(|s| !s.is_empty()),
+                )
+            };
+
             let net_raw = custom
                 .as_ref()
                 .map(|c| c.network.trim())
                 .filter(|s| !s.is_empty())
-                .or_else(|| segments.get(4).copied().filter(|s| !s.is_empty()))
+                .or(seg_net)
                 .unwrap_or("tcp");
 
             let opts_seg = segments.get(5).copied().unwrap_or("");
@@ -417,17 +605,22 @@ pub fn parse_sspanel_node(
 
             match net_raw.to_ascii_lowercase().as_str() {
                 "" | "tcp" => n.transport = TransportKind::Tcp,
-                "ws" => {
+                "ws" | "websocket" => {
                     n.transport = TransportKind::Ws;
                     n.path = path;
                     n.host = host.clone();
                 }
-                "h2" => {
+                "h2" | "http2" => {
                     n.transport = TransportKind::H2;
                     n.path = path;
                     n.host = host.clone();
                 }
-                "grpc" => {
+                "http" | "httpupgrade" => {
+                    n.transport = TransportKind::Http;
+                    n.path = path;
+                    n.host = host.clone();
+                }
+                "grpc" | "gun" => {
                     n.transport = TransportKind::Grpc;
                     n.service_name = svc;
                 }
@@ -445,7 +638,7 @@ pub fn parse_sspanel_node(
                         None
                     }
                 })
-                .or_else(|| segments.get(3).copied().filter(|s| !s.is_empty()))
+                .or(seg_tls)
                 .unwrap_or("");
 
             n.tls_mode = TlsMode::from_name(tls_token);
@@ -455,11 +648,21 @@ pub fn parse_sspanel_node(
                 n.dest = cc.dest.clone();
                 n.server_names = if !cc.server_names.is_empty() {
                     cc.server_names.clone()
+                } else if !cc.sni.trim().is_empty() {
+                    parse_comma_list(&cc.sni)
                 } else {
                     parse_comma_list(&host)
                 };
                 n.private_key = cc.private_key.clone();
                 n.short_ids = cc.short_ids.clone();
+            } else if let Some(ref cc) = custom
+                && !cc.server_names.is_empty()
+            {
+                n.server_names = cc.server_names.clone();
+            } else if let Some(ref cc) = custom
+                && !cc.sni.trim().is_empty()
+            {
+                n.server_names = parse_comma_list(&cc.sni);
             } else if !host.is_empty() {
                 n.server_names = vec![host];
             }
@@ -535,7 +738,17 @@ pub fn parse_sspanel_node(
                 n.host = host.clone();
             }
 
-            if !host.is_empty() {
+            if let Some(ref cc) = custom
+                && !cc.server_names.is_empty()
+            {
+                n.server_names = cc.server_names.clone();
+            } else if let Some(ref cc) = custom
+                && !cc.sni.trim().is_empty()
+            {
+                n.server_names = parse_comma_list(&cc.sni);
+            } else if let Some(kv_sni) = kvs.get("sni").filter(|s| !s.trim().is_empty()) {
+                n.server_names = vec![kv_sni.trim().to_owned()];
+            } else if !host.is_empty() {
                 n.server_names = vec![host];
             }
             n

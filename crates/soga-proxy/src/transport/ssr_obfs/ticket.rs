@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use anyhow::{Result, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -15,6 +15,29 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub const DEFAULT_TICKET_MAX_TIME_DIFF_SECS: u64 = 86_400;
 
 const MAX_TICKET_APP_CHUNK: usize = 4096;
+
+#[inline]
+fn compute_ticket_hmac10(master_key: &[u8], session_id: &[u8; 32], data: &[u8]) -> [u8; 10] {
+    let mut hmac_key = Vec::with_capacity(master_key.len() + 32);
+    hmac_key.extend_from_slice(master_key);
+    hmac_key.extend_from_slice(session_id);
+    let mac = hmac_sha1(&hmac_key, data);
+    let mut out = [0u8; 10];
+    out.copy_from_slice(&mac[..10]);
+    out
+}
+
+#[inline]
+fn constant_time_eq_10(a: &[u8], b: &[u8; 10]) -> bool {
+    if a.len() != 10 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..10 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
 
 /// Generates the 32-byte SSR `tls1.2_ticket_auth` signed random field:
 /// `[unix_ts: u32 BE (4B)][random: 18B][HMAC-SHA1(key = master_key || session_id, data = prefix_22b)[0..10] (10B)]`.
@@ -200,7 +223,8 @@ pub fn parse_and_verify_ticket_client_hello(
     Ok((session_id, sni))
 }
 
-/// Builds the SSR `tls1.2_ticket_authServerHello + ChangeCipherSpec + EncryptedFinished` response.
+/// Builds the SSR `tls1.2_ticket_auth` `ServerHello + ChangeCipherSpec + EncryptedFinished` response,
+/// signing the trailing 10 bytes of `Finished` with `HMAC-SHA1(master_key || session_id, flight[..len - 10])[..10]`.
 pub fn build_ticket_server_hello(master_key: &[u8], session_id: &[u8; 32]) -> BytesMut {
     let srv_random = generate_ticket_auth_random(master_key, session_id);
     let sh_exts: &[u8] = &[
@@ -225,18 +249,56 @@ pub fn build_ticket_server_hello(master_key: &[u8], session_id: &[u8; 32]) -> By
     out.put_u16(sh_exts.len() as u16);
     out.put_slice(sh_exts);
 
-    // ChangeCipherSpec + 32B dummy EncryptedHandshake
+    // ChangeCipherSpec (6B) + 32B EncryptedFinished (22B random + 10B HMAC-SHA1 over entire flight[..len - 10])
     out.put_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
-    let mut fin = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut fin);
+    let mut rand22 = [0u8; 22];
+    rand::thread_rng().fill_bytes(&mut rand22);
     out.put_u8(0x16);
     out.put_u16(0x0303);
     out.put_u16(32);
-    out.put_slice(&fin);
+    out.put_slice(&rand22);
+    let mac10 = compute_ticket_hmac10(master_key, session_id, &out);
+    out.put_slice(&mac10);
     out
 }
 
-/// Verifies the server's `ServerHello` HMAC-SHA1 signature on the client side.
+/// Verifies the server's `ServerHello + ChangeCipherSpec + Finished` flight on the client side,
+/// strictly validating the trailing 10-byte `HMAC-SHA1(master_key || session_id, flight[..len - 10])[..10]`.
+pub fn verify_ticket_server_hello_flight(
+    flight: &[u8],
+    master_key: &[u8],
+    session_id: &[u8; 32],
+) -> Result<()> {
+    if flight.len() < 5 + 38 + 6 + 15 || flight[0] != 0x16 || flight[1] != 0x03 {
+        bail!("tls1.2_ticket_auth server hello flight too short");
+    }
+    let sh_len = u16::from_be_bytes([flight[3], flight[4]]) as usize;
+    if sh_len < 38 || flight.len() < 5 + sh_len + 11 || flight[5] != 0x02 {
+        bail!("tls1.2_ticket_auth server hello mismatch");
+    }
+    let ccs_off = 5 + sh_len;
+    let ccs = &flight[ccs_off..ccs_off + 6];
+    if ccs[0] != 0x14 || ccs[1] != 0x03 || ccs[3] != 0x00 || ccs[4] != 0x01 || ccs[5] != 0x01 {
+        bail!("tls1.2_ticket_auth server ChangeCipherSpec mismatch");
+    }
+    let fin_off = ccs_off + 6;
+    if flight[fin_off] != 0x16 || flight[fin_off + 1] != 0x03 {
+        bail!("tls1.2_ticket_auth server Finished header mismatch");
+    }
+    let fin_len = u16::from_be_bytes([flight[fin_off + 3], flight[fin_off + 4]]) as usize;
+    if fin_len < 10 || flight.len() != fin_off + 5 + fin_len {
+        bail!("tls1.2_ticket_auth server Finished length mismatch");
+    }
+
+    let split = flight.len() - 10;
+    let expected = compute_ticket_hmac10(master_key, session_id, &flight[..split]);
+    if !constant_time_eq_10(&flight[split..], &expected) {
+        bail!("tls1.2_ticket_auth server Finished HMAC-SHA1 mismatch");
+    }
+    Ok(())
+}
+
+/// Verifies the server's `ServerHello` random HMAC-SHA1 signature.
 pub fn verify_ticket_server_hello(
     record_body: &[u8],
     master_key: &[u8],
@@ -247,7 +309,6 @@ pub fn verify_ticket_server_hello(
     }
     let mut srv_random = [0u8; 32];
     srv_random.copy_from_slice(&record_body[6..38]);
-    // Standard SSR ServerHello HMAC verification checks `HMAC-SHA1(master_key || session_id, srv_random[0..22])[0..10]`
     verify_ticket_auth_random(
         &srv_random,
         master_key,
@@ -257,17 +318,52 @@ pub fn verify_ticket_server_hello(
     )
 }
 
-/// Builds the client's `ChangeCipherSpec + EncryptedFinished` flight sent before the first `0x17 0x03 0x03` frame.
-pub fn build_ticket_client_ccs_finished() -> BytesMut {
+/// Builds the client's 43-byte `ChangeCipherSpec (6B) + EncryptedFinished (37B)` flight sent before
+/// the first `0x17 0x03 0x03` frame, placing `HMAC-SHA1(master_key || session_id, ccs_fin[..33])[..10]`
+/// into the final 10 bytes.
+pub fn build_ticket_client_ccs_finished(master_key: &[u8], session_id: &[u8; 32]) -> BytesMut {
     let mut out = BytesMut::with_capacity(43);
     out.put_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
-    let mut fin = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut fin);
+    let mut rand22 = [0u8; 22];
+    rand::thread_rng().fill_bytes(&mut rand22);
     out.put_u8(0x16);
     out.put_u16(0x0303);
     out.put_u16(32);
-    out.put_slice(&fin);
+    out.put_slice(&rand22);
+    debug_assert_eq!(out.len(), 33);
+    let mac10 = compute_ticket_hmac10(master_key, session_id, &out);
+    out.put_slice(&mac10);
     out
+}
+
+/// Verifies the client's `ChangeCipherSpec (6B) + EncryptedFinished (5B + fin_len)` flight on the server side,
+/// strictly authenticating the trailing 10-byte `HMAC-SHA1(master_key || session_id, ccs_fin[..len - 10])[..10]`.
+pub fn verify_ticket_client_ccs_finished(
+    ccs_fin: &[u8],
+    master_key: &[u8],
+    session_id: &[u8; 32],
+) -> Result<()> {
+    if ccs_fin.len() < 21
+        || ccs_fin[0] != 0x14
+        || ccs_fin[1] != 0x03
+        || ccs_fin[3] != 0x00
+        || ccs_fin[4] != 0x01
+        || ccs_fin[5] != 0x01
+        || ccs_fin[6] != 0x16
+        || ccs_fin[7] != 0x03
+    {
+        bail!("tls1.2_ticket_auth client CCS+Finished header mismatch");
+    }
+    let fin_len = u16::from_be_bytes([ccs_fin[9], ccs_fin[10]]) as usize;
+    if fin_len < 10 || ccs_fin.len() != 11 + fin_len {
+        bail!("tls1.2_ticket_auth client Finished length mismatch");
+    }
+    let split = ccs_fin.len() - 10;
+    let expected = compute_ticket_hmac10(master_key, session_id, &ccs_fin[..split]);
+    if !constant_time_eq_10(&ccs_fin[split..], &expected) {
+        bail!("tls1.2_ticket_auth client Finished HMAC-SHA1 mismatch");
+    }
+    Ok(())
 }
 
 /// Framed `0x17 0x03 0x03` TLS ApplicationData stream used after SSR `tls1.2_ticket_auth` handshake completes.
@@ -276,8 +372,10 @@ pub struct SsrTicketStream<S> {
     read_raw: BytesMut,
     decoded_queue: VecDeque<Bytes>,
     write_buf: BytesMut,
-    prepend_client_ccs: bool,
+    pending_client_ccs_auth: Option<(Vec<u8>, [u8; 32])>,
+    awaiting_client_ccs_auth: Option<(Vec<u8>, [u8; 32])>,
     replay_keepalive: Option<Arc<TimedExactReplayFilter>>,
+    write_waker: Option<Waker>,
     eof: bool,
 }
 
@@ -292,14 +390,55 @@ impl<S> SsrTicketStream<S> {
         if !trailing_wire.is_empty() {
             read_raw.extend_from_slice(&trailing_wire);
         }
+        let pending_client_ccs_auth = if prepend_client_ccs {
+            Some((Vec::new(), [0u8; 32]))
+        } else {
+            None
+        };
         Self {
             inner,
             read_raw,
             decoded_queue: VecDeque::new(),
             write_buf: BytesMut::with_capacity(8192),
-            prepend_client_ccs,
+            pending_client_ccs_auth,
+            awaiting_client_ccs_auth: None,
             replay_keepalive,
+            write_waker: None,
             eof: false,
+        }
+    }
+
+    /// Creates an authenticated server-side `SsrTicketStream` that strictly verifies the client's
+    /// 43-byte `CCS + Finished` 10-byte HMAC-SHA1 before accepting `0x17` `ApplicationData` frames.
+    pub fn new_server(
+        inner: S,
+        trailing_wire: Bytes,
+        master_key: Vec<u8>,
+        session_id: [u8; 32],
+        replay_keepalive: Option<Arc<TimedExactReplayFilter>>,
+    ) -> Self {
+        let mut s = Self::new(inner, trailing_wire, false, replay_keepalive);
+        s.awaiting_client_ccs_auth = Some((master_key, session_id));
+        s
+    }
+
+    /// Creates an authenticated client-side `SsrTicketStream` that prepends a 43-byte HMAC-SHA1-signed
+    /// `CCS + Finished` flight onto the first outgoing `0x17` `ApplicationData` write.
+    pub fn new_client(
+        inner: S,
+        trailing_wire: Bytes,
+        master_key: Vec<u8>,
+        session_id: [u8; 32],
+    ) -> Self {
+        let mut s = Self::new(inner, trailing_wire, false, None);
+        s.pending_client_ccs_auth = Some((master_key, session_id));
+        s
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -341,10 +480,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsrTicketStream<S> {
             return Poll::Ready(Ok(()));
         }
 
-        if !this.write_buf.is_empty() {
-            let _ = this.poll_drain_write_buf(cx, "SSR ticket write zero");
-        }
-
         loop {
             if let Some(front) = this.decoded_queue.front_mut() {
                 let take = front.len().min(buf.remaining());
@@ -360,26 +495,69 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsrTicketStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            while this.read_raw.len() >= 5 {
-                let ctype = this.read_raw[0];
-                let rlen = u16::from_be_bytes([this.read_raw[3], this.read_raw[4]]) as usize;
-                if this.read_raw.len() < 5 + rlen {
-                    break;
-                }
-                this.read_raw.advance(5);
-                let payload = this.read_raw.split_to(rlen).freeze();
-                match ctype {
-                    0x17 => {
-                        if !payload.is_empty() {
-                            this.decoded_queue.push_back(payload);
-                        }
-                    }
-                    0x14 | 0x16 => {}
-                    other => {
+            if this.awaiting_client_ccs_auth.is_some() {
+                if this.read_raw.len() >= 11 {
+                    if this.read_raw[0] != 0x14
+                        || this.read_raw[1] != 0x03
+                        || this.read_raw[3] != 0x00
+                        || this.read_raw[4] != 0x01
+                        || this.read_raw[5] != 0x01
+                        || this.read_raw[6] != 0x16
+                        || this.read_raw[7] != 0x03
+                    {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("unexpected SSR ticket TLS content type 0x{other:02x}"),
+                            "missing or malformed SSR tls1.2_ticket_auth client CCS+Finished",
                         )));
+                    }
+                    let fin_len =
+                        u16::from_be_bytes([this.read_raw[9], this.read_raw[10]]) as usize;
+                    if !(10..=256).contains(&fin_len) {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid SSR tls1.2_ticket_auth client Finished length",
+                        )));
+                    }
+                    let total_ccs_fin = 11 + fin_len;
+                    if this.read_raw.len() >= total_ccs_fin {
+                        let (mk, sid) = this.awaiting_client_ccs_auth.take().unwrap();
+                        if let Err(e) = verify_ticket_client_ccs_finished(
+                            &this.read_raw[..total_ccs_fin],
+                            &mk,
+                            &sid,
+                        ) {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                e.to_string(),
+                            )));
+                        }
+                        this.read_raw.advance(total_ccs_fin);
+                    }
+                }
+            }
+
+            if this.awaiting_client_ccs_auth.is_none() {
+                while this.read_raw.len() >= 5 {
+                    let ctype = this.read_raw[0];
+                    let rlen = u16::from_be_bytes([this.read_raw[3], this.read_raw[4]]) as usize;
+                    if this.read_raw.len() < 5 + rlen {
+                        break;
+                    }
+                    this.read_raw.advance(5);
+                    let payload = this.read_raw.split_to(rlen).freeze();
+                    match ctype {
+                        0x17 => {
+                            if !payload.is_empty() {
+                                this.decoded_queue.push_back(payload);
+                            }
+                        }
+                        0x14 | 0x16 => {}
+                        other => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("unexpected SSR ticket TLS content type 0x{other:02x}"),
+                            )));
+                        }
                     }
                 }
             }
@@ -421,17 +599,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsrTicketStream<S> {
         let this = self.get_mut();
 
         if !this.write_buf.is_empty() {
-            std::task::ready!(this.poll_drain_write_buf(cx, "SSR ticket write zero"))?;
+            match this.poll_drain_write_buf(cx, "SSR ticket write zero") {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
-        if this.prepend_client_ccs {
-            this.prepend_client_ccs = false;
+        if let Some((mk, sid)) = this.pending_client_ccs_auth.take() {
             this.write_buf
-                .extend_from_slice(&build_ticket_client_ccs_finished());
+                .extend_from_slice(&build_ticket_client_ccs_finished(&mk, &sid));
         }
 
         let chunk = buf.len().min(MAX_TICKET_APP_CHUNK);
@@ -442,20 +630,138 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsrTicketStream<S> {
         this.write_buf.put_slice(&buf[..chunk]);
 
         if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx, "SSR ticket write zero") {
+            this.write_waker = None;
             return Poll::Ready(Err(e));
         }
+        this.write_waker = None;
         Poll::Ready(Ok(chunk))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        std::task::ready!(this.poll_drain_write_buf(cx, "SSR ticket flush zero"))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match this.poll_drain_write_buf(cx, "SSR ticket flush zero") {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut this = self;
-        std::task::ready!(this.as_mut().poll_flush(cx))?;
-        Pin::new(&mut this.get_mut().inner).poll_shutdown(cx)
+        match this.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        let this_mut = this.get_mut();
+        match Pin::new(&mut this_mut.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this_mut.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this_mut.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_ssr_ticket_auth_trailing_10b_hmac_sha1_verification_both_directions() {
+        let master_key = b"0123456789abcdef".to_vec();
+        let sid = [0x5Au8; 32];
+
+        // 1. ServerHello + CCS + Finished flight carries exact trailing 10-byte HMAC-SHA1 and rejects 1-bit tamper
+        let mut srv_flight = build_ticket_server_hello(&master_key, &sid);
+        verify_ticket_server_hello_flight(&srv_flight, &master_key, &sid).unwrap();
+        let last = srv_flight.len() - 1;
+        srv_flight[last] ^= 0x01;
+        assert!(verify_ticket_server_hello_flight(&srv_flight, &master_key, &sid).is_err());
+
+        // 2. Client 43B CCS + Finished carries exact trailing 10-byte HMAC-SHA1 and server rejects tampered tag
+        let mut cli_ccs_fin = build_ticket_client_ccs_finished(&master_key, &sid);
+        assert_eq!(cli_ccs_fin.len(), 43);
+        verify_ticket_client_ccs_finished(&cli_ccs_fin, &master_key, &sid).unwrap();
+        cli_ccs_fin[42] ^= 0x80;
+        assert!(verify_ticket_client_ccs_finished(&cli_ccs_fin, &master_key, &sid).is_err());
+
+        let (mut bad_c, bad_s) = tokio::io::duplex(512);
+        let mut srv_stream =
+            SsrTicketStream::new_server(bad_s, Bytes::new(), master_key.clone(), sid, None);
+        bad_c.write_all(&cli_ccs_fin).await.unwrap();
+        bad_c
+            .write_all(&[0x17, 0x03, 0x03, 0x00, 0x02, b'h', b'i'])
+            .await
+            .unwrap();
+        let mut rbuf = [0u8; 8];
+        let err = srv_stream.read(&mut rbuf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn test_ssr_ticket_stream_split_duplex64_concurrent_read_never_clobbers_write_waker() {
+        let mk = b"secret-ticket-mk".to_vec();
+        let sid = [0x33u8; 32];
+        let (c_raw, s_raw) = tokio::io::duplex(64);
+        let mut cli = SsrTicketStream::new_client(c_raw, Bytes::new(), mk.clone(), sid);
+        let srv = SsrTicketStream::new_server(s_raw, Bytes::new(), mk, sid, None);
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+
+        let large = vec![0x66u8; 8192];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut got = [0u8; 4];
+            srv_rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping");
+        });
+        tokio::task::yield_now().await;
+
+        cli.write_all(b"ping").await.unwrap();
+        cli.flush().await.unwrap();
+        r_task.await.unwrap();
+
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), cli.read_to_end(&mut downloaded))
+            .await
+            .expect("SsrTicketStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        assert_eq!(downloaded, expected);
     }
 }

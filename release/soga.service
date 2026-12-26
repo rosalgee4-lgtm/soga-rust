@@ -13,6 +13,7 @@ LimitCORE=infinity
 LimitNOFILE=999999
 WorkingDirectory=/usr/local/soga/
 ExecStart=/usr/local/soga/soga
+ExecReload=/bin/kill -USR1 $MAINPID
 Restart=on-failure
 RestartSec=5
 StartLimitInterval=100s

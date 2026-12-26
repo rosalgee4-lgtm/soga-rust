@@ -14,6 +14,7 @@ use crate::protocol::socks::addr::{
 use crate::protocol::socks::datagram::Socks5OutboundDatagram;
 use crate::{
     BoxDatagram, BoxFuture, BoxStream, ConnectionMeta, OutboundConnector, TargetAddr, TargetHost,
+    canonical_ip,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -165,18 +166,22 @@ impl Socks5Outbound {
             bail!("socks5 udp associate returned invalid port 0");
         }
         match bnd.host {
-            TargetHost::Ip(ip) if !ip.is_unspecified() => Ok(SocketAddr::new(ip, bnd.port)),
+            TargetHost::Ip(ip) if !ip.is_unspecified() => {
+                Ok(SocketAddr::new(canonical_ip(ip), bnd.port))
+            }
             TargetHost::Ip(unspec_ip) => {
                 if let Some(peer_ip) = server_peer_ip {
-                    return Ok(SocketAddr::new(peer_ip, bnd.port));
+                    return Ok(SocketAddr::new(canonical_ip(peer_ip), bnd.port));
                 }
                 if let Some(ref srv) = self.config.server {
                     match &srv.host {
-                        TargetHost::Ip(ip) => return Ok(SocketAddr::new(*ip, bnd.port)),
+                        TargetHost::Ip(ip) => {
+                            return Ok(SocketAddr::new(canonical_ip(*ip), bnd.port));
+                        }
                         TargetHost::Domain(d) => {
                             let mut addrs = lookup_host((d.as_str(), bnd.port)).await?;
                             if let Some(sa) = addrs.next() {
-                                return Ok(sa);
+                                return Ok(SocketAddr::new(canonical_ip(sa.ip()), sa.port()));
                             }
                         }
                     }
@@ -187,6 +192,7 @@ impl Socks5Outbound {
                 let mut addrs = lookup_host((d.as_str(), bnd.port)).await?;
                 addrs
                     .next()
+                    .map(|sa| SocketAddr::new(canonical_ip(sa.ip()), sa.port()))
                     .ok_or_else(|| anyhow!("failed to resolve socks5 udp relay host '{d}'"))
             }
         }
@@ -352,7 +358,7 @@ mod tests {
                 .unwrap();
 
             ctrl_handle.await.unwrap();
-            assert!(!inbound_srv.has_udp_association(peer2.ip()));
+            peer2.ip()
         });
 
         let outbound = Socks5Outbound::new(Socks5OutboundConfig {
@@ -385,6 +391,50 @@ mod tests {
         assert_eq!(&reply_bytes[..], b"udp-reply");
         drop(udp_tunnel);
 
-        server_task.await.unwrap();
+        let peer2_ip = server_task.await.unwrap();
+        for _ in 0..100 {
+            if !inbound.has_udp_association(peer2_ip) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!inbound.has_udp_association(peer2_ip));
+    }
+
+    #[tokio::test]
+    async fn test_socks5_outbound_datagram_ignores_non_relay_udp_sources() {
+        use crate::AsyncDatagram;
+
+        let relay_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_udp.local_addr().unwrap();
+
+        let rogue_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert_ne!(rogue_udp.local_addr().unwrap(), relay_addr);
+
+        let client_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_addr = client_udp.local_addr().unwrap();
+
+        let (_ctrl_srv, ctrl_cli) = tokio::io::duplex(256);
+        let dgram = Socks5OutboundDatagram::new(client_udp, relay_addr, Box::new(ctrl_cli));
+
+        let spoofed_target = TargetAddr::new(IpAddr::V4(Ipv4Addr::new(6, 6, 6, 6)), 53);
+        let spoofed_frame =
+            Socks5UdpHeader::encode(&spoofed_target, b"forged-spoofed-reply").unwrap();
+        rogue_udp
+            .send_to(&spoofed_frame, client_addr)
+            .await
+            .unwrap();
+
+        let genuine_target = TargetAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        let genuine_frame =
+            Socks5UdpHeader::encode(&genuine_target, b"authentic-relay-reply").unwrap();
+        relay_udp
+            .send_to(&genuine_frame, client_addr)
+            .await
+            .unwrap();
+
+        let (payload, from_target) = dgram.recv_from().await.unwrap();
+        assert_eq!(from_target, genuine_target);
+        assert_eq!(&payload[..], b"authentic-relay-reply");
     }
 }

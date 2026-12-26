@@ -356,4 +356,49 @@ mod tests {
             srv_task.await.unwrap();
         }
     }
+
+    #[tokio::test]
+    async fn test_trojan_datagram_select_cancel_safety() {
+        use std::net::Ipv6Addr;
+        use crate::AsyncDatagram;
+
+        let dst_v4 = TargetAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        let dst_dom = TargetAddr::new("resolver.cloudflare-dns.com", 853);
+        let dst_v6 = TargetAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111)), 53);
+
+        let (enc_io, mut enc_tap) = tokio::io::duplex(4096);
+        let sender = TrojanDatagram::new(enc_io);
+        sender.send_to(b"trojan-v4-pkt", &dst_v4).await.unwrap();
+        sender.send_to(b"trojan-domain-pkt", &dst_dom).await.unwrap();
+        sender.send_to(b"trojan-v6-pkt", &dst_v6).await.unwrap();
+        drop(sender);
+
+        let mut raw_wire = Vec::new();
+        enc_tap.read_to_end(&mut raw_wire).await.unwrap();
+
+        let (mut drip_w, drip_r) = tokio::io::duplex(4096);
+        let receiver = TrojanDatagram::new(drip_r);
+        let mut received = Vec::new();
+
+        for &byte in &raw_wire {
+            tokio::select! {
+                biased;
+                res = receiver.recv_from() => {
+                    received.push(res.unwrap());
+                }
+                _ = tokio::task::yield_now() => {}
+            }
+            drip_w.write_all(&[byte]).await.unwrap();
+        }
+        while received.len() < 3 {
+            received.push(receiver.recv_from().await.unwrap());
+        }
+
+        assert_eq!(received[0].1, dst_v4);
+        assert_eq!(&received[0].0[..], b"trojan-v4-pkt");
+        assert_eq!(received[1].1, dst_dom);
+        assert_eq!(&received[1].0[..], b"trojan-domain-pkt");
+        assert_eq!(received[2].1, dst_v6);
+        assert_eq!(&received[2].0[..], b"trojan-v6-pkt");
+    }
 }

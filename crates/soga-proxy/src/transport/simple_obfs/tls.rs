@@ -1,6 +1,6 @@
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use anyhow::{Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -8,7 +8,6 @@ use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::buffer::{PooledBuf, SlidingReadBuf};
-use crate::deferred::DeferredWriteStream;
 
 const TLS_CONTENT_CHANGE_CIPHER_SPEC: u8 = 0x14;
 const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
@@ -185,25 +184,32 @@ pub fn parse_obfs_tls_client_hello(record_body: &[u8]) -> Result<ParsedObfsClien
     })
 }
 
-/// Builds the 102-byte `ServerHello + ChangeCipherSpec + EncryptedHandshake` prefix
-/// followed immediately by an initial `0x17 0x03 0x03ApplicationData` record.
-pub fn build_obfs_tls_server_hello(session_id: &[u8; 32], first_app_data: &[u8]) -> BytesMut {
+/// Encodes the standard `simple-obfs` (`obfs=tls`, `obfs_tls.c` / Clash `tls.go`) server response flight:
+/// `ServerHello (90B) + ChangeCipherSpec (6B) + HandshakeRecord(0x16 0x03 0x03 [len: u16 BE][first_app_data])`.
+///
+/// Standard `simple-obfs` clients skip the fixed 99-byte `ServerHello + CCS + 0x16 0x03 0x03` prefix
+/// and read `[len: u16 BE][first_app_data]` directly as the initial application payload, while all
+/// subsequent server writes use `0x17 0x03 0x03` `ApplicationData` records.
+pub fn encode_obfs_tls_server_hello(
+    session_id: &[u8; 32],
+    first_app_data: &[u8],
+    out: &mut BytesMut,
+) {
     let mut rng = rand::thread_rng();
     let mut rand28 = [0u8; 28];
     rng.fill_bytes(&mut rand28);
     let ts = (soga_common::ntp::now_secs() as u32).to_be_bytes();
 
-    let mut sh_exts = BytesMut::new();
-    sh_exts.put_slice(&[
+    let sh_exts: &[u8] = &[
         0xFF, 0x01, 0x00, 0x01, 0x00, // renegotiation_info
-        0x00, 0x0B, 0x00, 0x02, 0x01, 0x00, // ec_point_formats
-    ]);
+        0x00, 0x17, 0x00, 0x00, // extended_master_secret (matches standard obfs_tls.c 90B ServerHello)
+    ];
 
     let sh_body_len = 2 + 32 + 1 + 32 + 2 + 1 + 2 + sh_exts.len();
     let sh_rec_len = 4 + sh_body_len;
 
-    let mut out = BytesMut::with_capacity(128 + first_app_data.len());
-    // 1. ServerHello (0x16 0x03 0x03)
+    out.reserve(101 + first_app_data.len());
+    // 1. ServerHello (0x16 0x03 0x03, 90 bytes total)
     out.put_u8(TLS_CONTENT_HANDSHAKE);
     out.put_u16(0x0303);
     out.put_u16(sh_rec_len as u16);
@@ -218,24 +224,22 @@ pub fn build_obfs_tls_server_hello(session_id: &[u8; 32], first_app_data: &[u8])
     out.put_u16(0xCCA8); // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
     out.put_u8(0x00);
     out.put_u16(sh_exts.len() as u16);
-    out.put_slice(&sh_exts);
+    out.put_slice(sh_exts);
 
-    // 2. ChangeCipherSpec (0x14 0x03 0x03 0x00 0x01 0x01)
+    // 2. ChangeCipherSpec (0x14 0x03 0x03 0x00 0x01 0x01, 6 bytes)
     out.put_slice(&[TLS_CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01]);
 
-    // 3. Encrypted Finished dummy record (0x16 0x03 0x03 0x00 0x20 + 32 random bytes)
-    let mut dummy_fin = [0u8; 32];
-    rng.fill_bytes(&mut dummy_fin);
+    // 3. Third record (`0x16 0x03 0x03 [len: u16 BE]`) directly wraps the initial application data!
     out.put_u8(TLS_CONTENT_HANDSHAKE);
     out.put_u16(0x0303);
-    out.put_u16(32);
-    out.put_slice(&dummy_fin);
+    out.put_u16(first_app_data.len() as u16);
+    out.put_slice(first_app_data);
+}
 
-    // 4. First ApplicationData record if non-empty
-    if !first_app_data.is_empty() {
-        encode_app_data_frame(first_app_data, &mut out);
-    }
-
+/// Builds the standard `simple-obfs` (`obfs=tls`) `ServerHello + ChangeCipherSpec + 0x16(first_app_data)` flight.
+pub fn build_obfs_tls_server_hello(session_id: &[u8; 32], first_app_data: &[u8]) -> BytesMut {
+    let mut out = BytesMut::with_capacity(101 + first_app_data.len());
+    encode_obfs_tls_server_hello(session_id, first_app_data, &mut out);
     out
 }
 
@@ -249,21 +253,31 @@ pub fn encode_app_data_frame(data: &[u8], out: &mut BytesMut) {
 }
 
 enum ObfsTlsRole {
-    Server,
+    Server { session_id: [u8; 32] },
     Client { host: String },
 }
 
-/// Bidirectional `simple-obfs` (`obfs=tls`) stream framing payloads as `0x17 0x03 0x03`
-/// TLS ApplicationData records, backed by [`SlidingReadBuf`], [`PooledBuf`], and [`DeferredWriteStream`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObfsTlsRxState {
+    ServerAppData,
+    ClientAwaitServerHello,
+    ClientAwaitInitialHandshakeData,
+    ClientAppData,
+}
+
+/// Bidirectional `simple-obfs` (`obfs=tls`) stream framing payloads compatibly with standard
+/// `obfs-local` / `obfs-server` (`obfs_tls.c`) and Clash (`tls.go`).
 pub struct ObfsTlsStream<S> {
-    inner: DeferredWriteStream<S>,
+    inner: S,
     role: ObfsTlsRole,
+    rx_state: ObfsTlsRxState,
     first_write_done: bool,
     read_buf: SlidingReadBuf,
     leftover: PooledBuf,
     leftover_pos: usize,
     write_buf: PooledBuf,
     write_pos: usize,
+    write_waker: Option<Waker>,
     eof: bool,
 }
 
@@ -282,35 +296,41 @@ impl<S> ObfsTlsStream<S> {
         if !trailing_wire.is_empty() {
             read_buf.extend_from_slice(&trailing_wire);
         }
-        // Coalesce the 102-byte `ServerHello + ChangeCipherSpec + EncryptedFinished` flight with
-        // the server's first `0x17 ApplicationData` record within the 100ms `DeferredWriteStream` window!
-        let server_hello_hdr = build_obfs_tls_server_hello(&session_id, &[]).freeze();
         Self {
-            inner: DeferredWriteStream::new(inner, server_hello_hdr),
-            role: ObfsTlsRole::Server,
-            first_write_done: true,
+            inner,
+            role: ObfsTlsRole::Server { session_id },
+            rx_state: ObfsTlsRxState::ServerAppData,
+            first_write_done: false,
             read_buf,
             leftover,
             leftover_pos: 0,
             write_buf: PooledBuf::acquire(OBFS_TLS_BUF_CAP),
             write_pos: 0,
+            write_waker: None,
             eof: false,
         }
     }
 
     pub fn new_client(inner: S, host: String) -> Self {
         Self {
-            // Empty header skips timer allocation and acts as zero-overhead passthrough while
-            // `first_write_done == false` defers & coalesces `ClientHello + SessionTicket(first_payload)`!
-            inner: DeferredWriteStream::new(inner, Bytes::new()),
+            inner,
             role: ObfsTlsRole::Client { host },
+            rx_state: ObfsTlsRxState::ClientAwaitServerHello,
             first_write_done: false,
             read_buf: SlidingReadBuf::with_capacity(OBFS_TLS_BUF_CAP),
             leftover: PooledBuf::acquire(MAX_OBFS_TLS_CHUNK),
             leftover_pos: 0,
             write_buf: PooledBuf::acquire(OBFS_TLS_BUF_CAP),
             write_pos: 0,
+            write_waker: None,
             eof: false,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -347,10 +367,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ObfsTlsStream<S> {
         let this = self.get_mut();
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
-        }
-
-        if this.write_pos < this.write_buf.len() {
-            let _ = this.poll_drain_write_buf(cx, "simple-obfs tls write zero");
         }
 
         loop {
@@ -398,8 +414,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ObfsTlsStream<S> {
                 Poll::Ready(Ok(())) => {}
             }
 
-            match content_type {
-                TLS_CONTENT_APPLICATION_DATA => {
+            match (this.rx_state, content_type) {
+                // Client skips the 1st `0x16` record (`ServerHello`), then awaits `CCS` + 2nd `0x16` (initial server payload).
+                (ObfsTlsRxState::ClientAwaitServerHello, TLS_CONTENT_HANDSHAKE) => {
+                    this.read_buf.consume(5 + rec_len);
+                    this.rx_state = ObfsTlsRxState::ClientAwaitInitialHandshakeData;
+                }
+                (_, TLS_CONTENT_CHANGE_CIPHER_SPEC) => {
+                    this.read_buf.consume(5 + rec_len);
+                }
+                // Standard `simple-obfs` server wraps its initial application data in the 2nd `0x16` record!
+                (ObfsTlsRxState::ClientAwaitInitialHandshakeData, TLS_CONTENT_HANDSHAKE)
+                | (_, TLS_CONTENT_APPLICATION_DATA) => {
+                    if matches!(
+                        this.rx_state,
+                        ObfsTlsRxState::ClientAwaitServerHello
+                            | ObfsTlsRxState::ClientAwaitInitialHandshakeData
+                    ) {
+                        this.rx_state = ObfsTlsRxState::ClientAppData;
+                    }
                     if rec_len == 0 {
                         this.read_buf.consume(5);
                         continue;
@@ -415,11 +448,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ObfsTlsStream<S> {
                     this.read_buf.consume(5 + rec_len);
                     return Poll::Ready(Ok(()));
                 }
-                // Skip ServerHello / ChangeCipherSpec / NewSessionTicket records transparently
-                TLS_CONTENT_HANDSHAKE | TLS_CONTENT_CHANGE_CIPHER_SPEC => {
-                    this.read_buf.consume(5 + rec_len);
-                }
-                other => {
+                (_, other) => {
                     this.read_buf.consume(5 + rec_len);
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -440,10 +469,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsTlsStream<S> {
         let this = self.get_mut();
 
         if this.write_pos < this.write_buf.len() {
-            std::task::ready!(this.poll_drain_write_buf(cx, "simple-obfs tls write zero"))?;
+            match this.poll_drain_write_buf(cx, "simple-obfs tls write zero") {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -456,8 +496,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsTlsStream<S> {
                 ObfsTlsRole::Client { host } => {
                     encode_obfs_tls_client_hello(host, &buf[..chunk_len], &mut this.write_buf);
                 }
-                ObfsTlsRole::Server => {
-                    encode_app_data_frame(&buf[..chunk_len], &mut this.write_buf);
+                ObfsTlsRole::Server { session_id } => {
+                    encode_obfs_tls_server_hello(
+                        session_id,
+                        &buf[..chunk_len],
+                        &mut this.write_buf,
+                    );
                 }
             }
         } else {
@@ -465,19 +509,36 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsTlsStream<S> {
         }
 
         if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx, "simple-obfs tls write zero") {
+            this.write_waker = None;
             return Poll::Ready(Err(e));
         }
+        this.write_waker = None;
         Poll::Ready(Ok(chunk_len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match this.poll_drain_write_buf(cx, "simple-obfs tls flush zero") {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -487,6 +548,130 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfsTlsStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.get_mut().inner).poll_shutdown(cx)
+        let this_mut = this.get_mut();
+        match Pin::new(&mut this_mut.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this_mut.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this_mut.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_simple_obfs_tls_standard_wire_format_interop_with_clash_and_obfs_local() {
+        let sid = [0x42u8; 32];
+        let (mut raw_client, raw_server) = tokio::io::duplex(16 * 1024);
+
+        let mut srv = ObfsTlsStream::new_server(
+            raw_server,
+            sid,
+            Bytes::from_static(b"client-ss-init"),
+            Bytes::new(),
+        );
+
+        let mut init_buf = [0u8; 14];
+        srv.read_exact(&mut init_buf).await.unwrap();
+        assert_eq!(&init_buf, b"client-ss-init");
+
+        // Server writes 1st chunk (must be wrapped in 3rd record `0x16 0x03 0x03 [len]` right after `ServerHello + CCS`),
+        // followed by 2nd chunk (wrapped in `0x17 0x03 0x03 [len]`)!
+        srv.write_all(b"ss-first-salt-body").await.unwrap();
+        srv.write_all(b"ss-second-body").await.unwrap();
+        srv.flush().await.unwrap();
+
+        // Verify exact standard `obfs_tls.c` / Clash `tls.go` wire layout (`chunkOffset = 99`)!
+        let mut prefix_99 = [0u8; 99];
+        raw_client.read_exact(&mut prefix_99).await.unwrap();
+        // ServerHello (90B): 0x16 0x03 0x03 0x00 0x55 ...
+        assert_eq!(&prefix_99[..5], &[0x16, 0x03, 0x03, 0x00, 85]);
+        // ChangeCipherSpec (6B) at offset 90..96
+        assert_eq!(&prefix_99[90..96], &[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        // 3rd record starts at offset 96..99 with `0x16 0x03 0x03`!
+        assert_eq!(&prefix_99[96..99], &[0x16, 0x03, 0x03]);
+
+        let first_len = raw_client.read_u16().await.unwrap() as usize;
+        assert_eq!(first_len, b"ss-first-salt-body".len());
+        let mut first_payload = vec![0u8; first_len];
+        raw_client.read_exact(&mut first_payload).await.unwrap();
+        assert_eq!(first_payload, b"ss-first-salt-body");
+
+        // Subsequent record must be `0x17 0x03 0x03` ApplicationData
+        let mut second_hdr = [0u8; 5];
+        raw_client.read_exact(&mut second_hdr).await.unwrap();
+        assert_eq!(&second_hdr[..3], &[0x17, 0x03, 0x03]);
+        let second_len = u16::from_be_bytes([second_hdr[3], second_hdr[4]]) as usize;
+        assert_eq!(second_len, b"ss-second-body".len());
+        let mut second_payload = vec![0u8; second_len];
+        raw_client.read_exact(&mut second_payload).await.unwrap();
+        assert_eq!(second_payload, b"ss-second-body");
+
+        // Also verify `ObfsTlsStream::new_client` extracts the 2nd `0x16` record payload without skipping it!
+        let (c_wire, mut s_wire) = tokio::io::duplex(16 * 1024);
+        let mut obfs_cli = ObfsTlsStream::new_client(c_wire, "example.com".to_string());
+        let std_flight = build_obfs_tls_server_hello(&sid, b"first-from-std-srv");
+        s_wire.write_all(&std_flight).await.unwrap();
+        let mut app2 = BytesMut::new();
+        encode_app_data_frame(b"-and-second", &mut app2);
+        s_wire.write_all(&app2).await.unwrap();
+        s_wire.shutdown().await.unwrap();
+
+        let mut all_cli_read = Vec::new();
+        obfs_cli.read_to_end(&mut all_cli_read).await.unwrap();
+        assert_eq!(all_cli_read, b"first-from-std-srv-and-second");
+    }
+
+    #[tokio::test]
+    async fn test_obfs_tls_split_duplex64_concurrent_read_never_clobbers_write_waker() {
+        let (c_raw, s_raw) = tokio::io::duplex(64);
+        let mut cli = ObfsTlsStream::new_client(c_raw, "waker.test".to_string());
+        let srv = ObfsTlsStream::new_server(s_raw, [0x11u8; 32], Bytes::new(), Bytes::new());
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+
+        let large = vec![0x5Cu8; 8192];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut b = [0u8; 6];
+            srv_rd.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"uplink");
+        });
+        tokio::task::yield_now().await;
+
+        // Send a raw 0x17 frame into server read side while `srv_wr` is blocked on 64B pipe
+        let mut f = BytesMut::new();
+        encode_app_data_frame(b"uplink", &mut f);
+        cli.inner.write_all(&f).await.unwrap();
+        r_task.await.unwrap();
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), cli.read_to_end(&mut got))
+            .await
+            .expect("ObfsTlsStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        assert_eq!(got, expected);
     }
 }

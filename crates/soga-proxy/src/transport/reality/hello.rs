@@ -48,7 +48,7 @@ impl ParsedRealityClientHello {
     }
 }
 
-/// Parses a TLS `ClientHello` record (`0x16 0x03 0x01/0x03`).
+/// Parses a single-record TLS `ClientHello` record (`0x16 0x03 0x01/0x03`).
 pub fn parse_reality_client_hello(tls_record: &[u8]) -> Result<ParsedRealityClientHello> {
     if tls_record.len() < 47 || tls_record[0] != 0x16 || tls_record[1] != 0x03 {
         bail!("not a TLS Handshake ClientHello record");
@@ -58,15 +58,24 @@ pub fn parse_reality_client_hello(tls_record: &[u8]) -> Result<ParsedRealityClie
         bail!("truncated TLS ClientHello record");
     }
     let hs = &tls_record[5..5 + rec_len];
-    if hs.len() < 42 || hs[0] != 0x01 {
+    parse_reality_client_hello_handshake(hs, &tls_record[..5 + rec_len])
+}
+
+/// Parses a reassembled TLS `ClientHello` handshake payload (`[0x01, len_u24, ...]`),
+/// preserving the original outer TLS record wire bytes (`raw_wire`) for transparent fallback.
+pub fn parse_reality_client_hello_handshake(
+    hs: &[u8],
+    raw_wire: &[u8],
+) -> Result<ParsedRealityClientHello> {
+    if hs.len() < 4 || hs[0] != 0x01 {
         bail!("TLS handshake record is not ClientHello (0x01)");
     }
     let hs_body_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
-    if hs.len() < 4 + hs_body_len {
-        bail!("truncated ClientHello handshake body");
-    }
     if 4 + hs_body_len < 39 {
         bail!("REALITY ClientHello handshake body too short: {}", hs_body_len);
+    }
+    if hs.len() < 42 || hs.len() < 4 + hs_body_len {
+        bail!("truncated ClientHello handshake body");
     }
     let hs_msg = hs[..4 + hs_body_len].to_vec();
 
@@ -187,7 +196,7 @@ pub fn parse_reality_client_hello(tls_record: &[u8]) -> Result<ParsedRealityClie
     }
 
     Ok(ParsedRealityClientHello {
-        raw_record: tls_record[..5 + rec_len].to_vec(),
+        raw_record: raw_wire.to_vec(),
         handshake_msg: hs_msg,
         client_random,
         session_id,

@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rand::RngCore;
@@ -167,6 +167,7 @@ pub struct WsStream<S = BoxStream> {
     write_buf: BytesMut,
     control_outbox: BytesMut,
     pending_pong: Option<Bytes>,
+    write_waker: Option<Waker>,
     read_eof: bool,
     close_sent: bool,
 }
@@ -186,8 +187,16 @@ impl<S> WsStream<S> {
             write_buf: BytesMut::with_capacity(16 * 1024),
             control_outbox: BytesMut::new(),
             pending_pong: None,
+            write_waker: None,
             read_eof: false,
             close_sent: false,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -276,12 +285,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             return Poll::Ready(Ok(()));
         }
 
-        // Opportunistically flush any pending data frame or queued Pong / control replies.
-        if !this.write_buf.is_empty() || this.has_pending_control() {
-            let _ = this.poll_drain_outboxes(cx);
-            let _ = Pin::new(&mut this.inner).poll_flush(cx);
-        }
-
         loop {
             if let Some(front) = this.decoded_queue.front_mut() {
                 let take = front.len().min(buf.remaining());
@@ -336,8 +339,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             }
 
             if this.has_pending_control() {
-                let _ = this.poll_drain_outboxes(cx);
-                let _ = Pin::new(&mut this.inner).poll_flush(cx);
+                if let Some(ref w) = this.write_waker {
+                    // Never clobber an active suspended writer's waker on `inner`; wake the writer to flush Pong/Close.
+                    w.wake_by_ref();
+                } else if this.write_buf.is_empty() {
+                    let _ = this.poll_drain_outboxes(cx);
+                    let _ = Pin::new(&mut this.inner).poll_flush(cx);
+                }
             }
 
             if !this.decoded_queue.is_empty() || this.read_eof {
@@ -378,10 +386,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         let this = self.get_mut();
 
         if !this.write_buf.is_empty() || this.has_pending_control() {
-            std::task::ready!(this.poll_drain_outboxes(cx))?;
+            match this.poll_drain_outboxes(cx) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -394,19 +413,36 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         );
 
         if let Poll::Ready(Err(e)) = this.poll_drain_outboxes(cx) {
+            this.write_waker = None;
             return Poll::Ready(Err(e));
         }
+        this.write_waker = None;
         Poll::Ready(Ok(chunk_len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match this.poll_drain_outboxes(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -422,11 +458,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
             );
         }
         match this.poll_drain_outboxes(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 }
 
@@ -678,5 +729,51 @@ mod tests {
         assert_eq!(op3, OPCODE_BINARY);
         assert_eq!(b3.as_ref(), &small[..]);
         assert!(wire.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_ws_split_duplex64_concurrent_read_and_ping_never_clobbers_write_waker() {
+        use std::time::Duration;
+
+        let (c_raw, s_raw) = tokio::io::duplex(64);
+        let mut cli = WsStream::new(c_raw, true, Bytes::new());
+        let srv = WsStream::new(s_raw, false, Bytes::new());
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+
+        let large = vec![0x6Bu8; 8192];
+        let expected = large.clone();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let writer_task = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+
+        started_rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let reader_task = tokio::spawn(async move {
+            let mut got = [0u8; 5];
+            srv_rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hello");
+        });
+
+        tokio::task::yield_now().await;
+        // Inject a client Ping + Binary data frame while `srv_wr` is blocked on the full 64B pipe!
+        let mut ping_and_data = BytesMut::new();
+        encode_ws_frame(OPCODE_PING, b"k", true, &mut ping_and_data);
+        encode_ws_frame(OPCODE_BINARY, b"hello", true, &mut ping_and_data);
+        cli.inner_mut().write_all(&ping_and_data).await.unwrap();
+        reader_task.await.unwrap();
+
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), cli.read_to_end(&mut downloaded))
+            .await
+            .expect("WsStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        writer_task.await.unwrap();
+        assert_eq!(downloaded, expected);
     }
 }

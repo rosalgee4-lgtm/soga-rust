@@ -736,6 +736,7 @@ LimitCORE=infinity
 LimitNOFILE=999999
 WorkingDirectory=/usr/local/soga/
 ExecStart=$(exec_start "$1")
+ExecReload=/bin/kill -USR1 \$MAINPID
 Restart=on-failure
 RestartSec=5
 StartLimitInterval=100s
@@ -1288,17 +1289,26 @@ instance_delete() {
 
 # instance_new <name> [k=v ...]：结果 NEW_CONF_PATH
 instance_new() {
-    local n tmp="" kv k
+    local n tmp="" kv k target_conf existed=0 has_nodes=0
     trim_to n "$1"
     shift
     [[ "$n" == *=* ]] && { fail "实例名 \"$n\" 包含 '='，疑似漏写名称"; return 1; }
     [[ "$n" == "default" ]] && { fail "default 为内置实例，不可新增；安装 soga 时自动创建"; return 1; }
     validate_name "$n" || return 1
     find_instance "$n" && { fail "实例 $n 已存在"; return 1; }
-    if [[ -f "$CONF_ROOT/soga.conf" ]]; then
+    target_conf="$(conf_path "$n")"
+    [[ -e "$target_conf" ]] && existed=1
+    if ((!existed)) && [[ -f "$CONF_ROOT/soga.conf" ]]; then
         tmp="$(mktemp)" || return 1
         cat "$CONF_ROOT/soga.conf" >"$tmp"
         set_instance_dir "$tmp" "$(conf_dir "$n")"
+        for kv in "$@"; do
+            trim_to k "${kv%%=*}"
+            [[ "$k" == "nodes" ]] && has_nodes=1
+        done
+        if ((!has_nodes)) && conf_get "$tmp" nodes >/dev/null; then
+            conf_set "$tmp" nodes ""
+        fi
         for kv in "$@"; do
             trim_to k "${kv%%=*}"
             conf_set "$tmp" "$k" "${kv#*=}"
@@ -1313,11 +1323,14 @@ instance_new() {
         rm -f "$tmp"
         return 1
     fi
-    if [[ -z "$tmp" ]] && (($# > 0)); then
-        apply_kv "$n" "$@" || return 1
+    if ((existed)) || [[ -z "$tmp" ]]; then
+        if (($# > 0)); then
+            rm -f "$tmp"
+            apply_kv "$n" "$@" || return 1
+        fi
     fi
     rm -f "$tmp"
-    NEW_CONF_PATH="$(conf_path "$n")"
+    NEW_CONF_PATH="$target_conf"
 }
 
 # apply_kv <name> k=v ...
@@ -1470,6 +1483,7 @@ SERVER_TYPE_OPTIONS=(
     "hysteria|hysteria"
     "anytls|anytls"
     "mieru|mieru"
+    "socks|socks"
 )
 
 validate_node_id() {
@@ -1545,7 +1559,7 @@ pick_option() {
 # wizard_run：以 SC 中的现有值作为默认值，结果写回 SC（未出现的项为空）
 wizard_run() {
     local -A old_vals=()
-    local i k def j di validator
+    local i k def def_lc j di validator
     local -a opts
     for k in "${SC_KEYS[@]}"; do old_vals[$k]="${SC[$k]:-}"; done
     SC=()
@@ -1576,14 +1590,30 @@ wizard_run() {
             [[ "$k" == "node_id" ]] && validator=validate_node_id
             prompt_text "${F_LABELS[i]}" "$def" "${F_REQUIRED[i]}" "$validator" || return 1
         else
-            di=0
+            di=-1
             trim_to def "$def"
+            def_lc="${def,,}"
+            if [[ "$k" == "server_type" ]]; then
+                case "$def_lc" in
+                    vmess) def_lc="v2ray" ;;
+                    socks5) def_lc="socks" ;;
+                    hysteria2 | hy2) def_lc="hysteria" ;;
+                esac
+            fi
             for j in "${!opts[@]}"; do
-                if [[ "${opts[j]%%|*}" == "$def" ]]; then
+                if [[ "${opts[j]%%|*}" == "$def_lc" ]]; then
                     di=$j
                     break
                 fi
             done
+            if ((di < 0)); then
+                if [[ -n "$def" ]]; then
+                    opts+=("$def|$def")
+                    di=$((${#opts[@]} - 1))
+                else
+                    di=0
+                fi
+            fi
             pick_option "${F_LABELS[i]}" "$di" "${opts[@]}" || return 1
         fi
         SC[$k]="$WZ_VALUE"

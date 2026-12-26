@@ -36,10 +36,19 @@ impl XorShift128Plus {
         let mut buf = [0u8; 16];
         let copy_len = key.len().min(16);
         buf[..copy_len].copy_from_slice(&key[..copy_len]);
-        Self {
+        let mut rng = Self {
             v0: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
             v1: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+        };
+        for _ in 0..4 {
+            let _ = rng.next_u64();
         }
+        rng
+    }
+
+    #[inline]
+    pub fn init_from_bin(key: &[u8]) -> Self {
+        Self::from_key_bytes(key)
     }
 
     /// Deterministic per-frame seeding matching:
@@ -58,12 +67,13 @@ impl XorShift128Plus {
         rng
     }
 
+    #[inline]
+    pub fn init_from_bin_len(last_hash: &[u8; 16], data_len: u16) -> Self {
+        Self::from_hash_and_data_len(last_hash, data_len)
+    }
+
     pub fn from_hash_only(hash: &[u8; 16]) -> Self {
-        let mut rng = Self::from_key_bytes(hash);
-        for _ in 0..4 {
-            let _ = rng.next_u64();
-        }
-        rng
+        Self::from_key_bytes(hash)
     }
 
     #[inline]

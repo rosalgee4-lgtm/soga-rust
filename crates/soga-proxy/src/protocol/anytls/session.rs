@@ -1,19 +1,23 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::buffer::PooledBuf;
+use crate::mux::uot::{
+    encode_uot_addr, encoded_uot_addr_len, read_uot_addr, try_parse_uot_frame,
+};
 use crate::protocol::anytls::padding::PaddingScheme;
 use crate::protocol::socks::addr::{encode_addr, encoded_addr_len, read_addr};
 use crate::{
@@ -30,6 +34,11 @@ pub const MAX_SESSION_STREAMS: usize = 128;
 
 /// Maximum payload per `CMD_PSH` frame.
 pub const MAX_PSH_PAYLOAD_LEN: usize = 32 * 1024;
+
+/// Default idle timeout before closing a pooled client session with zero active streams.
+pub const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+const ANYTLS_UOT_READ_BUF_CAP: usize = 16 * 1024;
 
 pub const CMD_WASTE: u8 = 0x00;
 pub const CMD_SYN: u8 = 0x01;
@@ -100,12 +109,14 @@ enum OutgoingCmd {
 
 struct StreamSlot {
     data_tx: mpsc::Sender<Bytes>,
+    peer_closed: Arc<AtomicBool>,
     synack_tx: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 struct SharedSessionState {
     streams: Mutex<HashMap<u32, StreamSlot>>,
     active_count: AtomicUsize,
+    idle_notify: Notify,
     peer_version: AtomicU8,
     closed: AtomicBool,
     padding: ArcSwap<PaddingScheme>,
@@ -116,6 +127,7 @@ impl SharedSessionState {
         Self {
             streams: Mutex::new(HashMap::new()),
             active_count: AtomicUsize::new(0),
+            idle_notify: Notify::new(),
             peer_version: AtomicU8::new(1),
             closed: AtomicBool::new(false),
             padding: ArcSwap::from(padding),
@@ -125,16 +137,42 @@ impl SharedSessionState {
     fn remove_stream(&self, stream_id: u32) -> Option<StreamSlot> {
         let removed = self.streams.lock().remove(&stream_id);
         if removed.is_some() {
-            self.active_count.fetch_sub(1, Ordering::AcqRel);
+            let prev = self.active_count.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                self.idle_notify.notify_one();
+            }
         }
         removed
     }
 
+    fn remove_stream_from_peer(&self, stream_id: u32) {
+        if let Some(slot) = self.remove_stream(stream_id) {
+            slot.peer_closed.store(true, Ordering::Release);
+        }
+    }
+
     fn close_all(&self) {
-        self.closed.store(true, Ordering::Release);
-        let drained: HashMap<u32, StreamSlot> = std::mem::take(&mut *self.streams.lock());
-        self.active_count.store(0, Ordering::Release);
-        drop(drained);
+        let drained: HashMap<u32, StreamSlot> = {
+            let mut guard = self.streams.lock();
+            self.closed.store(true, Ordering::Release);
+            self.active_count.store(0, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        for (_, slot) in drained {
+            slot.peer_closed.store(true, Ordering::Release);
+        }
+        self.idle_notify.notify_one();
+    }
+
+    fn try_close_if_idle(&self) -> bool {
+        let guard = self.streams.lock();
+        if guard.is_empty() {
+            self.closed.store(true, Ordering::Release);
+            self.active_count.store(0, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -143,8 +181,9 @@ pub struct AnyTlsStream {
     stream_id: u32,
     rx: mpsc::Receiver<Bytes>,
     read_buf: Bytes,
-    tx: mpsc::UnboundedSender<OutgoingCmd>,
+    tx: Arc<mpsc::UnboundedSender<OutgoingCmd>>,
     state: Arc<SharedSessionState>,
+    peer_closed: Arc<AtomicBool>,
     fin_sent: bool,
 }
 
@@ -152,8 +191,9 @@ impl AnyTlsStream {
     fn new(
         stream_id: u32,
         rx: mpsc::Receiver<Bytes>,
-        tx: mpsc::UnboundedSender<OutgoingCmd>,
+        tx: Arc<mpsc::UnboundedSender<OutgoingCmd>>,
         state: Arc<SharedSessionState>,
+        peer_closed: Arc<AtomicBool>,
     ) -> Self {
         Self {
             stream_id,
@@ -161,6 +201,7 @@ impl AnyTlsStream {
             read_buf: Bytes::new(),
             tx,
             state,
+            peer_closed,
             fin_sent: false,
         }
     }
@@ -173,11 +214,17 @@ impl AnyTlsStream {
     fn send_fin_once(&mut self) {
         if !self.fin_sent {
             self.fin_sent = true;
-            let _ = self.tx.send(OutgoingCmd::Frame {
-                cmd: CMD_FIN,
-                stream_id: self.stream_id,
-                payload: Bytes::new(),
-            });
+            // Per AnyTLS specification, `CMD_FIN` fully closes the stream in both directions:
+            // immediately release the stream slot and drop `data_tx` so the read half cleanly ends.
+            let removed = self.state.remove_stream(self.stream_id);
+            drop(removed);
+            if !self.peer_closed.load(Ordering::Acquire) {
+                let _ = self.tx.send(OutgoingCmd::Frame {
+                    cmd: CMD_FIN,
+                    stream_id: self.stream_id,
+                    payload: Bytes::new(),
+                });
+            }
         }
     }
 }
@@ -222,10 +269,13 @@ impl AsyncWrite for AnyTlsStream {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.fin_sent || self.state.closed.load(Ordering::Acquire) {
+        if self.fin_sent
+            || self.peer_closed.load(Ordering::Acquire)
+            || self.state.closed.load(Ordering::Acquire)
+        {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "anytls session closed",
+                "anytls stream closed",
             )));
         }
         if buf.is_empty() {
@@ -244,10 +294,10 @@ impl AsyncWrite for AnyTlsStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.state.closed.load(Ordering::Acquire) {
+        if self.peer_closed.load(Ordering::Acquire) || self.state.closed.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "anytls session closed",
+                "anytls stream closed",
             )));
         }
         Poll::Ready(Ok(()))
@@ -259,10 +309,15 @@ impl AsyncWrite for AnyTlsStream {
     }
 }
 
+struct AnyTlsUotReaderState {
+    rd: tokio::io::ReadHalf<BoxStream>,
+    rbuf: BytesMut,
+}
+
 /// Sing-box UDP-over-TCP (`sp.udp-over-tcp.arpa` v1 & `sp.v2.udp-over-tcp.arpa` v2) datagram wrapper
 /// over an [`AnyTlsStream`].
 pub struct AnyTlsUotDatagram {
-    read_half: AsyncMutex<tokio::io::ReadHalf<BoxStream>>,
+    reader: AsyncMutex<AnyTlsUotReaderState>,
     write_half: AsyncMutex<tokio::io::WriteHalf<BoxStream>>,
     connected_target: Option<TargetAddr>,
 }
@@ -272,11 +327,14 @@ pub type SplitUotDatagram = AnyTlsUotDatagram;
 impl AnyTlsUotDatagram {
     /// Creates a UoT v1 or v2 datagram adapter over `stream`.
     /// If `connected_target` is `Some(addr)`, uses UoT v2 connect-mode framing (`[len: u16 BE][payload]`);
-    /// otherwise uses per-packet multi-target framing (`[SOCKS5Addr][len: u16 BE][payload]`).
+    /// otherwise uses per-packet Sing `AddrParser` multi-target framing (`[UotAddr][len: u16 BE][payload]`).
     pub fn new(stream: BoxStream, connected_target: Option<TargetAddr>) -> Self {
         let (rh, wh) = tokio::io::split(stream);
         Self {
-            read_half: AsyncMutex::new(rh),
+            reader: AsyncMutex::new(AnyTlsUotReaderState {
+                rd: rh,
+                rbuf: BytesMut::with_capacity(ANYTLS_UOT_READ_BUF_CAP),
+            }),
             write_half: AsyncMutex::new(wh),
             connected_target,
         }
@@ -302,10 +360,10 @@ impl AsyncDatagram for AnyTlsUotDatagram {
                 b.put_slice(payload);
                 b
             } else {
-                let addr_len = encoded_addr_len(target)
+                let addr_len = encoded_uot_addr_len(target)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 let mut b = BytesMut::with_capacity(addr_len + 2 + payload.len());
-                encode_addr(target, &mut b)
+                encode_uot_addr(target, &mut b)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 b.put_u16(payload.len() as u16);
                 b.put_slice(payload);
@@ -321,21 +379,25 @@ impl AsyncDatagram for AnyTlsUotDatagram {
 
     fn recv_from<'a>(&'a self) -> BoxFuture<'a, io::Result<(Bytes, TargetAddr)>> {
         Box::pin(async move {
-            let mut rh = self.read_half.lock().await;
-            let target = if let Some(ref fixed) = self.connected_target {
-                fixed.clone()
-            } else {
-                read_addr(&mut *rh)
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-            };
-            let len = rh.read_u16().await? as usize;
-            if len == 0 {
-                return Ok((Bytes::new(), target));
+            let mut state = self.reader.lock().await;
+            let AnyTlsUotReaderState { rd, rbuf } = &mut *state;
+            loop {
+                if let Some((target, payload_off, total_len)) =
+                    try_parse_uot_frame(rbuf, self.connected_target.as_ref())?
+                {
+                    let mut frame = rbuf.split_to(total_len);
+                    frame.advance(payload_off);
+                    return Ok((frame.freeze(), target));
+                }
+                rbuf.reserve(4096);
+                let n = rd.read_buf(rbuf).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "anytls uot stream closed by peer",
+                    ));
+                }
             }
-            let mut data = PooledBuf::acquire_zeroed(len);
-            rh.read_exact(&mut data[..len]).await?;
-            Ok((data.freeze_prefix(len), target))
         })
     }
 }
@@ -346,19 +408,57 @@ async fn run_session_writer<W>(
     state: Arc<SharedSessionState>,
     apply_padding_from_pkt1: bool,
     cancel: CancellationToken,
+    idle_timeout: Option<Duration>,
 ) where
     W: AsyncWrite + Unpin,
 {
     let mut pkt_counter: u32 = if apply_padding_from_pkt1 { 1 } else { u32::MAX };
 
     loop {
-        let first = tokio::select! {
-            _ = cancel.cancelled() => break,
-            maybe_cmd = rx.recv() => match maybe_cmd {
-                Some(cmd) => cmd,
-                None => break,
-            },
+        let first = loop {
+            let idle_notified = state.idle_notify.notified();
+            tokio::pin!(idle_notified);
+            idle_notified.as_mut().enable();
+
+            let is_idle_now =
+                idle_timeout.is_some() && state.active_count.load(Ordering::Acquire) == 0;
+            let idle_sleep = async {
+                match (idle_timeout, is_idle_now) {
+                    (Some(dur), true) => tokio::time::sleep(dur).await,
+                    _ => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    state.close_all();
+                    cancel.cancel();
+                    let _ = writer.shutdown().await;
+                    return;
+                }
+                maybe_cmd = rx.recv() => match maybe_cmd {
+                    Some(cmd) => break cmd,
+                    None => {
+                        state.close_all();
+                        cancel.cancel();
+                        let _ = writer.shutdown().await;
+                        return;
+                    }
+                },
+                _ = idle_notified, if !is_idle_now => {
+                    continue;
+                }
+                _ = idle_sleep => {
+                    if rx.is_empty() && state.try_close_if_idle() {
+                        state.close_all();
+                        cancel.cancel();
+                        let _ = writer.shutdown().await;
+                        return;
+                    }
+                }
+            }
         };
+
         let mut batch = BytesMut::with_capacity(2048);
         let mut should_shutdown = false;
 
@@ -449,9 +549,6 @@ async fn run_session_writer<W>(
             return;
         }
     }
-    state.close_all();
-    cancel.cancel();
-    let _ = writer.shutdown().await;
 }
 
 /// Ensures at least `needed` bytes are buffered in `buf` by reading directly into uninitialized
@@ -500,14 +597,15 @@ pub fn spawn_server_session_with_cancel(
         None => CancellationToken::new(),
     };
     let state = Arc::new(SharedSessionState::new(padding));
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<OutgoingCmd>();
+    let (raw_out_tx, out_rx) = mpsc::unbounded_channel::<OutgoingCmd>();
+    let out_tx = Arc::new(raw_out_tx);
     let (mut reader, writer) = tokio::io::split(conn);
 
     let state_writer = Arc::clone(&state);
     let cancel_writer = session_cancel.clone();
     tokio::spawn(async move {
         // Server writes response frames unpadded; padding shaping applies only to client->server packets 1..stop.
-        run_session_writer(writer, out_rx, state_writer, false, cancel_writer).await;
+        run_session_writer(writer, out_rx, state_writer, false, cancel_writer, None).await;
     });
 
     tokio::spawn(async move {
@@ -558,18 +656,17 @@ pub fn spawn_server_session_with_cancel(
                             payload: Bytes::copy_from_slice(scheme.raw_bytes()),
                         });
                     }
-                    if let Some(v_str) = settings.get("v") {
-                        if let Ok(v) = v_str.parse::<u8>() {
-                            if v >= 2 {
-                                state.peer_version.store(v, Ordering::Release);
-                                let resp = encode_settings(&[("v", "2")]);
-                                let _ = out_tx.send(OutgoingCmd::Frame {
-                                    cmd: CMD_SERVER_SETTINGS,
-                                    stream_id: 0,
-                                    payload: Bytes::from(resp),
-                                });
-                            }
-                        }
+                    if let Some(v_str) = settings.get("v")
+                        && let Ok(v) = v_str.parse::<u8>()
+                        && v >= 2
+                    {
+                        state.peer_version.store(v, Ordering::Release);
+                        let resp = encode_settings(&[("v", "2")]);
+                        let _ = out_tx.send(OutgoingCmd::Frame {
+                            cmd: CMD_SERVER_SETTINGS,
+                            stream_id: 0,
+                            payload: Bytes::from(resp),
+                        });
                     }
                     settings_seen = true;
                 }
@@ -605,15 +702,17 @@ pub fn spawn_server_session_with_cancel(
                     }
 
                     let (data_tx, data_rx) = mpsc::channel::<Bytes>(256);
+                    let peer_closed = Arc::new(AtomicBool::new(false));
                     let inserted = {
                         let mut guard = state.streams.lock();
-                        if guard.contains_key(&stream_id) {
+                        if state.closed.load(Ordering::Acquire) || guard.contains_key(&stream_id) {
                             false
                         } else {
                             guard.insert(
                                 stream_id,
                                 StreamSlot {
                                     data_tx,
+                                    peer_closed: Arc::clone(&peer_closed),
                                     synack_tx: None,
                                 },
                             );
@@ -634,8 +733,9 @@ pub fn spawn_server_session_with_cancel(
                         let mut sub_stream = AnyTlsStream::new(
                             stream_id,
                             data_rx,
-                            out_tx.clone(),
+                            Arc::clone(&out_tx),
                             Arc::clone(&state),
+                            peer_closed,
                         );
                         let mut stream_meta = base_meta.clone();
                         let sessions_tx_clone = sessions_tx.clone();
@@ -668,15 +768,16 @@ pub fn spawn_server_session_with_cancel(
                                     let Ok(is_connect) = is_connect_res else {
                                         return;
                                     };
+                                    // UoT v2 request destination uses Sing `AddrParser` (`0x00`/`0x01`/`0x02`)
                                     let uot_dest_res = tokio::select! {
                                         _ = cancel_sub.cancelled() => return,
-                                        res = read_addr(&mut sub_stream) => res,
+                                        res = read_uot_addr(&mut sub_stream) => res,
                                     };
                                     let Ok(uot_dest) = uot_dest_res else {
                                         return;
                                     };
                                     stream_meta.network = "udp";
-                                    let connected = if is_connect == 1 {
+                                    let connected = if is_connect != 0 {
                                         stream_meta.target = Some(uot_dest.clone());
                                         Some(uot_dest)
                                     } else {
@@ -727,7 +828,7 @@ pub fn spawn_server_session_with_cancel(
                     if data_len > 0 {
                         rbuf.advance(data_len);
                     }
-                    let _ = state.remove_stream(stream_id);
+                    state.remove_stream_from_peer(stream_id);
                 }
                 CMD_HEART_REQUEST => {
                     if data_len > 0 {
@@ -766,17 +867,29 @@ pub fn spawn_server_session_with_cancel(
 /// Client-side multiplexed `sing-anytls/0.0.11` session handle supporting up to 128 concurrent streams.
 pub struct AnyTlsClientSession {
     next_stream_id: AtomicU32,
-    out_tx: mpsc::UnboundedSender<OutgoingCmd>,
+    out_tx: Arc<mpsc::UnboundedSender<OutgoingCmd>>,
     state: Arc<SharedSessionState>,
+    cancel: CancellationToken,
 }
 
 impl AnyTlsClientSession {
     /// Authenticates and initializes a new `AnyTlsClientSession` on top of an established transport `conn`,
     /// writing the 32-byte `SHA256(password)`, initial `padding_0`, and `CMD_SETTINGS` preface.
     pub async fn connect(
+        conn: BoxStream,
+        auth_hash: [u8; 32],
+        padding: Arc<PaddingScheme>,
+    ) -> Result<Arc<Self>> {
+        Self::connect_with_idle_timeout(conn, auth_hash, padding, Some(DEFAULT_SESSION_IDLE_TIMEOUT))
+            .await
+    }
+
+    /// Connects a client session with an explicit idle timeout when `active_streams() == 0`.
+    pub async fn connect_with_idle_timeout(
         mut conn: BoxStream,
         auth_hash: [u8; 32],
         padding: Arc<PaddingScheme>,
+        idle_timeout: Option<Duration>,
     ) -> Result<Arc<Self>> {
         let pad0_len = padding.sample_initial_padding_len() as usize;
         let settings_bytes = encode_settings(&[
@@ -799,38 +912,51 @@ impl AnyTlsClientSession {
         conn.flush().await?;
 
         let state = Arc::new(SharedSessionState::new(padding));
-        let (out_tx, out_rx) = mpsc::unbounded_channel::<OutgoingCmd>();
+        let (raw_out_tx, out_rx) = mpsc::unbounded_channel::<OutgoingCmd>();
+        let out_tx = Arc::new(raw_out_tx);
         let (mut reader, writer) = tokio::io::split(conn);
 
         let client_cancel = CancellationToken::new();
         let state_writer = Arc::clone(&state);
         let cancel_writer = client_cancel.clone();
         tokio::spawn(async move {
-            run_session_writer(writer, out_rx, state_writer, true, cancel_writer).await;
+            run_session_writer(
+                writer,
+                out_rx,
+                state_writer,
+                true,
+                cancel_writer,
+                idle_timeout,
+            )
+            .await;
         });
 
+        // Hold only a `Weak` sender in the reader task so unpooled overflow sessions automatically
+        // drop `UnboundedSender` -> drain writer -> cancel reader & shut down TLS once active streams reach 0!
         let state_reader = Arc::clone(&state);
-        let out_tx_reader = out_tx.clone();
+        let out_tx_weak: Weak<mpsc::UnboundedSender<OutgoingCmd>> = Arc::downgrade(&out_tx);
         let cancel_reader = client_cancel.clone();
         tokio::spawn(async move {
             let mut rbuf = PooledBuf::acquire(32 * 1024);
             loop {
-                if state_reader.closed.load(Ordering::Acquire) {
+                if state_reader.closed.load(Ordering::Acquire) || cancel_reader.is_cancelled() {
                     break;
                 }
-                if fill_session_buf(&mut reader, &mut rbuf, FRAME_HEADER_LEN)
-                    .await
-                    .is_err()
-                {
+                let hdr_res = tokio::select! {
+                    _ = cancel_reader.cancelled() => break,
+                    res = fill_session_buf(&mut reader, &mut rbuf, FRAME_HEADER_LEN) => res,
+                };
+                if hdr_res.is_err() {
                     break;
                 }
                 let cmd = rbuf[0];
                 let stream_id = u32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]);
                 let data_len = u16::from_be_bytes([rbuf[5], rbuf[6]]) as usize;
-                if fill_session_buf(&mut reader, &mut rbuf, FRAME_HEADER_LEN + data_len)
-                    .await
-                    .is_err()
-                {
+                let body_res = tokio::select! {
+                    _ = cancel_reader.cancelled() => break,
+                    res = fill_session_buf(&mut reader, &mut rbuf, FRAME_HEADER_LEN + data_len) => res,
+                };
+                if body_res.is_err() {
                     break;
                 }
                 rbuf.advance(FRAME_HEADER_LEN);
@@ -852,14 +978,17 @@ impl AnyTlsClientSession {
                             .get(&stream_id)
                             .map(|s| s.data_tx.clone());
                         if let Some(tx) = tx_opt {
-                            let _ = tx.send(payload).await;
+                            tokio::select! {
+                                _ = cancel_reader.cancelled() => break,
+                                _ = tx.send(payload) => {}
+                            }
                         }
                     }
                     CMD_FIN => {
                         if data_len > 0 {
                             rbuf.advance(data_len);
                         }
-                        let _ = state_reader.remove_stream(stream_id);
+                        state_reader.remove_stream_from_peer(stream_id);
                     }
                     CMD_SYNACK => {
                         let msg = if data_len > 0 {
@@ -876,11 +1005,12 @@ impl AnyTlsClientSession {
                             if msg.is_empty() {
                                 let _ = tx.send(Ok(()));
                             } else {
+                                state_reader.remove_stream_from_peer(stream_id);
                                 let err_str = String::from_utf8_lossy(&msg).into_owned();
                                 let _ = tx.send(Err(err_str));
                             }
                         } else if !msg.is_empty() {
-                            let _ = state_reader.remove_stream(stream_id);
+                            state_reader.remove_stream_from_peer(stream_id);
                         }
                     }
                     CMD_UPDATE_PADDING_SCHEME => {
@@ -900,21 +1030,23 @@ impl AnyTlsClientSession {
                             Bytes::new()
                         };
                         let settings = parse_settings(&buf);
-                        if let Some(v_str) = settings.get("v") {
-                            if let Ok(v) = v_str.parse::<u8>() {
-                                state_reader.peer_version.store(v, Ordering::Release);
-                            }
+                        if let Some(v_str) = settings.get("v")
+                            && let Ok(v) = v_str.parse::<u8>()
+                        {
+                            state_reader.peer_version.store(v, Ordering::Release);
                         }
                     }
                     CMD_HEART_REQUEST => {
                         if data_len > 0 {
                             rbuf.advance(data_len);
                         }
-                        let _ = out_tx_reader.send(OutgoingCmd::Frame {
-                            cmd: CMD_HEART_RESPONSE,
-                            stream_id,
-                            payload: Bytes::new(),
-                        });
+                        if let Some(tx) = out_tx_weak.upgrade() {
+                            let _ = tx.send(OutgoingCmd::Frame {
+                                cmd: CMD_HEART_RESPONSE,
+                                stream_id,
+                                payload: Bytes::new(),
+                            });
+                        }
                     }
                     CMD_HEART_RESPONSE => {
                         if data_len > 0 {
@@ -939,14 +1071,22 @@ impl AnyTlsClientSession {
 
             state_reader.close_all();
             cancel_reader.cancel();
-            let _ = out_tx_reader.send(OutgoingCmd::Shutdown);
+            if let Some(tx) = out_tx_weak.upgrade() {
+                let _ = tx.send(OutgoingCmd::Shutdown);
+            }
         });
 
         Ok(Arc::new(Self {
             next_stream_id: AtomicU32::new(1),
             out_tx,
             state,
+            cancel: client_cancel,
         }))
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.state.closed.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -966,26 +1106,28 @@ impl AnyTlsClientSession {
         target: &TargetAddr,
         extra_prefix: &[u8],
     ) -> Result<AnyTlsStream> {
-        if self.state.closed.load(Ordering::Acquire) {
-            bail!("anytls client session is closed");
-        }
+        let addr_len = encoded_addr_len(target)?;
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (data_tx, data_rx) = mpsc::channel::<Bytes>(256);
+        let peer_closed = Arc::new(AtomicBool::new(false));
         let (_synack_tx, _synack_rx) = oneshot::channel();
 
         {
             let mut guard = self.state.streams.lock();
+            if self.state.closed.load(Ordering::Acquire) {
+                bail!("anytls client session is closed");
+            }
             guard.insert(
                 stream_id,
                 StreamSlot {
                     data_tx,
+                    peer_closed: Arc::clone(&peer_closed),
                     synack_tx: Some(_synack_tx),
                 },
             );
             self.state.active_count.fetch_add(1, Ordering::AcqRel);
         }
 
-        let addr_len = encoded_addr_len(target)?;
         let mut initial_psh = BytesMut::with_capacity(addr_len + extra_prefix.len());
         encode_addr(target, &mut initial_psh)?;
         if !extra_prefix.is_empty() {
@@ -1004,13 +1146,15 @@ impl AnyTlsClientSession {
         Ok(AnyTlsStream::new(
             stream_id,
             data_rx,
-            self.out_tx.clone(),
+            Arc::clone(&self.out_tx),
             Arc::clone(&self.state),
+            peer_closed,
         ))
     }
 
     pub fn close(&self) {
         self.state.close_all();
         let _ = self.out_tx.send(OutgoingCmd::Shutdown);
+        self.cancel.cancel();
     }
 }

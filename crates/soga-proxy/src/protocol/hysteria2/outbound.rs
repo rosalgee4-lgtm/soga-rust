@@ -2,10 +2,11 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use dashmap::DashMap;
+use parking_lot::Mutex as SyncMutex;
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -102,7 +103,7 @@ pub struct Hysteria2OutboundConfig {
     pub allow_insecure: bool,
     /// Optional custom Rustls `ClientConfig` (overrides default builder if provided).
     pub custom_tls_config: Option<Arc<rustls::ClientConfig>>,
-    /// Handshake timeout (defaults to 10 seconds).
+    /// Handshake timeout (defaults to 5 seconds).
     pub handshake_timeout: Duration,
 }
 
@@ -130,7 +131,7 @@ impl Hysteria2OutboundConfig {
             client_tx_bps: 0,
             allow_insecure: false,
             custom_tls_config: None,
-            handshake_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(5),
         }
     }
 
@@ -173,6 +174,7 @@ pub struct Hysteria2Outbound {
     config: Hysteria2OutboundConfig,
     quic_crypto: Arc<QuicClientConfig>,
     active_session: tokio::sync::Mutex<Option<Arc<AuthenticatedHy2Session>>>,
+    last_failed_at: SyncMutex<Option<Instant>>,
 }
 
 impl Hysteria2Outbound {
@@ -182,6 +184,7 @@ impl Hysteria2Outbound {
             config,
             quic_crypto,
             active_session: tokio::sync::Mutex::new(None),
+            last_failed_at: SyncMutex::new(None),
         })
     }
 
@@ -212,7 +215,10 @@ impl Hysteria2Outbound {
         Ok(Arc::new(QuicClientConfig::try_from(tls)?))
     }
 
-    fn build_session_client_config(&self, brutal_rate: Arc<AtomicU64>) -> quinn::ClientConfig {
+    fn build_session_client_config(
+        &self,
+        brutal_rate: Option<Arc<AtomicU64>>,
+    ) -> quinn::ClientConfig {
         let crypto_dyn: Arc<dyn quinn::crypto::ClientConfig> = self.quic_crypto.clone();
         let mut client_cfg = quinn::ClientConfig::new(crypto_dyn);
 
@@ -225,7 +231,9 @@ impl Hysteria2Outbound {
         }
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         transport.datagram_send_buffer_size(2 * 1024 * 1024);
-        transport.congestion_controller_factory(Arc::new(BrutalConfig::new(brutal_rate)));
+        if let Some(rate) = brutal_rate {
+            transport.congestion_controller_factory(Arc::new(BrutalConfig::new(rate)));
+        }
         client_cfg.transport_config(Arc::new(transport));
 
         client_cfg
@@ -270,7 +278,8 @@ impl Hysteria2Outbound {
             runtime,
         )?;
         let brutal_rate_bps = Arc::new(AtomicU64::new(0));
-        let client_cfg = self.build_session_client_config(Arc::clone(&brutal_rate_bps));
+        let cc_rate = (self.config.client_tx_bps > 0).then(|| Arc::clone(&brutal_rate_bps));
+        let client_cfg = self.build_session_client_config(cc_rate);
         endpoint.set_default_client_config(client_cfg);
 
         let sni = self.server_name_str();
@@ -344,15 +353,32 @@ impl Hysteria2Outbound {
     }
 
     async fn get_or_connect_session(&self) -> Result<Arc<AuthenticatedHy2Session>> {
+        let queued_at = Instant::now();
         let mut guard = self.active_session.lock().await;
         if let Some(ref existing) = *guard {
             if existing.is_alive() {
                 return Ok(Arc::clone(existing));
             }
+            *guard = None;
         }
-        let sess = self.connect_fresh_session().await?;
-        *guard = Some(Arc::clone(&sess));
-        Ok(sess)
+        if self
+            .last_failed_at
+            .lock()
+            .is_some_and(|failed_at| failed_at >= queued_at)
+        {
+            bail!("hysteria2 outbound concurrent dial failed");
+        }
+        match self.connect_fresh_session().await {
+            Ok(sess) => {
+                *self.last_failed_at.lock() = None;
+                *guard = Some(Arc::clone(&sess));
+                Ok(sess)
+            }
+            Err(err) => {
+                *self.last_failed_at.lock() = Some(Instant::now());
+                Err(err)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -626,14 +652,16 @@ mod tests {
             negotiate_outbound_brutal_bps,
         };
 
-        // 1. Rate negotiation matrix
+        // 1. Rate negotiation matrix (#38: either side == 0 disables Brutal -> returns 0)
         assert_eq!(negotiate_inbound_brutal_bps(25_000_000, 10_000_000, false), 10_000_000);
         assert_eq!(negotiate_inbound_brutal_bps(10_000_000, 25_000_000, false), 10_000_000);
-        assert_eq!(negotiate_inbound_brutal_bps(0, 15_000_000, false), 15_000_000);
+        assert_eq!(negotiate_inbound_brutal_bps(0, 15_000_000, false), 0);
+        assert_eq!(negotiate_inbound_brutal_bps(25_000_000, 0, false), 0);
         assert_eq!(negotiate_inbound_brutal_bps(25_000_000, 10_000_000, true), 0);
 
         assert_eq!(negotiate_outbound_brutal_bps(20_000_000, Some(12_000_000)), 12_000_000);
-        assert_eq!(negotiate_outbound_brutal_bps(12_000_000, Some(0)), 12_000_000);
+        assert_eq!(negotiate_outbound_brutal_bps(12_000_000, Some(0)), 0);
+        assert_eq!(negotiate_outbound_brutal_bps(0, Some(12_000_000)), 0);
         assert_eq!(negotiate_outbound_brutal_bps(20_000_000, None), 0);
 
         // 2. Dynamic `AtomicU64` transition from fallback (`bps == 0`) to Brutal (`bps > 0`)
@@ -652,9 +680,9 @@ mod tests {
         assert_eq!(ctrl.window(), init_fallback_win + 4800);
 
         // Activate Brutal via `/auth` shared `AtomicU64`: `bps = 10_000_000` B/s, `rtt = 40ms`
-        // Expected base window = `10_000_000 * 0.040 * 5 / 4 = 500_000` bytes!
+        // (#39) Expected base BDP window = `10_000_000 * 0.040 = 400_000` bytes!
         rate.store(10_000_000, Ordering::Release);
-        assert_eq!(ctrl.window(), 500_000);
+        assert_eq!(ctrl.window(), 400_000);
 
         // Verify `[2 * mtu, 64 MiB]` floor & ceiling clamping
         rate.store(100, Ordering::Release);
@@ -662,7 +690,8 @@ mod tests {
         rate.store(10_000_000_000, Ordering::Release);
         assert_eq!(ctrl.window(), MAX_BRUTAL_WINDOW);
 
-        // Verify observed ACK-rate loss compensation (`80_000` ACKed vs `20_000` lost = 80% ACK rate -> 1.25x window!)
+        // Verify observed ACK-rate loss compensation (`80_000` ACKed vs `20_000` lost = 80% ACK rate -> 1.25x = 500_000B)
+        // and clamping at `1.25x` (`min_ack = total * 4 / 5`) even under severe loss!
         let mut lossy = BrutalController::new(
             Arc::new(AtomicU64::new(10_000_000)),
             12_000,
@@ -682,7 +711,14 @@ mod tests {
             false,
             20_000,
         );
-        assert_eq!(lossy.window(), 625_000);
+        assert_eq!(lossy.window(), 500_000);
+        lossy.on_congestion_event(
+            t0 + Duration::from_millis(120),
+            t0 + Duration::from_millis(80),
+            false,
+            200_000,
+        );
+        assert_eq!(lossy.window(), 500_000);
     }
 
     #[tokio::test]
@@ -970,5 +1006,54 @@ mod tests {
         drop(pp_stream);
         drop(pp_outbound);
         guard.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_hysteria2_outbound_concurrent_dial_failure_fast_fails_queued_waiters() {
+        let _ = ring_crypto_provider().install_default();
+
+        // Bind a blackhole UDP socket that never replies to QUIC Initial packets
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        let mut cfg = Hysteria2OutboundConfig::new(TargetAddr::from(blackhole_addr), "pw");
+        assert_eq!(
+            cfg.handshake_timeout,
+            Duration::from_secs(5),
+            "default Hysteria2 outbound handshake timeout must be 5s"
+        );
+        cfg.allow_insecure = true;
+        cfg.handshake_timeout = Duration::from_millis(150);
+
+        let outbound = Arc::new(Hysteria2Outbound::new(cfg).unwrap());
+        let cmeta = ConnectionMeta::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53900),
+            "tcp",
+        );
+
+        // Spawn 12 concurrent requests while upstream is unreachable:
+        // Without #85 fast-fail, serial locking would stall `12 * 150ms = 1,800ms`.
+        // With #85 fast-fail, all 12 complete in ~150ms!
+        let start = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            let out_c = Arc::clone(&outbound);
+            let meta_c = cmeta.clone();
+            tasks.push(tokio::spawn(async move {
+                out_c
+                    .connect_stream(&TargetAddr::new("example.com", 443), &meta_c)
+                    .await
+            }));
+        }
+
+        for t in tasks {
+            assert!(t.await.unwrap().is_err());
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "queued concurrent waiters must fast-fail instead of serializing N timeouts (elapsed={elapsed:?})"
+        );
+        drop(blackhole);
     }
 }

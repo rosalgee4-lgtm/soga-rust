@@ -205,14 +205,17 @@ impl SogaPanelService {
         if let Some(items) = pre_spawn_items {
             if !items.is_empty() {
                 let ep = self.batcher.load_endpoint();
-                let _ = submit_access_log_protobuf_chunks(
+                if let Err(err) = submit_access_log_protobuf_chunks(
                     &self.client,
                     &ep.submit_url,
                     &ep.headers,
                     &ep.site_url,
                     &items,
                 )
-                .await;
+                .await
+                {
+                    warn!("submit access log to soga_panel failed: {err:#}");
+                }
             }
             return;
         }

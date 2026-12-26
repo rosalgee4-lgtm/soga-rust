@@ -1,6 +1,6 @@
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use anyhow::{Result, anyhow, bail};
 use bytes::{Buf, BytesMut};
@@ -157,6 +157,7 @@ pub struct EchConfirmStream<S> {
     client_hello_inner_hs: Option<Vec<u8>>,
     intercept_buf: BytesMut,
     flushing_buf: BytesMut,
+    write_waker: Option<Waker>,
 }
 
 impl<S> EchConfirmStream<S> {
@@ -166,6 +167,14 @@ impl<S> EchConfirmStream<S> {
             client_hello_inner_hs: Some(client_hello_inner_hs),
             intercept_buf: BytesMut::with_capacity(4096),
             flushing_buf: BytesMut::new(),
+            write_waker: None,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -198,11 +207,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for EchConfirmStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if !this.flushing_buf.is_empty() {
-            let _ = this.poll_drain_flushing_buf(cx, "ECH confirm stream write zero");
-        }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
     }
 }
 
@@ -215,26 +220,48 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EchConfirmStream<S> {
         let this = self.get_mut();
 
         if !this.flushing_buf.is_empty() {
-            std::task::ready!(this.poll_drain_flushing_buf(cx, "ECH confirm stream write zero"))?;
+            match this.poll_drain_flushing_buf(cx, "ECH confirm stream write zero") {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
         }
 
         // Fast passthrough once ServerHello has already been patched!
         if this.client_hello_inner_hs.is_none() {
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
+            return match Pin::new(&mut this.inner).poll_write(cx, buf) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            };
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
         this.intercept_buf.extend_from_slice(buf);
         if this.intercept_buf.len() < 5 {
+            this.write_waker = None;
             return Poll::Ready(Ok(buf.len()));
         }
 
         let rec_len =
             u16::from_be_bytes([this.intercept_buf[3], this.intercept_buf[4]]) as usize;
         if this.intercept_buf.len() < 5 + rec_len {
+            this.write_waker = None;
             return Poll::Ready(Ok(buf.len()));
         }
 
@@ -250,16 +277,37 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EchConfirmStream<S> {
         if let Poll::Ready(Err(e)) =
             this.poll_drain_flushing_buf(cx, "ECH confirm stream write zero")
         {
+            this.write_waker = None;
             return Poll::Ready(Err(e));
         }
 
+        this.write_waker = None;
         Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        std::task::ready!(this.poll_drain_flushing_buf(cx, "ECH confirm flush zero"))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match this.poll_drain_flushing_buf(cx, "ECH confirm flush zero") {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -269,8 +317,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EchConfirmStream<S> {
             this.flushing_buf.extend_from_slice(&this.intercept_buf);
             this.intercept_buf.clear();
         }
-        std::task::ready!(this.poll_drain_flushing_buf(cx, "ECH confirm flush zero"))?;
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        match this.poll_drain_flushing_buf(cx, "ECH confirm flush zero") {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 }
 

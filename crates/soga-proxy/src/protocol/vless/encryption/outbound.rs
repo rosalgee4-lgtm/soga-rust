@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -17,6 +18,7 @@ use super::{
     emit_vless_padding, new_vless_xor_stream,
 };
 use crate::BoxStream;
+use crate::transport::tls::VisionDirectControl;
 
 #[derive(Clone)]
 struct CachedClientTicket {
@@ -50,6 +52,14 @@ impl VlessEncryptionOutbound {
     }
 
     pub async fn connect(&self, stream: BoxStream) -> Result<BoxStream> {
+        self.connect_with_direct_control(stream, None).await
+    }
+
+    pub async fn connect_with_direct_control(
+        &self,
+        stream: BoxStream,
+        direct_ctrl: Option<Arc<VisionDirectControl>>,
+    ) -> Result<BoxStream> {
         let valid_ticket = if self.config.rtt_mode.allows_zero_rtt() {
             let mut guard = self.cached_ticket.lock();
             if let Some(t) = &*guard {
@@ -68,10 +78,11 @@ impl VlessEncryptionOutbound {
 
         let (client_iv, flight, nfs_key) = self.build_client_hello()?;
         if let Some(ticket) = valid_ticket {
-            self.connect_0rtt(stream, client_iv, flight, nfs_key, ticket)
+            self.connect_0rtt(stream, client_iv, flight, nfs_key, ticket, direct_ctrl)
                 .await
         } else {
-            self.connect_1rtt(stream, client_iv, flight, nfs_key).await
+            self.connect_1rtt(stream, client_iv, flight, nfs_key, direct_ctrl)
+                .await
         }
     }
 
@@ -131,6 +142,7 @@ impl VlessEncryptionOutbound {
         client_iv: [u8; 16],
         mut flight: BytesMut,
         nfs_key: [u8; 32],
+        direct_ctrl: Option<Arc<VisionDirectControl>>,
     ) -> Result<BoxStream> {
         let early_aead = derive_vless_aead(AeadCipherKind::Aes256Gcm, &client_iv, &nfs_key)?;
         let mut early_nonce = [0u8; 12];
@@ -203,21 +215,24 @@ impl VlessEncryptionOutbound {
         let s2c_hdr_xor = derive_vless_hdr_xor(&joint_96, &ticket_16, self.config.xor_mode)?;
 
         // : skip/open server padding body (`srv_pad_len`, already includes 16B tag, nonce=3) lazily on first read.
-        Ok(Box::new(VlessEncryptedStream::new(
-            stream,
-            s2c_aead,
-            s2c_nonce,
-            s2c_hdr_xor,
-            c2s_aead,
-            [0u8; 12],
-            c2s_hdr_xor,
-            BytesMut::new(),
-            BytesMut::new(),
-            Some(PendingClientReadState::OneRttSkipServerPadding {
-                pad_len: srv_pad_len,
-                buf: BytesMut::with_capacity(srv_pad_len),
-            }),
-        )))
+        Ok(Box::new(
+            VlessEncryptedStream::new(
+                stream,
+                s2c_aead,
+                s2c_nonce,
+                s2c_hdr_xor,
+                c2s_aead,
+                [0u8; 12],
+                c2s_hdr_xor,
+                BytesMut::new(),
+                BytesMut::new(),
+                Some(PendingClientReadState::OneRttSkipServerPadding {
+                    pad_len: srv_pad_len,
+                    buf: BytesMut::with_capacity(srv_pad_len),
+                }),
+            )
+            .with_direct_control(direct_ctrl),
+        ))
     }
 
     async fn connect_0rtt(
@@ -227,6 +242,7 @@ impl VlessEncryptionOutbound {
         mut flight: BytesMut,
         nfs_key: [u8; 32],
         ticket: CachedClientTicket,
+        direct_ctrl: Option<Arc<VisionDirectControl>>,
     ) -> Result<BoxStream> {
         let early_aead = derive_vless_aead(AeadCipherKind::Aes256Gcm, &client_iv, &nfs_key)?;
         let mut early_nonce = [0u8; 12];
@@ -253,22 +269,25 @@ impl VlessEncryptionOutbound {
 
         //  /: coalesce 0-RTT handshake prefix with first outbound record;
         // read 16B `server_iv` lazily on first `poll_read` to initialize S2C cipher.
-        Ok(Box::new(VlessEncryptedStream::new(
-            stream,
-            placeholder_s2c,
-            [0u8; 12],
-            None,
-            c2s_aead,
-            [0u8; 12],
-            c2s_hdr_xor,
-            BytesMut::new(),
-            flight,
-            Some(PendingClientReadState::ZeroRttServerRandom {
-                joint_96,
-                cipher_kind: AeadCipherKind::Aes256Gcm,
-                use_random_xor: self.config.xor_mode.obfuscates_record_headers(),
-                buf: BytesMut::with_capacity(64),
-            }),
-        )))
+        Ok(Box::new(
+            VlessEncryptedStream::new(
+                stream,
+                placeholder_s2c,
+                [0u8; 12],
+                None,
+                c2s_aead,
+                [0u8; 12],
+                c2s_hdr_xor,
+                BytesMut::new(),
+                flight,
+                Some(PendingClientReadState::ZeroRttServerRandom {
+                    joint_96,
+                    cipher_kind: AeadCipherKind::Aes256Gcm,
+                    use_random_xor: self.config.xor_mode.obfuscates_record_headers(),
+                    buf: BytesMut::with_capacity(64),
+                }),
+            )
+            .with_direct_control(direct_ctrl),
+        ))
     }
 }

@@ -73,6 +73,14 @@ fn outcome_user_id(outcome: &InboundOutcome) -> Option<u32> {
     }
 }
 
+#[inline]
+fn canonical_target_addr(addr: &TargetAddr) -> TargetAddr {
+    match &addr.host {
+        TargetHost::Ip(ip) => TargetAddr::new(canonical_ip(*ip), addr.port),
+        TargetHost::Domain(dom) => TargetAddr::new(dom.to_ascii_lowercase().as_str(), addr.port),
+    }
+}
+
 fn order_ips_for_strategy(ips: &[IpAddr], strategy: DnsStrategy) -> Vec<IpAddr> {
     match strategy {
         DnsStrategy::Ipv6Only => ips.iter().copied().filter(IpAddr::is_ipv6).collect(),
@@ -312,6 +320,7 @@ impl Dispatcher {
             peer_ip,
             real_ip,
         )
+        .with_ssr_cid(meta.ssr_client_id)
         .with_skip_traffic_accounting(meta.skip_traffic_accounting);
 
         // 4. Non-destructive first-packet TCP sniffing (`PrefixedStream` zero-byte-loss replay)
@@ -644,6 +653,7 @@ impl Dispatcher {
             peer_ip,
             real_ip,
         )
+        .with_ssr_cid(meta.ssr_client_id)
         .with_skip_traffic_accounting(meta.skip_traffic_accounting);
 
         if let Some(uid) = meta.user_id {
@@ -691,15 +701,20 @@ impl Dispatcher {
             Arc::new(Mutex::new(HashMap::new()));
         let logged_targets: Arc<Mutex<HashMap<TargetAddr, Option<Arc<AccessLogSessionGuard>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let downlink_log_targets: Arc<Mutex<HashMap<TargetAddr, Arc<AccessLogSessionGuard>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let active_log_session: Arc<Mutex<Option<Arc<AccessLogSessionGuard>>>> =
             Arc::new(Mutex::new(None));
         let is_direct_outbound = selected.is_direct;
+        let direct_dns_strategy = selected.dns_strategy();
+        let direct_strategy_override = is_direct_outbound.then_some(direct_dns_strategy);
         let sniff_cfg = policy.sniff;
         let remote_log_on = self.access_log.is_remote_enabled();
         let user_cancel_check = user_cancel.clone();
         let activity_check = Arc::clone(&activity);
         let active_up_log = Arc::clone(&active_log_session);
         let active_down_log = Arc::clone(&active_log_session);
+        let downlink_log_on_down = Arc::clone(&downlink_log_targets);
 
         let udp_res = UdpSession::relay_datagrams(
             datagram,
@@ -730,13 +745,26 @@ impl Dispatcher {
                                 is_bittorrent: true,
                                 is_udp: true,
                                 payload: Some(&payload),
-                                dns_strategy_override: None,
+                                dns_strategy_override: direct_strategy_override,
                             })
                             .await;
                         match v {
-                            AuditVerdict::Allow { .. } => UdpPacketDecision::Forward {
-                                effective_target: pkt_target,
-                            },
+                            AuditVerdict::Allow { resolved_ips } => {
+                                if is_direct_outbound {
+                                    let ordered =
+                                        order_ips_for_strategy(&resolved_ips, direct_dns_strategy);
+                                    match ordered.first().copied() {
+                                        Some(rip) => UdpPacketDecision::Forward {
+                                            effective_target: TargetAddr::new(rip, pkt_target.port),
+                                        },
+                                        None => UdpPacketDecision::DropPacket,
+                                    }
+                                } else {
+                                    UdpPacketDecision::Forward {
+                                        effective_target: pkt_target,
+                                    }
+                                }
+                            }
                             AuditVerdict::Reject(_) => UdpPacketDecision::TerminateSession,
                         }
                     })
@@ -786,6 +814,7 @@ impl Dispatcher {
                 let access_log_ref = Arc::clone(&self.access_log);
                 let verified_ref = Arc::clone(&verified_targets);
                 let logged_ref = Arc::clone(&logged_targets);
+                let downlink_map_ref = Arc::clone(&downlink_log_targets);
                 let active_sess_ref = Arc::clone(&active_log_session);
                 let uid = meta.user_id;
                 let node_id = self.spec.node_id;
@@ -805,63 +834,109 @@ impl Dispatcher {
                             is_bittorrent: false,
                             is_udp: true,
                             payload: Some(&payload),
-                            dns_strategy_override: None,
+                            dns_strategy_override: direct_strategy_override,
                         })
                         .await;
 
                     let result = match verdict {
                         AuditVerdict::Allow { resolved_ips } => {
-                            let primary_ip = resolved_ips.first().copied();
-                            if access_log_ref.is_enabled() {
-                                let existing_entry = {
-                                    let lg = logged_ref.lock();
-                                    lg.get(&orig_pkt_target).cloned()
+                            let candidate_ips = if is_direct_outbound {
+                                order_ips_for_strategy(&resolved_ips, direct_dns_strategy)
+                            } else {
+                                resolved_ips
+                            };
+                            if is_direct_outbound && candidate_ips.is_empty() {
+                                debug!(
+                                    node = node_id,
+                                    target = %cache_ptr_target,
+                                    strategy = ?direct_dns_strategy,
+                                    "direct outbound UDP packet dropped: no audited IP matches dns_strategy"
+                                );
+                                None
+                            } else {
+                                let primary_ip = candidate_ips.first().copied();
+                                let send_dest = if is_direct_outbound
+                                    && let Some(rip) = primary_ip
+                                {
+                                    TargetAddr::new(rip, cache_ptr_target.port)
+                                } else {
+                                    cache_ptr_target.clone()
                                 };
-                                let sess_opt = match existing_entry {
-                                    Some(existing) => existing,
-                                    None => {
-                                        let host_str = sniff_dom
-                                            .clone()
-                                            .unwrap_or_else(|| cache_ptr_target.host.host_str());
-                                        let opened = access_log_ref
-                                            .open_udp_session(
-                                                node_id,
-                                                uid.unwrap_or(0),
-                                                real_ip,
-                                                host_str,
-                                                primary_ip.or_else(|| cache_ptr_target.host.as_ip()),
-                                                cache_ptr_target.port,
-                                            )
-                                            .map(Arc::new);
-                                        let mut lg = logged_ref.lock();
-                                        if lg.len() >= MAX_VERIFIED_UDP_TARGETS
-                                            && !lg.contains_key(&orig_pkt_target)
-                                        {
-                                            for (_, old_sess) in lg.drain() {
-                                                if let Some(s) = old_sess {
-                                                    s.close_with_reason(
-                                                        AccessLogCloseReason::Closed,
-                                                    );
+
+                                if access_log_ref.is_enabled() {
+                                    let existing_entry = {
+                                        let lg = logged_ref.lock();
+                                        lg.get(&orig_pkt_target).cloned()
+                                    };
+                                    let mut cleared_old = false;
+                                    let sess_opt = match existing_entry {
+                                        Some(existing) => existing,
+                                        None => {
+                                            let host_str = sniff_dom
+                                                .clone()
+                                                .unwrap_or_else(|| cache_ptr_target.host.host_str());
+                                            let opened = access_log_ref
+                                                .open_udp_session(
+                                                    node_id,
+                                                    uid.unwrap_or(0),
+                                                    real_ip,
+                                                    host_str,
+                                                    primary_ip
+                                                        .or_else(|| cache_ptr_target.host.as_ip()),
+                                                    cache_ptr_target.port,
+                                                )
+                                                .map(Arc::new);
+                                            let mut lg = logged_ref.lock();
+                                            if lg.len() >= MAX_VERIFIED_UDP_TARGETS
+                                                && !lg.contains_key(&orig_pkt_target)
+                                            {
+                                                for (_, old_sess) in lg.drain() {
+                                                    if let Some(s) = old_sess {
+                                                        s.close_with_reason(
+                                                            AccessLogCloseReason::Closed,
+                                                        );
+                                                    }
                                                 }
+                                                cleared_old = true;
+                                            }
+                                            lg.insert(orig_pkt_target.clone(), opened.clone());
+                                            opened
+                                        }
+                                    };
+                                    if let Some(ref sess) = sess_opt {
+                                        {
+                                            let mut dl_map = downlink_map_ref.lock();
+                                            if cleared_old {
+                                                dl_map.clear();
+                                            }
+                                            dl_map.insert(
+                                                canonical_target_addr(&orig_pkt_target),
+                                                Arc::clone(sess),
+                                            );
+                                            dl_map.insert(
+                                                canonical_target_addr(&cache_ptr_target),
+                                                Arc::clone(sess),
+                                            );
+                                            dl_map.insert(
+                                                canonical_target_addr(&send_dest),
+                                                Arc::clone(sess),
+                                            );
+                                            for &ip in &candidate_ips {
+                                                dl_map.insert(
+                                                    TargetAddr::new(
+                                                        canonical_ip(ip),
+                                                        cache_ptr_target.port,
+                                                    ),
+                                                    Arc::clone(sess),
+                                                );
                                             }
                                         }
-                                        lg.insert(orig_pkt_target.clone(), opened.clone());
-                                        opened
+                                        *active_sess_ref.lock() = Some(Arc::clone(sess));
                                     }
-                                };
-                                if sess_opt.is_some() {
-                                    *active_sess_ref.lock() = sess_opt;
                                 }
-                            }
 
-                            let send_dest = if is_direct_outbound
-                                && let Some(rip) = primary_ip
-                            {
-                                TargetAddr::new(rip, cache_ptr_target.port)
-                            } else {
-                                cache_ptr_target.clone()
-                            };
-                            Some(send_dest)
+                                Some(send_dest)
+                            }
                         }
                         AuditVerdict::Reject(_) => None,
                     };
@@ -899,12 +974,18 @@ impl Dispatcher {
                     sess.add_upload(n);
                 }
             },
-            |n| {
+            |n, src_addr| {
                 guard.add_down(n);
-                if remote_log_on
-                    && let Some(ref sess) = *active_down_log.lock()
-                {
-                    sess.add_download(n);
+                if remote_log_on {
+                    let matched = {
+                        let canon = canonical_target_addr(src_addr);
+                        downlink_log_on_down.lock().get(&canon).cloned()
+                    };
+                    if let Some(sess) = matched {
+                        sess.add_download(n);
+                    } else if let Some(ref sess) = *active_down_log.lock() {
+                        sess.add_download(n);
+                    }
                 }
             },
         )
@@ -923,6 +1004,7 @@ impl Dispatcher {
             AccessLogCloseReason::Closed
         };
         *active_log_session.lock() = None;
+        downlink_log_targets.lock().clear();
         for (_, maybe_sess) in logged_targets.lock().drain() {
             if let Some(sess) = maybe_sess {
                 sess.close_with_reason(close_reason);
@@ -1443,5 +1525,445 @@ rules = ["node_id:77"]
 
         services.shutdown().await;
         let _ = tokio::fs::remove_dir_all(&log_dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_ssr_cid_single_device_slot_preserved_across_closed_guard_traffic_flushes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let (mut sock, _) = echo_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            while let Ok(n) = sock.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                sock.write_all(&buf[..n]).await.unwrap();
+            }
+            let _ = sock.shutdown().await;
+        });
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=ssr:5\nban_private_ip=false\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let spec = NodeSpec::new(5, ServerType::Ssr);
+        let users = [ProxyUser {
+            id: 55,
+            speed_limit_bps: 0,
+            device_limit: 2,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("ssr-pw".to_string()),
+        }];
+        let user_store = Arc::new(CoreUserStore::from_users(&users));
+        let ip_cache =
+            IpCacheManager::load_and_spawn(&conf, spec, services.cancel.child_token()).await;
+        let limiters = services.limiters.for_node(spec, 0, 0);
+        limiters.update_users(&users);
+        let audit = AuditEngine::new(
+            &conf,
+            Some(Arc::clone(&services.geo)),
+            Arc::clone(&services.dns),
+            Arc::clone(&services.global_block_list),
+            Arc::clone(&services.global_white_list),
+        );
+        let disp = Dispatcher::new(
+            spec,
+            &conf,
+            false,
+            user_store,
+            ip_cache,
+            Arc::clone(&limiters),
+            audit,
+            Arc::clone(&services.router),
+            Arc::clone(&services.access_log),
+            services.cancel.child_token(),
+        );
+
+        // Device 1 (`ssr_client_id = Some(0x1111)`) transfers 20 KiB (> 16 KiB ClosedGuard flush stride)
+        let (mut cli1, srv1) = tokio::io::duplex(32 * 1024);
+        let mut meta1 = ConnectionMeta::new("203.0.113.10:50001".parse().unwrap(), "tcp");
+        meta1.user_id = Some(55);
+        meta1.ssr_client_id = Some(0x1111);
+        meta1.target = Some(TargetAddr::new("127.0.0.1", echo_port));
+
+        let disp_c = Arc::clone(&disp);
+        let h1 = tokio::spawn(async move {
+            disp_c
+                .dispatch(InboundOutcome::Stream {
+                    stream: Box::new(srv1),
+                    meta: meta1,
+                })
+                .await;
+        });
+
+        let payload = vec![0x42; 20 * 1024];
+        cli1.write_all(&payload).await.unwrap();
+        cli1.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        cli1.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed.len(), 20 * 1024);
+        echo_task.await.unwrap();
+        h1.await.unwrap();
+
+        // Device 1 is within idle expiry window (occupying 1 slot: `Cid(0x1111)`).
+        // Device 2 (`Cid(0x2222)`) MUST still be admitted under `device_limit = 2`!
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.20".parse().unwrap();
+        let p2 = limiters
+            .try_acquire_connection_with_cid(55, peer, ip2, true, Some(0x2222))
+            .expect("2nd SSR device must be admitted because 1st SSR device only took 1 Cid slot");
+        assert!(
+            limiters
+                .try_acquire_connection_with_cid(55, peer, ip2, true, Some(0x3333))
+                .is_err(),
+            "3rd SSR device must hit device_limit = 2"
+        );
+        drop(p2);
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_handle_datagram_direct_outbound_honors_ipv6_only_dns_strategy() {
+        let v4_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v4_addr = v4_echo.local_addr().unwrap();
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=ss:18\nban_private_ip=false\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let routes_toml = r#"
+enable = true
+default_out = "v6only-direct"
+
+[[outs]]
+name = "v6only-direct"
+type = "direct"
+listen_strategy = "ipv6_only"
+"#;
+        services
+            .router
+            .reload_routes_toml_bytes(routes_toml.as_bytes())
+            .unwrap();
+
+        let spec = NodeSpec::new(18, ServerType::Ss);
+        let users = [ProxyUser {
+            id: 61,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("pw".to_string()),
+        }];
+        let user_store = Arc::new(CoreUserStore::from_users(&users));
+        let ip_cache =
+            IpCacheManager::load_and_spawn(&conf, spec, services.cancel.child_token()).await;
+        let limiters = services.limiters.for_node(spec, 0, 0);
+        limiters.update_users(&users);
+        let audit = AuditEngine::new(
+            &conf,
+            Some(Arc::clone(&services.geo)),
+            Arc::clone(&services.dns),
+            Arc::clone(&services.global_block_list),
+            Arc::clone(&services.global_white_list),
+        );
+        let disp = Dispatcher::new(
+            spec,
+            &conf,
+            false,
+            user_store,
+            ip_cache,
+            limiters,
+            audit,
+            Arc::clone(&services.router),
+            Arc::clone(&services.access_log),
+            services.cancel.child_token(),
+        );
+
+        if let Ok(v6_echo) = UdpSocket::bind("[::1]:0").await {
+            let v6_addr = v6_echo.local_addr().unwrap();
+            let v6_task = tokio::spawn(async move {
+                let mut buf = [0u8; 128];
+                let (n, peer) = v6_echo.recv_from(&mut buf).await.unwrap();
+                v6_echo.send_to(&buf[..n], peer).await.unwrap();
+            });
+
+            let (up_tx, up_rx) = mpsc::channel::<(Bytes, TargetAddr)>(16);
+            let (down_tx, mut down_rx) = mpsc::channel::<(Bytes, TargetAddr)>(16);
+            let dgram = ChannelInboundDatagram::new(up_rx, move |b, t| {
+                let tx = down_tx.clone();
+                async move {
+                    let len = b.len();
+                    let _ = tx.send((b, t)).await;
+                    Ok(len)
+                }
+            });
+
+            let mut meta = ConnectionMeta::new("127.0.0.1:45555".parse().unwrap(), "udp");
+            meta.user_id = Some(61);
+            meta.target = Some(TargetAddr::from(v6_addr));
+
+            let h = tokio::spawn(async move {
+                disp.dispatch(InboundOutcome::Datagram {
+                    datagram: Box::new(dgram),
+                    meta,
+                })
+                .await;
+            });
+
+            // 1. Send packet to IPv4 destination -> must be dropped cleanly by ipv6_only strategy!
+            up_tx
+                .send((Bytes::from_static(b"v4-must-drop"), TargetAddr::from(v4_addr)))
+                .await
+                .unwrap();
+            // 2. Send packet to IPv6 destination -> must succeed on the same session!
+            up_tx
+                .send((Bytes::from_static(b"v6-ok"), TargetAddr::from(v6_addr)))
+                .await
+                .unwrap();
+
+            let (reply, src) = tokio::time::timeout(Duration::from_secs(2), down_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.as_ref(), b"v6-ok");
+            assert_eq!(src, TargetAddr::from(v6_addr));
+
+            let mut v4_buf = [0u8; 32];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), v4_echo.recv_from(&mut v4_buf))
+                    .await
+                    .is_err(),
+                "IPv4 target must never receive packets from an ipv6_only direct outbound"
+            );
+
+            drop(up_tx);
+            v6_task.await.unwrap();
+            h.await.unwrap();
+        }
+
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_multi_target_udp_remote_access_log_attributes_downlink_to_replying_target() {
+        use crate::soga_panel::access_log::{DecodedAccessLogBatch, decode_access_log_protobuf};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let panel_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let panel_addr = panel_listener.local_addr().unwrap();
+        let batches = Arc::new(Mutex::new(Vec::<DecodedAccessLogBatch>::new()));
+        let batches_srv = Arc::clone(&batches);
+        let panel_srv = tokio::spawn(async move {
+            // 1. GET /soga/getConfig
+            {
+                let (mut sock, _) = panel_listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let body = r#"{"success":true,"data":{"access_log_enable":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            // 2. POST /soga/submitAccessLog
+            let (mut sock, _) = panel_listener.accept().await.unwrap();
+            let mut buf = Vec::with_capacity(2048);
+            let mut chunk = [0u8; 512];
+            let mut hpos_opt = None;
+            let mut total_opt = None;
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if total_opt.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    hpos_opt = Some(pos);
+                    let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                    let clen = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    total_opt = Some(pos + 4 + clen);
+                }
+                if let Some(exp) = total_opt
+                    && buf.len() >= exp
+                {
+                    break;
+                }
+            }
+            let hpos = hpos_opt.unwrap();
+            let total = total_opt.unwrap();
+            let decoded = decode_access_log_protobuf(&buf[hpos + 4..total]).unwrap();
+            batches_srv.lock().push(decoded);
+            let body = r#"{"success":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        // Two distinct UDP targets; Target A waits until Target B also received its uplink packet
+        // before replying, so `active_log_session` points to Target B when Target A's reply arrives!
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let (b_got_tx, b_got_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let task_a = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (_n, peer) = sock_a.recv_from(&mut buf).await.unwrap();
+            let _ = b_got_rx.await;
+            sock_a.send_to(&vec![0xAA; 300], peer).await.unwrap();
+        });
+        let task_b = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (_n, peer) = sock_b.recv_from(&mut buf).await.unwrap();
+            let _ = b_got_tx.send(());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            sock_b.send_to(&vec![0xBB; 700], peer).await.unwrap();
+        });
+
+        let conf_str = format!(
+            "nodes=ss:21\nban_private_ip=false\nip_user_cache_save_enable=false\nwebapi_url=https://panel.test/\nsoga_panel_url=http://{panel_addr}\nsoga_panel_key=k123"
+        );
+        let conf = Arc::new(load_with_env(&CliArgs::default(), Some(&conf_str), &[]).unwrap());
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        // Ensure initial getConfig has enabled remote access log before session opens
+        for _ in 0..40 {
+            if services.access_log.is_remote_enabled() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(services.access_log.is_remote_enabled());
+
+        let spec = NodeSpec::new(21, ServerType::Ss);
+        let users = [ProxyUser {
+            id: 33,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("pw".to_string()),
+        }];
+        let user_store = Arc::new(CoreUserStore::from_users(&users));
+        let ip_cache =
+            IpCacheManager::load_and_spawn(&conf, spec, services.cancel.child_token()).await;
+        let limiters = services.limiters.for_node(spec, 0, 0);
+        limiters.update_users(&users);
+        let audit = AuditEngine::new(
+            &conf,
+            Some(Arc::clone(&services.geo)),
+            Arc::clone(&services.dns),
+            Arc::clone(&services.global_block_list),
+            Arc::clone(&services.global_white_list),
+        );
+        let disp = Dispatcher::new(
+            spec,
+            &conf,
+            false,
+            user_store,
+            ip_cache,
+            limiters,
+            audit,
+            Arc::clone(&services.router),
+            Arc::clone(&services.access_log),
+            services.cancel.child_token(),
+        );
+
+        let (up_tx, up_rx) = mpsc::channel::<(Bytes, TargetAddr)>(16);
+        let (down_tx, mut down_rx) = mpsc::channel::<(Bytes, TargetAddr)>(16);
+        let dgram = ChannelInboundDatagram::new(up_rx, move |b, t| {
+            let tx = down_tx.clone();
+            async move {
+                let len = b.len();
+                let _ = tx.send((b, t)).await;
+                Ok(len)
+            }
+        });
+
+        let mut meta = ConnectionMeta::new("127.0.0.1:46666".parse().unwrap(), "udp");
+        meta.user_id = Some(33);
+        meta.target = Some(TargetAddr::from(addr_a));
+
+        let sess_handle = tokio::spawn(async move {
+            disp.dispatch(InboundOutcome::Datagram {
+                datagram: Box::new(dgram),
+                meta,
+            })
+            .await;
+        });
+
+        // Uplink 10 bytes -> Target A, then Uplink 20 bytes -> Target B
+        up_tx
+            .send((Bytes::from(vec![1u8; 10]), TargetAddr::from(addr_a)))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        up_tx
+            .send((Bytes::from(vec![2u8; 20]), TargetAddr::from(addr_b)))
+            .await
+            .unwrap();
+
+        let (r1, _) = down_rx.recv().await.unwrap();
+        let (r2, _) = down_rx.recv().await.unwrap();
+        assert_eq!(r1.len() + r2.len(), 1_000);
+
+        drop(up_tx);
+        task_a.await.unwrap();
+        task_b.await.unwrap();
+        sess_handle.await.unwrap();
+
+        services.access_log.flush().await;
+        panel_srv.await.unwrap();
+
+        let captured = batches.lock();
+        assert_eq!(captured.len(), 1);
+        let entries = &captured[0].entries;
+        assert_eq!(entries.len(), 2);
+
+        let entry_a = entries
+            .iter()
+            .find(|e| e.dest_port == addr_a.port())
+            .expect("Target A entry");
+        let entry_b = entries
+            .iter()
+            .find(|e| e.dest_port == addr_b.port())
+            .expect("Target B entry");
+        assert_eq!(entry_a.upload_bytes, 10);
+        assert_eq!(
+            entry_a.download_bytes, 300,
+            "Target A downlink must be attributed to Target A, not last-uplink Target B"
+        );
+        assert_eq!(entry_b.upload_bytes, 20);
+        assert_eq!(entry_b.download_bytes, 700);
+
+        services.shutdown().await;
     }
 }

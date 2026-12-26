@@ -515,7 +515,7 @@ mod tests {
             .unwrap();
 
         // Spawn server responder handling:
-        // - 2 half-close request/response streams (1 over TCP, 1 over UDP)
+        // - 2 client-close streams (1 over TCP, 1 over UDP) verifying #36 (`BrokenPipe` on write after peer close)
         // - 2 long-lived streams (1 over TCP, 1 over UDP) that must terminate when `update_users(&[])` runs!
         let server_task = tokio::spawn(async move {
             for _ in 0..4 {
@@ -528,8 +528,12 @@ mod tests {
                             let mut req = Vec::new();
                             stream.read_to_end(&mut req).await.unwrap();
                             assert_eq!(&req, b"mieru-halfclose-req");
-                            stream.write_all(b"mieru-halfclose-rsp").await.unwrap();
-                            stream.shutdown().await.unwrap();
+                            let err = stream.write(b"mieru-halfclose-rsp").await.unwrap_err();
+                            assert_eq!(
+                                err.kind(),
+                                std::io::ErrorKind::BrokenPipe,
+                                "peer CloseSessionRequest must immediately fail server poll_write with BrokenPipe"
+                            );
                         } else {
                             let mut ping = [0u8; 4];
                             stream.read_exact(&mut ping).await.unwrap();
@@ -564,7 +568,7 @@ mod tests {
         ))
         .unwrap();
 
-        // 1. Verify TCP half-close & UDP half-close end-to-end!
+        // 1. (#36) Verify TCP & UDP remote close makes server `poll_write` fail with `BrokenPipe`!
         for (out, host) in [
             (&tcp_out, "halfclose-tcp.mieru.test"),
             (&udp_out, "halfclose-udp.mieru.test"),
@@ -577,7 +581,7 @@ mod tests {
             s.shutdown().await.unwrap();
             let mut rsp = Vec::new();
             s.read_to_end(&mut rsp).await.unwrap();
-            assert_eq!(&rsp, b"mieru-halfclose-rsp");
+            assert!(rsp.is_empty());
         }
 
         // 2. Open active TCP + UDP streams for uid=901, then delete uid=901 via `update_users(&[])`!
@@ -631,5 +635,336 @@ mod tests {
         drop(rebound_tcp);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_mieru_outbound_underlay_guard_keeps_active_streams_alive_across_pool_rotation() {
+        let users = vec![ProxyUser {
+            id: 601,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::UserPass {
+                username: "rot_u601".to_string(),
+                password: "rot_pw601".to_string(),
+            },
+        }];
+
+        let probe_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe_tcp.local_addr().unwrap().port();
+        drop(probe_tcp);
+
+        let inbound = Arc::new(MieruInbound::new(
+            MieruInboundConfig {
+                port_spec: port.to_string(),
+                transport: MieruTransport::Both,
+                force_user_hint: true,
+                ..Default::default()
+            },
+            &users,
+        ));
+        let (_addrs, mut outcomes_rx, mut guard) = inbound
+            .start_listeners(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .unwrap();
+
+        let echo_srv = tokio::spawn(async move {
+            while let Some(InboundOutcome::Stream { mut stream, .. }) = outcomes_rx.recv().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16];
+                    if stream.read_exact(&mut buf).await.is_ok() {
+                        let _ = stream.write_all(&buf).await;
+                    }
+                });
+            }
+        });
+
+        let slot = round_two_minute_slot(now_unix_secs() as i64);
+        let master = derive_master_secret("rot_u601", "rot_pw601");
+        let srv_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+        // 1. TCP Underlay: open stream, drop the pool's `Arc<MieruClientTcpUnderlay>` (simulating 2-min rotation),
+        //    verify `MieruLogicalStream` keeps underlay alive until stream finishes!
+        let tcp_conn = TcpStream::connect(srv_sa).await.unwrap();
+        let tcp_cipher = Arc::new(derive_time_bucket_cipher(&master, slot).unwrap());
+        let tcp_underlay = MieruClientTcpUnderlay::connect(
+            Box::new(tcp_conn),
+            tcp_cipher,
+            "rot_u601".to_string(),
+            None,
+        );
+        let tcp_weak = Arc::downgrade(&tcp_underlay);
+        let tcp_logical = tcp_underlay.open_session().await.unwrap();
+        let mut tcp_stream = client_handshake_mieru_session(
+            tcp_logical,
+            CMD_CONNECT,
+            &TargetAddr::new("rotate-tcp.test", 443),
+        )
+        .await
+        .unwrap();
+
+        // Simulate 2-minute slot rotation dropping the pool reference!
+        drop(tcp_underlay);
+        assert!(
+            tcp_weak.upgrade().is_some(),
+            "active MieruLogicalStream must keep retired TCP underlay alive"
+        );
+
+        tcp_stream.write_all(b"survives-tcp-rot").await.unwrap();
+        let mut got_tcp = [0u8; 16];
+        tcp_stream.read_exact(&mut got_tcp).await.unwrap();
+        assert_eq!(&got_tcp, b"survives-tcp-rot");
+
+        drop(tcp_stream);
+        assert!(
+            tcp_weak.upgrade().is_none(),
+            "retired TCP underlay must drop once its last active stream closes"
+        );
+
+        // 2. UDP Underlay: same verification for `MieruClientUdpUnderlay`!
+        let udp_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_cipher = Arc::new(derive_time_bucket_cipher(&master, slot).unwrap());
+        let udp_underlay = MieruClientUdpUnderlay::connect(
+            udp_sock,
+            srv_sa,
+            "rot_u601".to_string(),
+            udp_cipher,
+            None,
+        );
+        let udp_weak = Arc::downgrade(&udp_underlay);
+        let udp_logical = udp_underlay.open_session().await.unwrap();
+        let mut udp_stream = client_handshake_mieru_session(
+            udp_logical,
+            CMD_CONNECT,
+            &TargetAddr::new("rotate-udp.test", 443),
+        )
+        .await
+        .unwrap();
+
+        drop(udp_underlay);
+        assert!(
+            udp_weak.upgrade().is_some(),
+            "active MieruLogicalStream must keep retired UDP underlay alive"
+        );
+
+        udp_stream.write_all(b"survives-udp-rot").await.unwrap();
+        let mut got_udp = [0u8; 16];
+        udp_stream.read_exact(&mut got_udp).await.unwrap();
+        assert_eq!(&got_udp, b"survives-udp-rot");
+
+        drop(udp_stream);
+        assert!(
+            udp_weak.upgrade().is_none(),
+            "retired UDP underlay must drop once its last active stream closes"
+        );
+
+        guard.shutdown().await;
+        echo_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_mieru_udp_client_rto_per_stream_window_reliable_close_and_low_entropy_mtu() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::protocol::mieru::udp::MieruServerUdpSession;
+
+        let slot = round_two_minute_slot(now_unix_secs() as i64);
+        let master = derive_master_secret("loss_u", "loss_pw");
+        let cipher = Arc::new(derive_time_bucket_cipher(&master, slot).unwrap());
+        // Low-entropy Mode1 (highest 2x expansion: 4B -> 8B, `max_frag = 1 * 164 + 492 = 656B`)
+        let pat = Arc::new(TrafficPattern::with_low_entropy(LowEntropyMode::Mode1, 3).unwrap());
+        assert_eq!(pat.max_udp_data_fragment(), 656);
+
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let proxy_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let proxy_addr = proxy_sock.local_addr().unwrap();
+        let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_addr = cli_sock.local_addr().unwrap();
+
+        let (outcomes_tx, mut outcomes_rx) = tokio::sync::mpsc::channel::<InboundOutcome>(16);
+        let srv_sess = MieruServerUdpSession::with_initial_rto(
+            proxy_addr,
+            srv_addr,
+            707,
+            "loss_u".to_string(),
+            Arc::clone(&cipher),
+            Some(Arc::clone(&pat)),
+            Arc::clone(&srv_sock),
+            Duration::from_millis(60),
+        );
+
+        let srv_sess_rx = Arc::clone(&srv_sess);
+        let cipher_srv_rx = Arc::clone(&cipher);
+        let srv_rx_loop = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            while let Ok((n, _)) = srv_sock.recv_from(&mut buf).await {
+                assert!(
+                    n <= 1452,
+                    "uplink low-entropy Mode1 wire UDP payload ({n}B) must fit within 1500 MTU"
+                );
+                if let Ok(seg) = decode_udp_datagram(&cipher_srv_rx, &buf[..n]) {
+                    srv_sess_rx.handle_segment(seg, &outcomes_tx).await;
+                }
+            }
+        });
+
+        // Lossy middlebox UDP proxy:
+        // - Drops the 2nd uplink `DataClientToServerLowEntropy` packet (after SOCKS5 handshake) to test #41 client RTO!
+        // - Drops the 1st uplink `CloseSessionRequest` packet to test #83 reliable close retransmission!
+        // - Asserts every single packet in both directions is `<= 1452` bytes (#120 MTU guarantee)!
+        let dropped_one_data = Arc::new(AtomicBool::new(false));
+        let dropped_first_close = Arc::new(AtomicBool::new(false));
+        let saw_retransmitted_close = Arc::new(AtomicBool::new(false));
+        let cipher_proxy = Arc::clone(&cipher);
+        let drop_data_c = Arc::clone(&dropped_one_data);
+        let drop_close_c = Arc::clone(&dropped_first_close);
+        let saw_close_rtx_c = Arc::clone(&saw_retransmitted_close);
+
+        let proxy_loop = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            let mut uplink_data_seen = 0usize;
+            while let Ok((n, from)) = proxy_sock.recv_from(&mut buf).await {
+                assert!(
+                    n <= 1452,
+                    "wire UDP payload ({n}B) must never exceed 1452B (1500 MTU)"
+                );
+                if from == cli_addr {
+                    if let Ok(seg) = decode_udp_datagram(&cipher_proxy, &buf[..n]) {
+                        if matches!(
+                            seg.meta.protocol,
+                            ProtocolType::DataClientToServer
+                                | ProtocolType::DataClientToServerLowEntropy
+                        ) {
+                            uplink_data_seen += 1;
+                            if uplink_data_seen == 3 && !drop_data_c.swap(true, Ordering::AcqRel) {
+                                // Drop one mid-transfer uplink data packet!
+                                continue;
+                            }
+                        } else if seg.meta.protocol == ProtocolType::CloseSessionRequest {
+                            if !drop_close_c.swap(true, Ordering::AcqRel) {
+                                // Drop the initial CloseSessionRequest!
+                                continue;
+                            }
+                            saw_close_rtx_c.store(true, Ordering::Release);
+                        }
+                    }
+                    let _ = proxy_sock.send_to(&buf[..n], srv_addr).await;
+                } else {
+                    let _ = proxy_sock.send_to(&buf[..n], cli_addr).await;
+                }
+            }
+        });
+
+        let cli_underlay = crate::protocol::mieru::udp::session::MieruClientUdpUnderlay::connect_with_rto(
+            cli_sock,
+            proxy_addr,
+            "loss_u".to_string(),
+            Arc::clone(&cipher),
+            Some(Arc::clone(&pat)),
+            Duration::from_millis(60),
+        );
+
+        // Open 2 concurrent streams (`sid1` and `sid2`) over the same UDP underlay
+        let raw1 = cli_underlay.open_session().await.unwrap();
+        let sid1 = raw1.session_id();
+        let mut cli_s1 = client_handshake_mieru_session(
+            raw1,
+            CMD_CONNECT,
+            &TargetAddr::new("s1.udp.test", 443),
+        )
+        .await
+        .unwrap();
+        let InboundOutcome::Stream {
+            stream: mut srv_s1, ..
+        } = outcomes_rx.recv().await.unwrap()
+        else {
+            panic!("expected server stream 1");
+        };
+
+        let raw2 = cli_underlay.open_session().await.unwrap();
+        let sid2 = raw2.session_id();
+        let mut cli_s2 = client_handshake_mieru_session(
+            raw2,
+            CMD_CONNECT,
+            &TargetAddr::new("s2.udp.test", 443),
+        )
+        .await
+        .unwrap();
+        let InboundOutcome::Stream {
+            stream: mut srv_s2, ..
+        } = outcomes_rx.recv().await.unwrap()
+        else {
+            panic!("expected server stream 2");
+        };
+
+        // (#41 & #120) Transfer 4 KiB (> 6 Mode1 fragments) uplink with mid-stream packet drop -> recovered via client RTO!
+        let payload_4k: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+        cli_s1.write_all(&payload_4k).await.unwrap();
+        let mut got_4k = vec![0u8; 4096];
+        tokio::time::timeout(Duration::from_secs(3), srv_s1.read_exact(&mut got_4k))
+            .await
+            .expect("client UDP RTO must recover dropped uplink packet")
+            .unwrap();
+        assert_eq!(got_4k, payload_4k);
+        assert!(dropped_one_data.load(Ordering::Acquire));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while cli_underlay.inflight_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("client send_window must drain to 0 inflight after server ACKs");
+
+        // (#82) Pause `sid1` on server by advertising `window_size = 0` for `sid1`:
+        // `sid2` MUST keep its independent `peer_window = 4096` and transfer downlink unimpeded!
+        let (dummy_tx, _dummy_rx) = tokio::sync::mpsc::channel(1);
+        srv_sess
+            .handle_segment(
+                crate::protocol::mieru::segment::DecodedSegment {
+                    meta: SegmentMetadata::new_data(
+                        ProtocolType::AckClientToServer,
+                        sid1,
+                        0,
+                        100,
+                        0,
+                        now_unix_secs(),
+                    ),
+                    payload: bytes::Bytes::new(),
+                },
+                &dummy_tx,
+            )
+            .await;
+        assert_eq!(srv_sess.session_peer_window(sid1), 0);
+        assert_eq!(srv_sess.session_peer_window(sid2), 4096);
+
+        // Write onto paused `srv_s1` (buffered without blocking `srv_s2`) AND write onto healthy `srv_s2`!
+        srv_s1.write_all(b"paused-s1").await.unwrap();
+        srv_s2.write_all(b"healthy-s2-unblocked").await.unwrap();
+        let mut got_s2 = [0u8; 20];
+        tokio::time::timeout(Duration::from_secs(2), cli_s2.read_exact(&mut got_s2))
+            .await
+            .expect("window=0 on sid1 must never block sibling sid2")
+            .unwrap();
+        assert_eq!(&got_s2, b"healthy-s2-unblocked");
+
+        // (#83) Close `cli_s2` while proxy drops the first `CloseSessionRequest` ->
+        // client `UdpSendWindow` retransmits `CloseSessionRequest` and server `srv_s2` receives clean EOF!
+        drop(cli_s2);
+        let mut eof_probe = [0u8; 8];
+        let n_eof = tokio::time::timeout(Duration::from_secs(2), srv_s2.read(&mut eof_probe))
+            .await
+            .expect("dropped CloseSessionRequest must be retransmitted by UdpSendWindow")
+            .unwrap();
+        assert_eq!(n_eof, 0);
+        assert!(dropped_first_close.load(Ordering::Acquire));
+        assert!(saw_retransmitted_close.load(Ordering::Acquire));
+
+        drop(cli_s1);
+        drop(srv_s1);
+        drop(cli_underlay);
+        srv_sess.shutdown_and_wait().await;
+        srv_rx_loop.abort();
+        proxy_loop.abort();
     }
 }

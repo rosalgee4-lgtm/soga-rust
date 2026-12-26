@@ -1,27 +1,37 @@
 use std::fmt;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use bytes::{BufMut, BytesMut};
 use rand::RngCore;
 use soga_crypto::TimedExactReplayFilter;
 use soga_crypto::kex::{MlKem768X25519, X25519KeyPair};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::RealityInboundConfig;
-use crate::buffer::{SlidingReadBuf, relay_bidirectional};
+use crate::buffer::SlidingReadBuf;
 use crate::outbound::Dialer;
 use crate::transport::reality::auth::{
     decrypt_reality_session_id, derive_reality_auth_key, generate_reality_hmac_ed25519_cert,
 };
-use crate::transport::reality::hello::{ParsedRealityClientHello, parse_reality_client_hello};
+use crate::transport::reality::hello::{
+    ParsedRealityClientHello, parse_reality_client_hello_handshake,
+};
 use crate::transport::reality::stream::RealityStream;
 use crate::transport::reality::tls13::{
-    TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256, Tls13HandshakeSchedule,
-    Tls13RecordCipher, build_certificate_hs, build_encrypted_extensions_hs, build_finished_hs,
-    build_server_certificate_verify_hs, build_tls13_server_hello_hs, sha256_digest,
+    TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
+    Tls13HandshakeSchedule, Tls13RecordCipher, build_certificate_hs,
+    build_encrypted_extensions_hs, build_finished_hs, build_server_certificate_verify_hs,
+    build_tls13_server_hello_hs, tls13_transcript_hash,
 };
 use crate::transport::reality::{TLS_GROUP_X25519, TLS_GROUP_X25519_MLKEM768};
 use crate::{BoxStream, ConnectionMeta, TargetAddr};
+
+/// Maximum total wire bytes buffered while reassembling fragmented `0x16` `ClientHello` records (`17,408 B`).
+pub const MAX_REALITY_CLIENT_HELLO_WIRE_LEN: usize = 0x4400;
+
+/// Default bidirectional idle timeout (`300s`) for detached background REALITY fallback mirror connections.
+pub const DEFAULT_MIRROR_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Marker error indicating an unauthenticated REALITY connection was transparently mirrored
 /// to the configured live `dest` site.
@@ -46,23 +56,123 @@ pub enum RealityAcceptOutcome {
 }
 
 /// Dials the live steal target `dest` (e.g. `www.microsoft.com:443`), forwards all pre-read
-/// client handshake bytes verbatim, and bridges TCP traffic bidirectionally until EOF.
+/// client handshake bytes verbatim, and bridges TCP traffic bidirectionally until EOF or idle timeout.
 ///
 /// Active probes and casual browsers receive the real target's authentic CA-signed certificate chain,
 /// session tickets, ALPN negotiation, and HTTP/2 web content with zero synthetic artifacts.
 pub async fn mirror_to_live_target(
-    mut client_stream: BoxStream,
+    client_stream: BoxStream,
     pre_read_bytes: &[u8],
     dest: &TargetAddr,
     dialer: &Dialer,
+) -> Result<()> {
+    mirror_to_live_target_with_idle_timeout(
+        client_stream,
+        pre_read_bytes,
+        dest,
+        dialer,
+        DEFAULT_MIRROR_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+pub async fn mirror_to_live_target_with_idle_timeout(
+    client_stream: BoxStream,
+    pre_read_bytes: &[u8],
+    dest: &TargetAddr,
+    dialer: &Dialer,
+    idle_timeout: Duration,
 ) -> Result<()> {
     let mut target_stream = dialer.dial_tcp(dest, None).await?;
     if !pre_read_bytes.is_empty() {
         target_stream.write_all(pre_read_bytes).await?;
         target_stream.flush().await?;
     }
-    let _ = relay_bidirectional(&mut client_stream, &mut target_stream).await;
+
+    let (mut cr, mut cw) = tokio::io::split(client_stream);
+    let (mut tr, mut tw) = tokio::io::split(target_stream);
+    let (act_tx, mut act_rx) = tokio::sync::watch::channel(tokio::time::Instant::now());
+    let act_tx2 = act_tx.clone();
+
+    let c2t = async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            match cr.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = tw.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    let _ = act_tx.send(tokio::time::Instant::now());
+                    if tw.write_all(&buf[..n]).await.is_err() || tw.flush().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    let t2c = async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            match tr.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = cw.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    let _ = act_tx2.send(tokio::time::Instant::now());
+                    if cw.write_all(&buf[..n]).await.is_err() || cw.flush().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    let watchdog = async move {
+        loop {
+            let last = *act_rx.borrow_and_update();
+            let elapsed = last.elapsed();
+            if elapsed >= idle_timeout {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(idle_timeout - elapsed) => {}
+                res = act_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = async { tokio::join!(c2t, t2c) } => {}
+        _ = watchdog => {}
+    }
     Ok(())
+}
+
+/// Detaches transparent fallback mirroring into a background task with `DEFAULT_MIRROR_IDLE_TIMEOUT`
+/// so `InboundChain::accept`'s 60-second handshake deadline never severs long-lived mirrored probes.
+fn spawn_mirror_to_live_target(
+    client_stream: BoxStream,
+    pre_read_bytes: Vec<u8>,
+    dest: TargetAddr,
+    dialer: Dialer,
+) {
+    tokio::spawn(async move {
+        let _ = mirror_to_live_target_with_idle_timeout(
+            client_stream,
+            &pre_read_bytes,
+            &dest,
+            &dialer,
+            DEFAULT_MIRROR_IDLE_TIMEOUT,
+        )
+        .await;
+    });
 }
 
 /// Validates all 5 REALITY server checks (`SNI`, `AuthKey + SessionID AEAD`, `ShortID`, `Timestamp`, `Replay`).
@@ -119,44 +229,129 @@ pub async fn accept_reality_inbound(
     replay_filter: &TimedExactReplayFilter,
     dialer: &Dialer,
 ) -> Result<RealityAcceptOutcome> {
-    let mut rbuf = SlidingReadBuf::with_capacity(2048);
+    let mut rbuf = SlidingReadBuf::with_capacity(4096);
+    let mut assembled_hs = Vec::with_capacity(2048);
+    let mut wire_cursor = 0usize;
 
-    // Read first 5 bytes to determine if client even sent a TLS Handshake record (`0x16 0x03`).
-    if rbuf.fill_exact(&mut stream, 5).await.is_err() {
-        let _ = mirror_to_live_target(stream, rbuf.raw_filled_slice(), &cfg.dest, dialer).await;
+    // Reassemble one or more consecutive `0x16 0x03` TLS Handshake records (up to `0x4400` = 17,408 B)
+    // so clients using Xray `fragment` / sing-box `record_fragment` authenticate seamlessly while
+    // keeping all original outer bytes untouched in `rbuf` for lossless transparent fallback!
+    let needed_hs_len = loop {
+        if assembled_hs.len() >= 4 {
+            if assembled_hs[0] != 0x01 {
+                spawn_mirror_to_live_target(
+                    stream,
+                    rbuf.as_slice().to_vec(),
+                    cfg.dest.clone(),
+                    dialer.clone(),
+                );
+                return Ok(RealityAcceptOutcome::MirroredToDest);
+            }
+            let hs_body_len = ((assembled_hs[1] as usize) << 16)
+                | ((assembled_hs[2] as usize) << 8)
+                | (assembled_hs[3] as usize);
+            let total_hs = 4 + hs_body_len;
+            if total_hs > MAX_REALITY_CLIENT_HELLO_WIRE_LEN {
+                spawn_mirror_to_live_target(
+                    stream,
+                    rbuf.as_slice().to_vec(),
+                    cfg.dest.clone(),
+                    dialer.clone(),
+                );
+                return Ok(RealityAcceptOutcome::MirroredToDest);
+            }
+            if assembled_hs.len() >= total_hs {
+                break total_hs;
+            }
+        }
+
+        if wire_cursor + 5 > MAX_REALITY_CLIENT_HELLO_WIRE_LEN
+            || rbuf.fill_exact(&mut stream, wire_cursor + 5).await.is_err()
+        {
+            spawn_mirror_to_live_target(
+                stream,
+                rbuf.as_slice().to_vec(),
+                cfg.dest.clone(),
+                dialer.clone(),
+            );
+            return Ok(RealityAcceptOutcome::MirroredToDest);
+        }
+
+        let (rtype, rver_major, rec_len) = {
+            let s = &rbuf.as_slice()[wire_cursor..wire_cursor + 5];
+            (s[0], s[1], u16::from_be_bytes([s[3], s[4]]) as usize)
+        };
+        if rtype != 0x16
+            || rver_major != 0x03
+            || rec_len == 0
+            || wire_cursor + 5 + rec_len > MAX_REALITY_CLIENT_HELLO_WIRE_LEN
+        {
+            spawn_mirror_to_live_target(
+                stream,
+                rbuf.as_slice().to_vec(),
+                cfg.dest.clone(),
+                dialer.clone(),
+            );
+            return Ok(RealityAcceptOutcome::MirroredToDest);
+        }
+
+        if rbuf
+            .fill_exact(&mut stream, wire_cursor + 5 + rec_len)
+            .await
+            .is_err()
+        {
+            spawn_mirror_to_live_target(
+                stream,
+                rbuf.as_slice().to_vec(),
+                cfg.dest.clone(),
+                dialer.clone(),
+            );
+            return Ok(RealityAcceptOutcome::MirroredToDest);
+        }
+
+        assembled_hs.extend_from_slice(&rbuf.as_slice()[wire_cursor + 5..wire_cursor + 5 + rec_len]);
+        wire_cursor += 5 + rec_len;
+    };
+
+    if assembled_hs.len() != needed_hs_len {
+        // Extra post-ClientHello handshake bytes inside the initial record flight -> mirror intact
+        spawn_mirror_to_live_target(
+            stream,
+            rbuf.as_slice().to_vec(),
+            cfg.dest.clone(),
+            dialer.clone(),
+        );
         return Ok(RealityAcceptOutcome::MirroredToDest);
     }
 
-    let hdr = rbuf.as_slice();
-    if hdr[0] != 0x16 || hdr[1] != 0x03 {
-        let _ = mirror_to_live_target(stream, rbuf.raw_filled_slice(), &cfg.dest, dialer).await;
-        return Ok(RealityAcceptOutcome::MirroredToDest);
-    }
-
-    let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-    if rec_len > 16 * 1024 || rbuf.fill_exact(&mut stream, 5 + rec_len).await.is_err() {
-        let _ = mirror_to_live_target(stream, rbuf.raw_filled_slice(), &cfg.dest, dialer).await;
-        return Ok(RealityAcceptOutcome::MirroredToDest);
-    }
-
-    let parsed_ch = match parse_reality_client_hello(&rbuf.as_slice()[..5 + rec_len]) {
+    let parsed_ch = match parse_reality_client_hello_handshake(
+        &assembled_hs[..needed_hs_len],
+        &rbuf.as_slice()[..wire_cursor],
+    ) {
         Ok(ch) => ch,
         Err(_) => {
-            let _ =
-                mirror_to_live_target(stream, rbuf.raw_filled_slice(), &cfg.dest, dialer).await;
+            spawn_mirror_to_live_target(
+                stream,
+                rbuf.as_slice().to_vec(),
+                cfg.dest.clone(),
+                dialer.clone(),
+            );
             return Ok(RealityAcceptOutcome::MirroredToDest);
         }
     };
 
     let Some((auth_key, matched_sni)) = verify_five_fold_reality_auth(&parsed_ch, cfg, replay_filter)
     else {
-        let _ = mirror_to_live_target(stream, rbuf.raw_filled_slice(), &cfg.dest, dialer).await;
+        spawn_mirror_to_live_target(
+            stream,
+            rbuf.as_slice().to_vec(),
+            cfg.dest.clone(),
+            dialer.clone(),
+        );
         return Ok(RealityAcceptOutcome::MirroredToDest);
     };
 
-    rbuf.consume(5 + rec_len);
-
-    // Select TLS 1.3 cipher suite (`0x1301` AES-128-GCM-SHA256 preferred, else `0x1303` ChaCha20-Poly1305-SHA256)
+    // Select TLS 1.3 cipher suite (`0x1301` AES-128-GCM-SHA256, `0x1303` ChaCha20-Poly1305-SHA256, `0x1302` AES-256-GCM-SHA384)
     let suite = if parsed_ch.cipher_suites.contains(&TLS13_AES_128_GCM_SHA256) {
         TLS13_AES_128_GCM_SHA256
     } else if parsed_ch
@@ -164,10 +359,19 @@ pub async fn accept_reality_inbound(
         .contains(&TLS13_CHACHA20_POLY1305_SHA256)
     {
         TLS13_CHACHA20_POLY1305_SHA256
+    } else if parsed_ch.cipher_suites.contains(&TLS13_AES_256_GCM_SHA384) {
+        TLS13_AES_256_GCM_SHA384
     } else {
-        let _ = mirror_to_live_target(stream, &parsed_ch.raw_record, &cfg.dest, dialer).await;
+        spawn_mirror_to_live_target(
+            stream,
+            rbuf.as_slice().to_vec(),
+            cfg.dest.clone(),
+            dialer.clone(),
+        );
         return Ok(RealityAcceptOutcome::MirroredToDest);
     };
+
+    rbuf.consume(wire_cursor);
 
     // Prefer post-quantum hybrid `0x11EC` (`X25519MLKEM768`) if offered by client, else classical `0x001D` (`X25519`).
     let (selected_group, server_keyshare, shared_secret): (u16, Vec<u8>, Vec<u8>) =
@@ -228,19 +432,20 @@ pub async fn accept_reality_inbound(
     let cert_hs = build_certificate_hs(&cert_der);
     transcript.extend_from_slice(&cert_hs);
 
-    let cert_hash = sha256_digest(&transcript);
+    let cert_hash = tls13_transcript_hash(suite, &transcript)?;
     let cv_hs = build_server_certificate_verify_hs(&ed_seed, &cert_hash);
     transcript.extend_from_slice(&cv_hs);
 
-    let pre_fin_hash = sha256_digest(&transcript);
-    let srv_fin_verify = Tls13HandshakeSchedule::compute_finished_verify_data(
+    let pre_fin_hash = tls13_transcript_hash(suite, &transcript)?;
+    let srv_fin_verify = Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+        suite,
         &schedule.server_hs_traffic,
         &pre_fin_hash,
     )?;
     let srv_fin_hs = build_finished_hs(&srv_fin_verify);
     transcript.extend_from_slice(&srv_fin_hs);
 
-    let through_srv_fin_hash = sha256_digest(&transcript);
+    let through_srv_fin_hash = tls13_transcript_hash(suite, &transcript)?;
 
     // Assemble Server Flight: ServerHello (0x16) + ChangeCipherSpec (0x14) + Encrypted Handshake Flight (0x17)
     let mut flight = BytesMut::with_capacity(2048);
@@ -259,7 +464,8 @@ pub async fn accept_reality_inbound(
     stream.flush().await?;
 
     // Read client's optional ChangeCipherSpec (0x14) + encrypted Client Finished (0x17 -> inner 0x16 -> 0x14)
-    let expected_cli_fin = Tls13HandshakeSchedule::compute_finished_verify_data(
+    let expected_cli_fin = Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+        suite,
         &schedule.client_hs_traffic,
         &through_srv_fin_hash,
     )?;
@@ -285,11 +491,11 @@ pub async fn accept_reality_inbound(
         rbuf.consume(5 + rlen);
 
         let (inner_type, plain) = cli_hs_cipher.decrypt_record(&rec_hdr, &mut ct)?;
-        if inner_type != 0x16 || plain.len() != 36 || plain[0] != 0x14 {
+        if inner_type != 0x16 || plain.len() != 4 + expected_cli_fin.len() || plain[0] != 0x14 {
             bail!("invalid REALITY Client Finished handshake message");
         }
         let mut diff = 0u8;
-        for i in 0..32 {
+        for i in 0..expected_cli_fin.len() {
             diff |= plain[4 + i] ^ expected_cli_fin[i];
         }
         if diff != 0 {

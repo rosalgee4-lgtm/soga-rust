@@ -2,20 +2,90 @@ use anyhow::{Result, anyhow, bail};
 use bytes::{BufMut, BytesMut};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use soga_crypto::aead::{AEAD_TAG_LEN, AeadCipher, AeadCipherKind};
 use soga_crypto::kex::{ed25519_sign, ed25519_verify};
 
 pub const TLS13_AES_128_GCM_SHA256: u16 = 0x1301;
+pub const TLS13_AES_256_GCM_SHA384: u16 = 0x1302;
 pub const TLS13_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 
-/// Maps a TLS 1.3 SHA-256 cipher suite (`0x1301` or `0x1303`) to [`AeadCipherKind`].
+/// Maps a TLS 1.3 cipher suite (`0x1301`, `0x1302`, or `0x1303`) to [`AeadCipherKind`].
 pub fn tls13_cipher_kind(suite: u16) -> Result<AeadCipherKind> {
     match suite {
         TLS13_AES_128_GCM_SHA256 => Ok(AeadCipherKind::Aes128Gcm),
+        TLS13_AES_256_GCM_SHA384 => Ok(AeadCipherKind::Aes256Gcm),
         TLS13_CHACHA20_POLY1305_SHA256 => Ok(AeadCipherKind::ChaCha20Poly1305),
-        other => bail!("unsupported REALITY TLS 1.3 cipher suite 0x{other:04x}"),
+        other => bail!("unsupported TLS 1.3 cipher suite 0x{other:04x}"),
     }
+}
+
+/// Returns the hash digest length (`32` for SHA-256 suites, `48` for `0x1302` SHA-384).
+#[inline]
+pub fn tls13_hash_len(suite: u16) -> Result<usize> {
+    match suite {
+        TLS13_AES_128_GCM_SHA256 | TLS13_CHACHA20_POLY1305_SHA256 => Ok(32),
+        TLS13_AES_256_GCM_SHA384 => Ok(48),
+        other => bail!("unsupported TLS 1.3 cipher suite 0x{other:04x}"),
+    }
+}
+
+/// Computes the TLS 1.3 `Transcript-Hash` (`SHA-256` 32B or `SHA-384` 48B) for `suite`.
+pub fn tls13_transcript_hash(suite: u16, data: &[u8]) -> Result<Vec<u8>> {
+    match suite {
+        TLS13_AES_128_GCM_SHA256 | TLS13_CHACHA20_POLY1305_SHA256 => {
+            Ok(Sha256::digest(data).to_vec())
+        }
+        TLS13_AES_256_GCM_SHA384 => Ok(Sha384::digest(data).to_vec()),
+        other => bail!("unsupported TLS 1.3 cipher suite 0x{other:04x}"),
+    }
+}
+
+fn build_tls13_hkdf_label(label: &str, context: &[u8], out_len: usize) -> Vec<u8> {
+    let full_label_len = 6 + label.len();
+    let mut hkdf_label = Vec::with_capacity(4 + full_label_len + context.len());
+    hkdf_label.extend_from_slice(&(out_len as u16).to_be_bytes());
+    hkdf_label.push(full_label_len as u8);
+    hkdf_label.extend_from_slice(b"tls13 ");
+    hkdf_label.extend_from_slice(label.as_bytes());
+    hkdf_label.push(context.len() as u8);
+    hkdf_label.extend_from_slice(context);
+    hkdf_label
+}
+
+/// RFC 8446 §7.1 `HKDF-Expand-Label` supporting both SHA-256 (`0x1301`/`0x1303`) and SHA-384 (`0x1302`).
+pub fn hkdf_expand_label_for_suite(
+    suite: u16,
+    secret: &[u8],
+    label: &str,
+    context: &[u8],
+    out: &mut [u8],
+) -> Result<()> {
+    let hkdf_label = build_tls13_hkdf_label(label, context, out.len());
+    if suite == TLS13_AES_256_GCM_SHA384 {
+        let hk = Hkdf::<Sha384>::from_prk(secret)
+            .map_err(|_| anyhow!("invalid TLS 1.3 SHA-384 PRK"))?;
+        hk.expand(&hkdf_label, out)
+            .map_err(|_| anyhow!("TLS 1.3 HKDF-SHA384-Expand-Label failed"))
+    } else {
+        let _ = tls13_cipher_kind(suite)?;
+        let hk = Hkdf::<Sha256>::from_prk(secret)
+            .map_err(|_| anyhow!("invalid TLS 1.3 SHA-256 PRK"))?;
+        hk.expand(&hkdf_label, out)
+            .map_err(|_| anyhow!("TLS 1.3 HKDF-SHA256-Expand-Label failed"))
+    }
+}
+
+/// RFC 8446 §7.1 `Derive-Secret(Secret, Label, MessagesHash)` for `suite` (`32B` or `48B`).
+pub fn derive_secret_for_suite(
+    suite: u16,
+    secret: &[u8],
+    label: &str,
+    transcript_hash: &[u8],
+) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; tls13_hash_len(suite)?];
+    hkdf_expand_label_for_suite(suite, secret, label, transcript_hash, &mut out)?;
+    Ok(out)
 }
 
 /// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)` using SHA-256.
@@ -25,21 +95,10 @@ pub fn hkdf_expand_label(
     context: &[u8],
     out: &mut [u8],
 ) -> Result<()> {
-    let full_label_len = 6 + label.len();
-    let mut hkdf_label = Vec::with_capacity(4 + full_label_len + context.len());
-    hkdf_label.extend_from_slice(&(out.len() as u16).to_be_bytes());
-    hkdf_label.push(full_label_len as u8);
-    hkdf_label.extend_from_slice(b"tls13 ");
-    hkdf_label.extend_from_slice(label.as_bytes());
-    hkdf_label.push(context.len() as u8);
-    hkdf_label.extend_from_slice(context);
-
-    let hk = Hkdf::<Sha256>::from_prk(secret).map_err(|_| anyhow!("invalid TLS 1.3 PRK"))?;
-    hk.expand(&hkdf_label, out)
-        .map_err(|_| anyhow!("TLS 1.3 HKDF-Expand-Label failed"))
+    hkdf_expand_label_for_suite(TLS13_AES_128_GCM_SHA256, secret, label, context, out)
 }
 
-/// RFC 8446 §7.1 `Derive-Secret(Secret, Label, MessagesHash)`.
+/// RFC 8446 §7.1 `Derive-Secret(Secret, Label, MessagesHash)` using SHA-256.
 pub fn derive_secret_with_hash(
     secret: &[u8; 32],
     label: &str,
@@ -66,12 +125,12 @@ pub struct Tls13RecordCipher {
 }
 
 impl Tls13RecordCipher {
-    pub fn from_traffic_secret(suite: u16, traffic_secret: &[u8; 32]) -> Result<Self> {
+    pub fn from_traffic_secret(suite: u16, traffic_secret: &[u8]) -> Result<Self> {
         let kind = tls13_cipher_kind(suite)?;
         let mut key = vec![0u8; kind.key_len()];
-        hkdf_expand_label(traffic_secret, "key", &[], &mut key)?;
+        hkdf_expand_label_for_suite(suite, traffic_secret, "key", &[], &mut key)?;
         let mut iv = [0u8; 12];
-        hkdf_expand_label(traffic_secret, "iv", &[], &mut iv)?;
+        hkdf_expand_label_for_suite(suite, traffic_secret, "iv", &[], &mut iv)?;
         let cipher = AeadCipher::new(kind, &key)?;
         Ok(Self { cipher, iv, seq: 0 })
     }
@@ -168,81 +227,136 @@ impl Tls13RecordCipher {
     }
 }
 
-/// Complete RFC 8446 TLS 1.3 Handshake & Application Key Schedule.
+/// Complete RFC 8446 TLS 1.3 Handshake & Application Key Schedule supporting
+/// `0x1301` (`TLS_AES_128_GCM_SHA256`), `0x1302` (`TLS_AES_256_GCM_SHA384`), and
+/// `0x1303` (`TLS_CHACHA20_POLY1305_SHA256`).
 pub struct Tls13HandshakeSchedule {
     pub suite: u16,
-    handshake_secret: [u8; 32],
-    pub client_hs_traffic: [u8; 32],
-    pub server_hs_traffic: [u8; 32],
+    handshake_secret: Vec<u8>,
+    pub client_hs_traffic: Vec<u8>,
+    pub server_hs_traffic: Vec<u8>,
 }
 
 impl Tls13HandshakeSchedule {
-    /// Initializes the TLS 1.3 Handshake Secret from `shared_secret` (`32B` X25519 or `64B` X25519MLKEM768)
-    /// and `transcript_ch_sh = ClientHello_hs || ServerHello_hs`.
+    /// Initializes the TLS 1.3 Handshake Secret from `shared_secret` (`32B` X25519, `32B`/`48B` ECDHE,
+    /// or `64B` X25519MLKEM768) and `transcript_ch_sh = ClientHello_hs || ServerHello_hs`.
     pub fn new(suite: u16, shared_secret: &[u8], transcript_ch_sh: &[u8]) -> Result<Self> {
         let _ = tls13_cipher_kind(suite)?;
-        let zero_32 = [0u8; 32];
-        let empty_hash = sha256_digest(&[]);
+        if suite == TLS13_AES_256_GCM_SHA384 {
+            let zero_48 = [0u8; 48];
+            let empty_hash = Sha384::digest([]);
+            let (early_prk, _) = Hkdf::<Sha384>::extract(Some(&zero_48), &zero_48);
+            let derived_early =
+                derive_secret_for_suite(suite, &early_prk, "derived", &empty_hash)?;
+            let (hs_prk, _) = Hkdf::<Sha384>::extract(Some(&derived_early), shared_secret);
+            let handshake_secret = hs_prk.to_vec();
 
-        // Early Secret = HKDF-Extract(0, 0^32)
-        let (early_prk, _) = Hkdf::<Sha256>::extract(Some(&zero_32), &zero_32);
-        let mut early_secret = [0u8; 32];
-        early_secret.copy_from_slice(&early_prk);
+            let ch_sh_hash = Sha384::digest(transcript_ch_sh);
+            let client_hs_traffic =
+                derive_secret_for_suite(suite, &handshake_secret, "c hs traffic", &ch_sh_hash)?;
+            let server_hs_traffic =
+                derive_secret_for_suite(suite, &handshake_secret, "s hs traffic", &ch_sh_hash)?;
 
-        let derived_early = derive_secret_with_hash(&early_secret, "derived", &empty_hash)?;
-        let (hs_prk, _) = Hkdf::<Sha256>::extract(Some(&derived_early), shared_secret);
-        let mut handshake_secret = [0u8; 32];
-        handshake_secret.copy_from_slice(&hs_prk);
+            Ok(Self {
+                suite,
+                handshake_secret,
+                client_hs_traffic,
+                server_hs_traffic,
+            })
+        } else {
+            let zero_32 = [0u8; 32];
+            let empty_hash = sha256_digest(&[]);
 
-        let ch_sh_hash = sha256_digest(transcript_ch_sh);
-        let client_hs_traffic =
-            derive_secret_with_hash(&handshake_secret, "c hs traffic", &ch_sh_hash)?;
-        let server_hs_traffic =
-            derive_secret_with_hash(&handshake_secret, "s hs traffic", &ch_sh_hash)?;
+            let (early_prk, _) = Hkdf::<Sha256>::extract(Some(&zero_32), &zero_32);
+            let mut early_secret = [0u8; 32];
+            early_secret.copy_from_slice(&early_prk);
 
-        Ok(Self {
-            suite,
-            handshake_secret,
-            client_hs_traffic,
-            server_hs_traffic,
-        })
+            let derived_early = derive_secret_with_hash(&early_secret, "derived", &empty_hash)?;
+            let (hs_prk, _) = Hkdf::<Sha256>::extract(Some(&derived_early), shared_secret);
+            let handshake_secret = hs_prk.to_vec();
+
+            let ch_sh_hash = sha256_digest(transcript_ch_sh);
+            let client_hs_traffic =
+                derive_secret_for_suite(suite, &handshake_secret, "c hs traffic", &ch_sh_hash)?;
+            let server_hs_traffic =
+                derive_secret_for_suite(suite, &handshake_secret, "s hs traffic", &ch_sh_hash)?;
+
+            Ok(Self {
+                suite,
+                handshake_secret,
+                client_hs_traffic,
+                server_hs_traffic,
+            })
+        }
     }
 
-    /// Computes RFC 8446 §4.4.4 `Finishedverify_data` (`32B`) from `base_traffic_secret` and `transcript_hash`.
+    /// Computes RFC 8446 §4.4.4 `Finished.verify_data` (`32B` for SHA-256 suites, `48B` for `0x1302` SHA-384).
+    pub fn compute_finished_verify_data_for_suite(
+        suite: u16,
+        base_traffic_secret: &[u8],
+        transcript_hash: &[u8],
+    ) -> Result<Vec<u8>> {
+        let hlen = tls13_hash_len(suite)?;
+        let mut finished_key = vec![0u8; hlen];
+        hkdf_expand_label_for_suite(suite, base_traffic_secret, "finished", &[], &mut finished_key)?;
+
+        if suite == TLS13_AES_256_GCM_SHA384 {
+            let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(&finished_key)
+                .map_err(|_| anyhow!("invalid HMAC-SHA384 finished key"))?;
+            mac.update(transcript_hash);
+            Ok(mac.finalize().into_bytes().to_vec())
+        } else {
+            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&finished_key)
+                .map_err(|_| anyhow!("invalid HMAC-SHA256 finished key"))?;
+            mac.update(transcript_hash);
+            Ok(mac.finalize().into_bytes().to_vec())
+        }
+    }
+
+    /// Computes RFC 8446 §4.4.4 `Finished.verify_data` (`32B`) for SHA-256 suites.
     pub fn compute_finished_verify_data(
         base_traffic_secret: &[u8; 32],
         transcript_hash: &[u8; 32],
     ) -> Result<[u8; 32]> {
-        let mut finished_key = [0u8; 32];
-        hkdf_expand_label(base_traffic_secret, "finished", &[], &mut finished_key)?;
-        let mut mac =
-            <Hmac<Sha256> as Mac>::new_from_slice(&finished_key).expect("HMAC accepts 32B key");
-        mac.update(transcript_hash);
-        let bytes = mac.finalize().into_bytes();
+        let v = Self::compute_finished_verify_data_for_suite(
+            TLS13_AES_128_GCM_SHA256,
+            base_traffic_secret,
+            transcript_hash,
+        )?;
         let mut out = [0u8; 32];
-        out.copy_from_slice(&bytes);
+        out.copy_from_slice(&v);
         Ok(out)
     }
 
     /// Derives `(client_app_cipher, server_app_cipher)` using the transcript hash up through Server `Finished`!
     pub fn derive_application_ciphers(
         &self,
-        transcript_through_server_finished_hash: &[u8; 32],
+        transcript_through_server_finished_hash: &[u8],
     ) -> Result<(Tls13RecordCipher, Tls13RecordCipher)> {
-        let empty_hash = sha256_digest(&[]);
-        let zero_32 = [0u8; 32];
+        let master_secret: Vec<u8> = if self.suite == TLS13_AES_256_GCM_SHA384 {
+            let empty_hash = Sha384::digest([]);
+            let zero_48 = [0u8; 48];
+            let derived_hs =
+                derive_secret_for_suite(self.suite, &self.handshake_secret, "derived", &empty_hash)?;
+            let (master_prk, _) = Hkdf::<Sha384>::extract(Some(&derived_hs), &zero_48);
+            master_prk.to_vec()
+        } else {
+            let empty_hash = sha256_digest(&[]);
+            let zero_32 = [0u8; 32];
+            let derived_hs =
+                derive_secret_for_suite(self.suite, &self.handshake_secret, "derived", &empty_hash)?;
+            let (master_prk, _) = Hkdf::<Sha256>::extract(Some(&derived_hs), &zero_32);
+            master_prk.to_vec()
+        };
 
-        let derived_hs = derive_secret_with_hash(&self.handshake_secret, "derived", &empty_hash)?;
-        let (master_prk, _) = Hkdf::<Sha256>::extract(Some(&derived_hs), &zero_32);
-        let mut master_secret = [0u8; 32];
-        master_secret.copy_from_slice(&master_prk);
-
-        let c_ap = derive_secret_with_hash(
+        let c_ap = derive_secret_for_suite(
+            self.suite,
             &master_secret,
             "c ap traffic",
             transcript_through_server_finished_hash,
         )?;
-        let s_ap = derive_secret_with_hash(
+        let s_ap = derive_secret_for_suite(
+            self.suite,
             &master_secret,
             "s ap traffic",
             transcript_through_server_finished_hash,
@@ -315,57 +429,75 @@ pub fn build_encrypted_extensions_hs(alpn: Option<&str>) -> Vec<u8> {
     hs
 }
 
-/// Builds TLS 1.3 `Certificate` (`0x0B`) wrapping a single leaf DER certificate.
-pub fn build_certificate_hs(cert_der: &[u8]) -> Vec<u8> {
-    let entry_len = 3 + cert_der.len() + 2; // cert_data(u24) + extensions(u16=0)
-    let body_len = 1 + 3 + entry_len; // certificate_request_context(0) + certificate_list(u24)
+/// Builds TLS 1.3 `Certificate` (`0x0B`) wrapping one or more X.509 DER certificates in chain order.
+pub fn build_certificate_chain_hs<C: AsRef<[u8]>>(cert_chain: &[C]) -> Vec<u8> {
+    let list_len: usize = cert_chain
+        .iter()
+        .map(|c| 3 + c.as_ref().len() + 2)
+        .sum();
+    let body_len = 1 + 3 + list_len;
     let mut hs = Vec::with_capacity(4 + body_len);
     hs.push(0x0B);
     hs.push(((body_len >> 16) & 0xFF) as u8);
     hs.extend_from_slice(&((body_len & 0xFFFF) as u16).to_be_bytes());
     hs.push(0x00); // empty certificate_request_context
-    hs.push(((entry_len >> 16) & 0xFF) as u8);
-    hs.extend_from_slice(&((entry_len & 0xFFFF) as u16).to_be_bytes());
-    hs.push(((cert_der.len() >> 16) & 0xFF) as u8);
-    hs.extend_from_slice(&((cert_der.len() & 0xFFFF) as u16).to_be_bytes());
-    hs.extend_from_slice(cert_der);
-    hs.extend_from_slice(&0u16.to_be_bytes()); // empty CertificateEntry extensions
+    hs.push(((list_len >> 16) & 0xFF) as u8);
+    hs.extend_from_slice(&((list_len & 0xFFFF) as u16).to_be_bytes());
+    for cert in cert_chain {
+        let der = cert.as_ref();
+        hs.push(((der.len() >> 16) & 0xFF) as u8);
+        hs.extend_from_slice(&((der.len() & 0xFFFF) as u16).to_be_bytes());
+        hs.extend_from_slice(der);
+        hs.extend_from_slice(&0u16.to_be_bytes()); // empty CertificateEntry extensions
+    }
     hs
+}
+
+/// Builds TLS 1.3 `Certificate` (`0x0B`) wrapping a single leaf DER certificate.
+pub fn build_certificate_hs(cert_der: &[u8]) -> Vec<u8> {
+    build_certificate_chain_hs(&[cert_der])
 }
 
 const SERVER_CERT_VERIFY_CTX: &[u8] = b"TLS 1.3, server CertificateVerify\0";
 
-fn build_server_cert_verify_input(transcript_hash: &[u8; 32]) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(64 + SERVER_CERT_VERIFY_CTX.len() + 32);
+/// Constructs the RFC 8446 §4.4.3 message signed by server `CertificateVerify`:
+/// `64 * 0x20 || "TLS 1.3, server CertificateVerify\0" || Transcript-Hash(Handshake Context, Certificate)`.
+pub fn build_server_cert_verify_input(transcript_hash: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(64 + SERVER_CERT_VERIFY_CTX.len() + transcript_hash.len());
     msg.resize(64, 0x20);
     msg.extend_from_slice(SERVER_CERT_VERIFY_CTX);
     msg.extend_from_slice(transcript_hash);
     msg
 }
 
+/// Builds TLS 1.3 `CertificateVerify` (`0x0F`) for any signature `scheme` (`0x0403`, `0x0503`, `0x0807`, `0x0804`...).
+pub fn build_certificate_verify_with_scheme_hs(scheme: u16, signature: &[u8]) -> Vec<u8> {
+    let body_len = 2 + 2 + signature.len();
+    let mut hs = Vec::with_capacity(4 + body_len);
+    hs.push(0x0F);
+    hs.push(((body_len >> 16) & 0xFF) as u8);
+    hs.extend_from_slice(&((body_len & 0xFFFF) as u16).to_be_bytes());
+    hs.extend_from_slice(&scheme.to_be_bytes());
+    hs.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+    hs.extend_from_slice(signature);
+    hs
+}
+
 /// Builds TLS 1.3 `CertificateVerify` (`0x0F`) signed with Ed25519 (`0x0807`).
 pub fn build_server_certificate_verify_hs(
     ed25519_seed: &[u8; 32],
-    transcript_hash: &[u8; 32],
+    transcript_hash: &[u8],
 ) -> Vec<u8> {
     let to_sign = build_server_cert_verify_input(transcript_hash);
     let sig = ed25519_sign(ed25519_seed, &to_sign);
-
-    let body_len = 2 + 2 + 64;
-    let mut hs = Vec::with_capacity(4 + body_len);
-    hs.push(0x0F);
-    hs.extend_from_slice(&[0x00, 0x00, body_len as u8]);
-    hs.extend_from_slice(&0x0807u16.to_be_bytes()); // ed25519
-    hs.extend_from_slice(&64u16.to_be_bytes());
-    hs.extend_from_slice(&sig);
-    hs
+    build_certificate_verify_with_scheme_hs(0x0807, &sig)
 }
 
 /// Verifies TLS 1.3 `CertificateVerify` (`0x0F`, `0x0807` Ed25519) against `ed25519_pub` and `transcript_hash`.
 pub fn verify_server_certificate_verify_hs(
     cert_verify_body: &[u8],
     ed25519_pub: &[u8; 32],
-    transcript_hash: &[u8; 32],
+    transcript_hash: &[u8],
 ) -> Result<()> {
     if cert_verify_body.len() != 68 {
         bail!("unexpected Ed25519 CertificateVerify body length");
@@ -381,10 +513,13 @@ pub fn verify_server_certificate_verify_hs(
     ed25519_verify(ed25519_pub, &to_verify, &sig)
 }
 
-/// Builds TLS 1.3 `Finished` (`0x14`) carrying 32-byte `verify_data`.
-pub fn build_finished_hs(verify_data: &[u8; 32]) -> Vec<u8> {
-    let mut hs = Vec::with_capacity(36);
-    hs.extend_from_slice(&[0x14, 0x00, 0x00, 32]);
+/// Builds TLS 1.3 `Finished` (`0x14`) carrying `32B` (SHA-256) or `48B` (SHA-384) `verify_data`.
+pub fn build_finished_hs(verify_data: &[u8]) -> Vec<u8> {
+    let vlen = verify_data.len();
+    let mut hs = Vec::with_capacity(4 + vlen);
+    hs.push(0x14);
+    hs.push(((vlen >> 16) & 0xFF) as u8);
+    hs.extend_from_slice(&((vlen & 0xFFFF) as u16).to_be_bytes());
     hs.extend_from_slice(verify_data);
     hs
 }

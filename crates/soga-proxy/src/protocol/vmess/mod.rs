@@ -1135,4 +1135,268 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn test_vmess_outbound_xudp_multi_target_datagram_roundtrip() {
+        use std::sync::Arc;
+        use parking_lot::Mutex;
+        use crate::{BoxDatagram, BoxFuture, BoxStream, OutboundConnector};
+
+        struct DuplexLower {
+            slot: Mutex<Option<BoxStream>>,
+        }
+
+        impl OutboundConnector for DuplexLower {
+            fn protocol_name(&self) -> &'static str {
+                "duplex-vmess"
+            }
+
+            fn connect_stream<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+                _meta: &'a ConnectionMeta,
+            ) -> BoxFuture<'a, anyhow::Result<BoxStream>> {
+                let s = self.slot.lock().take().expect("single stream");
+                Box::pin(async move { Ok(s) })
+            }
+
+            fn connect_datagram<'a>(
+                &'a self,
+                _meta: &'a ConnectionMeta,
+            ) -> BoxFuture<'a, anyhow::Result<BoxDatagram>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+        }
+
+        let uuid_str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let uuid_bytes = *Uuid::parse_str(uuid_str).unwrap().as_bytes();
+        let inbound = VmessInbound::new(
+            VmessInboundConfig::default(),
+            &[test_user(88, uuid_str)],
+        );
+
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let lower = Arc::new(DuplexLower {
+            slot: Mutex::new(Some(Box::new(c_io))),
+        });
+        let outbound = VmessOutbound::with_lower(
+            VmessOutboundConfig {
+                server_addr: TargetAddr::new("127.0.0.1", 10086),
+                uuid: uuid_bytes,
+                security: VmessSecurity::Aes128Gcm,
+                chunk_masking: true,
+                global_padding: true,
+                authenticated_length: false,
+            },
+            lower,
+        );
+        assert!(!outbound.xudp());
+        let outbound = outbound.with_xudp(true);
+        assert!(outbound.xudp());
+
+        let dst1 = TargetAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        let dst2 = TargetAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)), 5353);
+        let dst1_srv = dst1.clone();
+        let dst2_srv = dst2.clone();
+
+        let srv_fut = async {
+            let meta = ConnectionMeta::new(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 56000),
+                "tcp",
+            );
+            match inbound.handle_stream(Box::new(s_io), meta).await.unwrap() {
+                InboundOutcome::MultiplexedSessions { mut sessions } => {
+                    match sessions.recv().await.expect("expected VMess XUDP session") {
+                        InboundOutcome::Datagram { datagram, meta } => {
+                            assert_eq!(meta.user_id, Some(88));
+                            let (p1, a1) = datagram.recv_from().await.unwrap();
+                            assert_eq!(a1, dst1_srv);
+                            assert_eq!(&p1[..], b"vmess-xudp-1");
+
+                            let (p2, a2) = datagram.recv_from().await.unwrap();
+                            assert_eq!(a2, dst2_srv);
+                            assert_eq!(&p2[..], b"vmess-xudp-2");
+
+                            datagram.send_to(b"vmess-ack-2", &dst2_srv).await.unwrap();
+                            datagram.send_to(b"vmess-ack-1", &dst1_srv).await.unwrap();
+                        }
+                        _ => panic!("expected Datagram from VMess Mux.Cool"),
+                    }
+                }
+                _ => panic!("expected MultiplexedSessions for VmessOutbound with_xudp(true)"),
+            }
+        };
+
+        let cli_fut = async {
+            let meta = ConnectionMeta::new(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 56001),
+                "udp",
+            );
+            let dgram = outbound.connect_datagram(&meta).await.unwrap();
+            dgram.send_to(b"vmess-xudp-1", &dst1).await.unwrap();
+            dgram.send_to(b"vmess-xudp-2", &dst2).await.unwrap();
+
+            let (r2, from2) = dgram.recv_from().await.unwrap();
+            assert_eq!(from2, dst2);
+            assert_eq!(&r2[..], b"vmess-ack-2");
+
+            let (r1, from1) = dgram.recv_from().await.unwrap();
+            assert_eq!(from1, dst1);
+            assert_eq!(&r1[..], b"vmess-ack-1");
+        };
+
+        tokio::join!(srv_fut, cli_fut);
+    }
+
+    #[tokio::test]
+    async fn test_vmess_udp_select_cancel_safety_empty_and_large_16256_packets() {
+        use crate::AsyncDatagram;
+
+        assert_eq!(body::VMESS_MAX_CHUNK_PAYLOAD, 16_256);
+
+        let uuid_str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let uuid_bytes = *Uuid::parse_str(uuid_str).unwrap().as_bytes();
+        let inbound = VmessInbound::new(
+            VmessInboundConfig::default(),
+            &[test_user(66, uuid_str)],
+        );
+        let outbound = VmessOutbound::new(VmessOutboundConfig {
+            server_addr: TargetAddr::new("127.0.0.1", 10086),
+            uuid: uuid_bytes,
+            security: VmessSecurity::Aes128Gcm,
+            chunk_masking: true,
+            global_padding: true,
+            authenticated_length: true,
+        });
+
+        let dst = TargetAddr::new("8.8.8.8", 53);
+        let pkt_12k: Vec<u8> = (0..12_000).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+        let pkt_max: Vec<u8> = (0..16_256).map(|i| ((i * 71 + 11) & 0xFF) as u8).collect();
+        let pkt_oversize = vec![0xEEu8; 20_000];
+
+        // 1. E2E session resilience: cancelling `recv_from()` before first response (`client_resp_pending`),
+        //    0-byte empty packets, 12 KiB / 16,256B packets, and >16,256B oversized packets drop cleanly without EOF!
+        {
+            let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+            let p12_srv = pkt_12k.clone();
+            let pmax_srv = pkt_max.clone();
+            let pmax_reply = pkt_max.clone();
+            let dst_srv = dst.clone();
+
+            let srv_fut = async {
+                let meta = ConnectionMeta::new(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 57000),
+                    "tcp",
+                );
+                let InboundOutcome::Datagram { datagram, meta } =
+                    inbound.handle_stream(Box::new(s_io), meta).await.unwrap()
+                else {
+                    panic!("expected VMess Datagram");
+                };
+                assert_eq!(meta.user_id, Some(66));
+
+                let (g1, a1) = datagram.recv_from().await.unwrap();
+                assert_eq!(a1, dst_srv);
+                assert_eq!(&g1[..], &p12_srv[..]);
+
+                let (g2, a2) = datagram.recv_from().await.unwrap();
+                assert_eq!(a2, dst_srv);
+                assert_eq!(&g2[..], &pmax_srv[..]);
+
+                // Server also sends empty + oversized packets (must return Ok(0) without closing stream!)
+                assert_eq!(datagram.send_to(b"", &dst_srv).await.unwrap(), 0);
+                assert_eq!(datagram.send_to(&vec![0x99; 16_257], &dst_srv).await.unwrap(), 0);
+
+                assert_eq!(
+                    datagram.send_to(&pmax_reply, &dst_srv).await.unwrap(),
+                    16_256
+                );
+                assert_eq!(
+                    datagram.send_to(b"still-alive-after-16256", &dst_srv).await.unwrap(),
+                    23
+                );
+            };
+
+            let cli_fut = async {
+                let dgram = outbound
+                    .handshake_datagram(Box::new(c_io), &dst)
+                    .await
+                    .unwrap();
+
+                // Cancel `recv_from()` multiple times BEFORE server has sent its AEAD response header!
+                for _ in 0..3 {
+                    tokio::select! {
+                        biased;
+                        res = dgram.recv_from() => panic!("unexpected early response: {res:?}"),
+                        _ = tokio::task::yield_now() => {}
+                    }
+                }
+
+                // Empty packet & oversized packet must return Ok(0) without sending 0-length EOF chunk!
+                assert_eq!(dgram.send_to(b"", &dst).await.unwrap(), 0);
+                assert_eq!(dgram.send_to(&pkt_oversize, &dst).await.unwrap(), 0);
+
+                assert_eq!(dgram.send_to(&pkt_12k, &dst).await.unwrap(), 12_000);
+                // Cancel `recv_from()` again while second packet is sent!
+                tokio::select! {
+                    biased;
+                    res = dgram.recv_from() => panic!("unexpected early response: {res:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                assert_eq!(dgram.send_to(&pkt_max, &dst).await.unwrap(), 16_256);
+
+                let (r1, ra1) = dgram.recv_from().await.unwrap();
+                assert_eq!(ra1, dst);
+                assert_eq!(&r1[..], &pkt_max[..]);
+
+                let (r2, ra2) = dgram.recv_from().await.unwrap();
+                assert_eq!(ra2, dst);
+                assert_eq!(&r2[..], b"still-alive-after-16256");
+            };
+
+            tokio::join!(srv_fut, cli_fut);
+        }
+
+        // 2. 1-byte drip `tokio::select!` cancellation torture test across AEAD response header + body chunks!
+        {
+            let req = VmessRequestHeader {
+                version: VMESS_VERSION,
+                body_iv: [0x51u8; 16],
+                body_key: [0x62u8; 16],
+                resp_auth_v: 0x73,
+                options: OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING,
+                security: VmessSecurity::Aes128Gcm,
+                command: VmessCommand::Udp,
+                target: dst.clone(),
+                is_aead: true,
+            };
+            let (srv_enc_io, mut srv_tap) = tokio::io::duplex(32 * 1024);
+            let srv_dgram = VmessUdpDatagram::new_server(srv_enc_io, &req).unwrap();
+            srv_dgram.send_to(b"drip-pkt-1", &dst).await.unwrap();
+            srv_dgram.send_to(b"drip-pkt-2-longer", &dst).await.unwrap();
+            drop(srv_dgram);
+
+            let mut raw_srv_wire = Vec::new();
+            srv_tap.read_to_end(&mut raw_srv_wire).await.unwrap();
+
+            let (mut drip_w, drip_r) = tokio::io::duplex(32 * 1024);
+            let cli_dgram = VmessUdpDatagram::new_client(drip_r, &req).unwrap();
+            let mut got = Vec::new();
+            for &byte in &raw_srv_wire {
+                tokio::select! {
+                    biased;
+                    res = cli_dgram.recv_from() => {
+                        got.push(res.unwrap());
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                drip_w.write_all(&[byte]).await.unwrap();
+            }
+            while got.len() < 2 {
+                got.push(cli_dgram.recv_from().await.unwrap());
+            }
+            assert_eq!(&got[0].0[..], b"drip-pkt-1");
+            assert_eq!(&got[1].0[..], b"drip-pkt-2-longer");
+        }
+    }
 }

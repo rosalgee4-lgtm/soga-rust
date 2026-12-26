@@ -53,10 +53,13 @@ impl OutboundTransportLayer for WsOutbound {
             let sec_key = STANDARD.encode(nonce);
             let expected_accept = compute_ws_accept_key(&sec_key);
 
-            let path = if self.config.path.is_empty() {
-                "/"
+            let trimmed_path = self.config.path.trim();
+            let path = if trimmed_path.is_empty() {
+                std::borrow::Cow::Borrowed("/")
+            } else if trimmed_path.starts_with('/') {
+                std::borrow::Cow::Borrowed(trimmed_path)
             } else {
-                self.config.path.as_str()
+                std::borrow::Cow::Owned(format!("/{trimmed_path}"))
             };
             let host = if !self.config.host.is_empty() {
                 self.config.host.clone()
@@ -191,5 +194,36 @@ mod tests {
         let mut full = [0u8; 25];
         ws_srv.read_exact(&mut full).await.unwrap();
         assert_eq!(&full, b"0rtt-vless-head-live-body");
+    }
+
+    #[tokio::test]
+    async fn test_ws_path_without_leading_slash_auto_normalized() {
+        let (cli_raw, srv_raw) = tokio::io::duplex(16 * 1024);
+
+        let inbound = WsInbound::new(WsInboundConfig {
+            path: "ws-no-slash".to_string(),
+            host: None,
+            accept_proxy_headers: false,
+        });
+        let outbound = WsOutbound::new(WsOutboundConfig {
+            path: "ws-no-slash?ed=2048".to_string(),
+            ..WsOutboundConfig::default()
+        });
+
+        let target = TargetAddr::new("example.com", 443);
+        let meta = ConnectionMeta::new("127.0.0.1:50001".parse().unwrap(), "tcp");
+
+        let (cli_res, srv_res) = tokio::join!(
+            outbound.wrap_stream(Box::new(cli_raw), &target, &meta),
+            inbound.upgrade(Box::new(srv_raw), meta.clone()),
+        );
+
+        let mut ws_cli = cli_res.unwrap();
+        let (mut ws_srv, _) = srv_res.unwrap();
+        ws_cli.write_all(b"ping").await.unwrap();
+        ws_cli.flush().await.unwrap();
+        let mut got = [0u8; 4];
+        ws_srv.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
     }
 }

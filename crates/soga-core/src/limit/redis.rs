@@ -119,11 +119,15 @@ impl RedisClient {
         self.hsetex_verified.load(Ordering::Relaxed)
     }
 
-    /// Opens a fresh dedicated [`MultiplexedConnection`] (used by the cached pool and `RedisSpeedLimiter` publisher).
+    /// Opens a fresh dedicated [`MultiplexedConnection`] (used by the cached pool and `RedisSpeedLimiter` publisher)
+    /// configured with [`REDIS_CONNECT_TIMEOUT`] (`5s`) and [`REDIS_CMD_TIMEOUT`] (`3s`).
     pub async fn open_multiplexed(&self) -> Result<MultiplexedConnection> {
+        let cfg = redis::AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(REDIS_CONNECT_TIMEOUT))
+            .set_response_timeout(Some(REDIS_CMD_TIMEOUT));
         let conn = tokio::time::timeout(
             REDIS_CONNECT_TIMEOUT,
-            self.client.get_multiplexed_async_connection(),
+            self.client.get_multiplexed_async_connection_with_config(&cfg),
         )
         .await
         .map_err(|_| anyhow::anyhow!("redis timeout"))?
@@ -399,5 +403,40 @@ mod tests {
                 .await
         );
         srv_v8.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_multiplexed_connection_honors_3s_response_timeout_over_default_500ms() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (rh, mut wh) = sock.into_split();
+            let mut reader = tokio::io::BufReader::new(rh);
+            while let Some(cmd) = read_resp2_command(&mut reader).await {
+                match cmd[0].to_ascii_uppercase().as_str() {
+                    "CLIENT" | "SELECT" => {
+                        wh.write_all(b"+OK\r\n").await.unwrap();
+                    }
+                    "HSETEX" => {
+                        // Delay 750ms (> redis 1.8 default 500ms response timeout, < REDIS_CMD_TIMEOUT 3s)
+                        tokio::time::sleep(Duration::from_millis(750)).await;
+                        wh.write_all(b":1\r\n").await.unwrap();
+                        break;
+                    }
+                    _ => {
+                        wh.write_all(b"+OK\r\n").await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let client = RedisClient::new(&addr.to_string(), "", 0, false).unwrap();
+        client
+            .probe_hsetex("ip", "soga_conn_hsetex_probe")
+            .await
+            .expect("750ms Redis response must succeed within 3s REDIS_CMD_TIMEOUT");
+        assert!(client.is_hsetex_verified());
+        srv.await.unwrap();
     }
 }

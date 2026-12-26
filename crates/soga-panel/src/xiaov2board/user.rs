@@ -40,7 +40,7 @@ pub struct XiaoTlsSettings {
     pub tls_cert: String,
     #[serde(deserialize_with = "de_str")]
     pub tls_key: String,
-    #[serde(deserialize_with = "de_str")]
+    #[serde(alias = "provider", deserialize_with = "de_str")]
     pub dns_provider: String,
     #[serde(deserialize_with = "de_dns_env")]
     pub dns_env: HashMap<String, String>,
@@ -272,7 +272,6 @@ pub fn parse_config_and_users(
         };
 
         match cert_mode.as_str() {
-            "" | "none" => {}
             "remote" => {
                 if ts.tls_cert.trim().is_empty() || ts.tls_key.trim().is_empty() {
                     bail!("cert_mode is remote but tls_cert or tls_key is empty");
@@ -303,7 +302,8 @@ pub fn parse_config_and_users(
                     node.cert_dns_env = ts.dns_env.clone();
                 }
             }
-            other => bail!("unsupported cert_mode '{}'", other),
+            // `"file"`, `"none"`, `""`, and any other unlisted `cert_mode` fall back to local `soga.conf`.
+            _ => {}
         }
     }
 

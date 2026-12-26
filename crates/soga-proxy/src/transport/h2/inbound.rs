@@ -48,10 +48,24 @@ pub async fn accept_h2_multiplexed(
         .await
         .map_err(|e| anyhow!("HTTP/2 server handshake failed: {e}"))?;
 
+    let expected_path: Option<String> = {
+        let trimmed = config.path.trim();
+        let base = trimmed.split('?').next().unwrap_or(trimmed);
+        if base.is_empty() || base == "/" {
+            None
+        } else if base.starts_with('/') {
+            Some(base.to_string())
+        } else {
+            Some(format!("/{base}"))
+        }
+    };
+
     let (tx, rx) = mpsc::channel::<(BoxStream, ConnectionMeta)>(128);
     tokio::spawn(async move {
         while let Some(Ok((req, mut respond))) = conn.accept().await {
-            if !config.path.is_empty() && config.path != "/" && req.uri().path() != config.path {
+            if let Some(ref exp_path) = expected_path
+                && req.uri().path() != exp_path
+            {
                 let reject = Response::builder()
                     .status(StatusCode::NOT_FOUND)
                     .body(())

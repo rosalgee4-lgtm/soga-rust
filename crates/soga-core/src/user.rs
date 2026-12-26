@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 struct UserTrafficCounters {
     up: AtomicU64,
     down: AtomicU64,
+    cycle_up: AtomicU64,
+    cycle_down: AtomicU64,
 }
 
 /// Summary of user additions, modifications, and removals returned by [`CoreUserStore::update_users`].
@@ -199,6 +201,7 @@ impl CoreUserStore {
         }
         let counters = self.counter_for(uid);
         counters.up.fetch_add(bytes, Ordering::Relaxed);
+        counters.cycle_up.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Records raw downlink (target -> proxy -> client) payload bytes for `uid`.
@@ -209,6 +212,7 @@ impl CoreUserStore {
         }
         let counters = self.counter_for(uid);
         counters.down.fetch_add(bytes, Ordering::Relaxed);
+        counters.cycle_down.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Records both uplink and downlink bytes for `uid` in a single shard lookup.
@@ -220,9 +224,11 @@ impl CoreUserStore {
         let counters = self.counter_for(uid);
         if up_bytes > 0 {
             counters.up.fetch_add(up_bytes, Ordering::Relaxed);
+            counters.cycle_up.fetch_add(up_bytes, Ordering::Relaxed);
         }
         if down_bytes > 0 {
             counters.down.fetch_add(down_bytes, Ordering::Relaxed);
+            counters.cycle_down.fetch_add(down_bytes, Ordering::Relaxed);
         }
     }
 
@@ -238,6 +244,8 @@ impl CoreUserStore {
             let counters = entry.value();
             let up = counters.up.swap(0, Ordering::AcqRel);
             let down = counters.down.swap(0, Ordering::AcqRel);
+            let _ = counters.cycle_up.swap(0, Ordering::AcqRel);
+            let _ = counters.cycle_down.swap(0, Ordering::AcqRel);
 
             if up > 0 || down > 0 {
                 drained.push(TrafficRecord {
@@ -252,7 +260,10 @@ impl CoreUserStore {
 
         for uid in stale_uids {
             self.traffic.remove_if(&uid, |_, c| {
-                c.up.load(Ordering::Acquire) == 0 && c.down.load(Ordering::Acquire) == 0
+                c.up.load(Ordering::Acquire) == 0
+                    && c.down.load(Ordering::Acquire) == 0
+                    && c.cycle_up.load(Ordering::Acquire) == 0
+                    && c.cycle_down.load(Ordering::Acquire) == 0
             });
         }
 
@@ -263,29 +274,56 @@ impl CoreUserStore {
     /// Atomically drains `(up, down)` counters only for users whose accumulated `up + down >= min_bytes`,
     /// preserving sub-threshold users' byte counters in-place across reporting intervals.
     pub fn drain_traffic_above_min(&self, min_bytes: u64) -> Vec<TrafficRecord> {
+        self.drain_traffic_with_cycle_snapshot(min_bytes).0
+    }
+
+    /// Atomically drains `(up, down)` counters for users meeting `min_bytes` while simultaneously
+    /// returning an unfiltered per-user traffic snapshot for the current reporting cycle so
+    /// `submit_alive_ip_min_traffic` can be evaluated before `submit_traffic_min_traffic` filtering.
+    pub fn drain_traffic_with_cycle_snapshot(
+        &self,
+        min_bytes: u64,
+    ) -> (Vec<TrafficRecord>, Vec<TrafficRecord>) {
         if min_bytes == 0 {
-            return self.drain_traffic();
+            let drained = self.drain_traffic();
+            return (drained.clone(), drained);
         }
 
         let active_snap = self.users.load_full();
         let mut drained = Vec::new();
+        let mut cycle_records = Vec::new();
         let mut stale_uids = Vec::new();
 
         for entry in self.traffic.iter() {
             let uid = *entry.key();
             let counters = entry.value();
+            let c_up = counters.cycle_up.swap(0, Ordering::AcqRel);
+            let c_down = counters.cycle_down.swap(0, Ordering::AcqRel);
             let peek_up = counters.up.load(Ordering::Acquire);
             let peek_down = counters.down.load(Ordering::Acquire);
 
             if peek_up == 0 && peek_down == 0 {
-                if !active_snap.by_id.contains_key(&uid) {
+                if c_up > 0 || c_down > 0 {
+                    cycle_records.push(TrafficRecord {
+                        user_id: uid,
+                        up: c_up,
+                        down: c_down,
+                    });
+                } else if !active_snap.by_id.contains_key(&uid) {
                     stale_uids.push(uid);
                 }
                 continue;
             }
 
             if peek_up.saturating_add(peek_down) < min_bytes {
-                // Keep sub-threshold traffic intact (and never prune non-zero stale UIDs until drained).
+                // Keep sub-threshold cumulative traffic intact while still exposing this cycle's bytes.
+                if c_up > 0 || c_down > 0 {
+                    cycle_records.push(TrafficRecord {
+                        user_id: uid,
+                        up: c_up,
+                        down: c_down,
+                    });
+                }
                 continue;
             }
 
@@ -298,6 +336,13 @@ impl CoreUserStore {
                 if down > 0 {
                     counters.down.fetch_add(down, Ordering::AcqRel);
                 }
+                if c_up > 0 || c_down > 0 {
+                    cycle_records.push(TrafficRecord {
+                        user_id: uid,
+                        up: c_up,
+                        down: c_down,
+                    });
+                }
                 continue;
             }
 
@@ -306,16 +351,25 @@ impl CoreUserStore {
                 up,
                 down,
             });
+            cycle_records.push(TrafficRecord {
+                user_id: uid,
+                up: c_up.max(up),
+                down: c_down.max(down),
+            });
         }
 
         for uid in stale_uids {
             self.traffic.remove_if(&uid, |_, c| {
-                c.up.load(Ordering::Acquire) == 0 && c.down.load(Ordering::Acquire) == 0
+                c.up.load(Ordering::Acquire) == 0
+                    && c.down.load(Ordering::Acquire) == 0
+                    && c.cycle_up.load(Ordering::Acquire) == 0
+                    && c.cycle_down.load(Ordering::Acquire) == 0
             });
         }
 
         drained.sort_unstable_by_key(|r| r.user_id);
-        drained
+        cycle_records.sort_unstable_by_key(|r| r.user_id);
+        (drained, cycle_records)
     }
 
     /// Restores unsubmitted traffic records back into the atomic counters when `panel.submit(...)` fails,

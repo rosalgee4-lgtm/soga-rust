@@ -1,7 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -14,6 +14,10 @@ use crate::buffer::PooledBuf;
 use crate::{AsyncDatagram, AsyncStream, BoxDatagram, BoxFuture, TargetAddr};
 
 const DEFAULT_XUDP_GLOBAL_IDLE_TTL: Duration = Duration::from_secs(300);
+
+/// Sentinel value stored in `active_session_id` when an XUDP session is temporarily detached
+/// (so valid 16-bit `SessionID`s `0..=65535`, including Xray/sing-box/mihomo's `SessionID = 0`, work seamlessly).
+pub(crate) const DETACHED_XUDP_SESSION_ID: u32 = u32::MAX;
 
 /// Returns `Some(gid)` only when `gid` is present and contains at least one non-zero byte.
 #[inline]
@@ -39,13 +43,13 @@ pub(crate) struct XudpInboundPacket {
 }
 
 /// Multiplexed XUDP [`AsyncDatagram`] session carrying per-packet target addresses and
-/// optional 8-byte Full-Cone `GlobalID` (, dispatch table).
+/// optional 8-byte Full-Cone `GlobalID`.
 ///
 /// When registered in [`XudpGlobalRegistry`] under a non-zero 8-byte `GlobalID`, `active_session_id`
 /// dynamically rebinds to successive Mux.Cool UDP sub-streams sharing that `GlobalID`, preserving
 /// the underlying NAT UDP session across sub-stream close & reconnect cycles.
 pub struct XudpDatagram {
-    active_session_id: Arc<AtomicU16>,
+    active_session_id: Arc<AtomicU32>,
     global_id: Option<[u8; 8]>,
     rx: Mutex<mpsc::Receiver<XudpInboundPacket>>,
     out_tx: mpsc::Sender<MuxFrame>,
@@ -58,11 +62,16 @@ impl XudpDatagram {
         rx: mpsc::Receiver<XudpInboundPacket>,
         out_tx: mpsc::Sender<MuxFrame>,
     ) -> Self {
-        Self::with_shared_session_id(Arc::new(AtomicU16::new(session_id)), global_id, rx, out_tx)
+        Self::with_shared_session_id(
+            Arc::new(AtomicU32::new(u32::from(session_id))),
+            global_id,
+            rx,
+            out_tx,
+        )
     }
 
     pub(crate) fn with_shared_session_id(
-        active_session_id: Arc<AtomicU16>,
+        active_session_id: Arc<AtomicU32>,
         global_id: Option<[u8; 8]>,
         rx: mpsc::Receiver<XudpInboundPacket>,
         out_tx: mpsc::Sender<MuxFrame>,
@@ -76,8 +85,13 @@ impl XudpDatagram {
     }
 
     #[inline]
+    pub fn active_session_id(&self) -> Option<u16> {
+        u16::try_from(self.active_session_id.load(Ordering::Acquire)).ok()
+    }
+
+    #[inline]
     pub fn session_id(&self) -> u16 {
-        self.active_session_id.load(Ordering::Acquire)
+        self.active_session_id().unwrap_or(0)
     }
 
     #[inline]
@@ -88,8 +102,10 @@ impl XudpDatagram {
 
 impl Drop for XudpDatagram {
     fn drop(&mut self) {
-        let sid = self.active_session_id.swap(0, Ordering::AcqRel);
-        if sid != 0 {
+        let raw_sid = self
+            .active_session_id
+            .swap(DETACHED_XUDP_SESSION_ID, Ordering::AcqRel);
+        if let Ok(sid) = u16::try_from(raw_sid) {
             super::enqueue_mux_frame_reliable(&self.out_tx, None, MuxFrame::end(sid, false));
         }
     }
@@ -114,15 +130,17 @@ impl AsyncDatagram for XudpDatagram {
                     "XUDP parent Mux.Cool stream closed",
                 ));
             }
-            let sid = self.active_session_id.load(Ordering::Acquire);
-            if sid == 0 {
-                // Substream is momentarily detached while awaiting reconnect with the same GlobalID.
+            let raw_sid = self.active_session_id.load(Ordering::Acquire);
+            let Ok(sid) = u16::try_from(raw_sid) else {
+                // Substream is momentarily detached (`DETACHED_XUDP_SESSION_ID`) while awaiting reconnect.
                 return Ok(payload.len());
-            }
+            };
+            // Per XUDP specification, only client uplink `New` frames carry the 8-byte `GlobalID`;
+            // `Keep` UDP frames (especially server -> client downlink replies) omit `GlobalID`.
             let frame = MuxFrame::keep_udp(
                 sid,
                 target.clone(),
-                self.global_id,
+                None,
                 Bytes::copy_from_slice(payload),
             );
             self.out_tx.send(frame).await.map_err(|_| {
@@ -156,14 +174,14 @@ struct CachedConeSocket {
 
 struct CachedGlobalSession {
     tx: mpsc::Sender<XudpInboundPacket>,
-    active_session_id: Arc<AtomicU16>,
+    active_session_id: Arc<AtomicU32>,
     last_active: Instant,
 }
 
 #[derive(Clone)]
 pub(crate) struct GlobalXudpBinding {
     pub tx: mpsc::Sender<XudpInboundPacket>,
-    pub active_session_id: Arc<AtomicU16>,
+    pub active_session_id: Arc<AtomicU32>,
 }
 
 pub(crate) enum GlobalXudpLease {
@@ -219,7 +237,9 @@ impl XudpGlobalRegistry {
             && now.saturating_duration_since(existing.last_active) <= self.idle_ttl
         {
             existing.last_active = now;
-            existing.active_session_id.store(session_id, Ordering::Release);
+            existing
+                .active_session_id
+                .store(u32::from(session_id), Ordering::Release);
             return GlobalXudpLease::Reused(GlobalXudpBinding {
                 tx: existing.tx.clone(),
                 active_session_id: Arc::clone(&existing.active_session_id),
@@ -227,7 +247,7 @@ impl XudpGlobalRegistry {
         }
 
         let (tx, rx) = mpsc::channel(128);
-        let active_session_id = Arc::new(AtomicU16::new(session_id));
+        let active_session_id = Arc::new(AtomicU32::new(u32::from(session_id)));
         self.sessions.insert(
             global_id,
             CachedGlobalSession {
@@ -294,9 +314,7 @@ impl XudpGlobalRegistry {
     }
 }
 
-/// Reads and validates a single Mux/XUDP frame matching the specification / /:
-/// emits `"invalid mux metadata length {}"` (`@`, `@`) and
-/// `"invalid mux status {}"` (`@`, `@`).
+/// Reads and validates a single Mux/XUDP frame.
 pub async fn read_xudp_frame<R: AsyncRead + Unpin + ?Sized>(
     reader: &mut R,
 ) -> io::Result<Option<MuxFrame>> {
@@ -392,5 +410,33 @@ mod tests {
         ta.write_frame(&frame).await.unwrap();
         let got = tb.read_frame().await.unwrap().unwrap();
         assert_eq!(got, frame);
+    }
+
+    #[tokio::test]
+    async fn test_xudp_session_id_zero_send_without_global_id_and_drop_end_zero() {
+        let (out_tx, mut out_rx) = mpsc::channel::<MuxFrame>(16);
+        let (_in_tx, in_rx) = mpsc::channel::<XudpInboundPacket>(16);
+        let gid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+        let dgram = XudpDatagram::new(0, Some(gid), in_rx, out_tx);
+        assert_eq!(dgram.session_id(), 0);
+        assert_eq!(dgram.active_session_id(), Some(0));
+
+        let dst = TargetAddr::new("1.1.1.1", 53);
+        dgram.send_to(b"vision-xudp-reply", &dst).await.unwrap();
+
+        let keep_frame = out_rx.recv().await.expect("SessionID=0 reply must not be dropped");
+        assert_eq!(keep_frame.session_id, 0);
+        assert_eq!(keep_frame.status, super::super::MuxStatus::Keep);
+        assert_eq!(
+            keep_frame.global_id, None,
+            "downlink Keep UDP frame must omit 8-byte GlobalID"
+        );
+        assert_eq!(&keep_frame.payload[..], b"vision-xudp-reply");
+
+        drop(dgram);
+        let end_frame = out_rx.recv().await.expect("Drop must emit End(0) for SessionID=0");
+        assert_eq!(end_frame.session_id, 0);
+        assert_eq!(end_frame.status, super::super::MuxStatus::End);
     }
 }

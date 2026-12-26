@@ -147,10 +147,11 @@ impl InboundTransportLayer for SsrObfsInbound {
                     stream.write_all(&server_hello).await?;
                     stream.flush().await?;
 
-                    let ticket_stream = SsrTicketStream::new(
+                    let ticket_stream = SsrTicketStream::new_server(
                         stream,
                         trailing,
-                        false,
+                        self.config.master_key.clone(),
+                        session_id,
                         Some(Arc::clone(&self.replay_filter)),
                     );
                     Ok((Box::new(ticket_stream) as BoxStream, meta))

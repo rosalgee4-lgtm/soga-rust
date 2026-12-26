@@ -458,7 +458,7 @@ impl TrafficPattern {
         }
     }
 
-    /// Returns the maximum plaintext bytes that fit in a single data frame without exceeding `u16::MAX` wire length.
+    /// Returns the maximum plaintext bytes that fit in a single TCP data frame without exceeding `u16::MAX` wire length.
     pub fn max_data_fragment(&self) -> usize {
         match low_entropy_params(self.low_entropy_mode as u8) {
             None => MAX_MIERU_PDU,
@@ -467,16 +467,38 @@ impl TrafficPattern {
             }
         }
     }
+
+    /// Returns the maximum plaintext bytes per standalone UDP data segment (`<= 1500` wire MTU):
+    /// `mode * 164 + 492` (`656B`, `820B`, `984B`, `1148B`) for low-entropy modes `1..=4`,
+    /// or `1200B` when low-entropy mode is disabled.
+    pub fn max_udp_data_fragment(&self) -> usize {
+        match self.low_entropy_mode as u8 {
+            m @ 1..=4 => usize::from(m) * 164 + 492,
+            _ => 1200,
+        }
+    }
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => bail!("invalid hex byte 0x{b:02x}"),
+    }
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
         bail!("odd-length hex string");
     }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for i in (0..s.len()).step_by(2) {
-        let byte = u8::from_str_radix(&s[i..i + 2], 16)?;
-        out.push(byte);
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
     }
     Ok(out)
 }
@@ -539,4 +561,62 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_hex_non_ascii_utf8_never_panics() {
+        assert_eq!(decode_hex("").unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            decode_hex("00ffAb12").unwrap(),
+            vec![0x00, 0xff, 0xab, 0x12]
+        );
+        assert!(decode_hex("abc").is_err());
+        assert!(decode_hex("zz").is_err());
+        // Multi-byte UTF-8 strings with even byte length (e.g. 6 bytes for "中文", 4 bytes for "a中")
+        // previously panicked on `&s[i..i + 2]`; must return clean `Err`!
+        assert!(decode_hex("中文").is_err());
+        assert!(decode_hex("a中").is_err());
+        assert!(decode_hex("🦀").is_err());
+
+        // Also test via `TrafficPattern::parse_base64` with field 4 -> subfield 5 (`customHexStrings = "中文"`)
+        // Submessage: tag=(5<<3)|2 = 0x2a, len=6, "中文" (e4 b8 ad e6 96 87) -> 8 bytes
+        // Outer message: tag=(4<<3)|2 = 0x22, len=8, submessage
+        let mut proto = vec![0x22, 0x08, 0x2a, 0x06];
+        proto.extend_from_slice("中文".as_bytes());
+        let b64 = BASE64_STANDARD.encode(&proto);
+        assert!(TrafficPattern::parse_base64(&b64).is_err());
+    }
+
+    #[test]
+    fn test_max_udp_data_fragment_scales_with_low_entropy_mode() {
+        assert_eq!(TrafficPattern::default().max_udp_data_fragment(), 1200);
+        assert_eq!(
+            TrafficPattern::with_low_entropy(LowEntropyMode::Mode1, 0)
+                .unwrap()
+                .max_udp_data_fragment(),
+            656
+        );
+        assert_eq!(
+            TrafficPattern::with_low_entropy(LowEntropyMode::Mode2, 0)
+                .unwrap()
+                .max_udp_data_fragment(),
+            820
+        );
+        assert_eq!(
+            TrafficPattern::with_low_entropy(LowEntropyMode::Mode3, 0)
+                .unwrap()
+                .max_udp_data_fragment(),
+            984
+        );
+        assert_eq!(
+            TrafficPattern::with_low_entropy(LowEntropyMode::Mode4, 0)
+                .unwrap()
+                .max_udp_data_fragment(),
+            1148
+        );
+    }
 }

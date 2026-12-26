@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -18,6 +19,7 @@ use super::{
     emit_vless_padding, generate_fake_ticket_response, new_vless_xor_stream,
 };
 use crate::BoxStream;
+use crate::transport::tls::VisionDirectControl;
 
 struct ServerTicketEntry {
     eph_ss_64: [u8; 64],
@@ -129,7 +131,15 @@ impl VlessEncryptionInbound {
         }
     }
 
-    pub async fn accept(&self, mut stream: BoxStream) -> Result<BoxStream> {
+    pub async fn accept(&self, stream: BoxStream) -> Result<BoxStream> {
+        self.accept_with_direct_control(stream, None).await
+    }
+
+    pub async fn accept_with_direct_control(
+        &self,
+        mut stream: BoxStream,
+        direct_ctrl: Option<Arc<VisionDirectControl>>,
+    ) -> Result<BoxStream> {
         // Wire header starts directly with 16-byte `client_iv` (no mode byte).
         let mut client_iv = [0u8; 16];
         stream.read_exact(&mut client_iv).await?;
@@ -195,8 +205,16 @@ impl VlessEncryptionInbound {
 
         // : 0x20 (32) -> 0-RTT; >= 0x4D0 (1232) -> 1-RTT; otherwise error.
         if next_len == 0x20 {
-            self.accept_0rtt(stream, client_iv, nfs_key, cipher_kind, early_aead, early_nonce)
-                .await
+            self.accept_0rtt(
+                stream,
+                client_iv,
+                nfs_key,
+                cipher_kind,
+                early_aead,
+                early_nonce,
+                direct_ctrl,
+            )
+            .await
         } else if next_len >= 0x4D0 {
             self.accept_1rtt(
                 stream,
@@ -206,6 +224,7 @@ impl VlessEncryptionInbound {
                 early_aead,
                 early_nonce,
                 usize::from(next_len),
+                direct_ctrl,
             )
             .await
         } else {
@@ -223,6 +242,7 @@ impl VlessEncryptionInbound {
         early_aead: soga_crypto::aead::AeadCipher,
         mut early_nonce: [u8; 12],
         enc_eph_len: usize,
+        direct_ctrl: Option<Arc<VisionDirectControl>>,
     ) -> Result<BoxStream> {
         // : decrypt client ephemeral hybrid public key (1216B) with `early_aead` (nonce=2).
         let mut enc_eph = vec![0u8; enc_eph_len];
@@ -287,20 +307,24 @@ impl VlessEncryptionInbound {
         let s2c_hdr_xor = derive_vless_hdr_xor(&joint_96, &ticket_16, self.config.xor_mode)?;
         let c2s_hdr_xor = derive_vless_hdr_xor(&joint_96, &client_iv, self.config.xor_mode)?;
 
-        Ok(Box::new(VlessEncryptedStream::new(
-            stream,
-            c2s_aead,
-            c2s_nonce,
-            c2s_hdr_xor,
-            s2c_aead,
-            s2c_nonce,
-            s2c_hdr_xor,
-            BytesMut::new(),
-            BytesMut::new(),
-            None,
-        )))
+        Ok(Box::new(
+            VlessEncryptedStream::new(
+                stream,
+                c2s_aead,
+                c2s_nonce,
+                c2s_hdr_xor,
+                s2c_aead,
+                s2c_nonce,
+                s2c_hdr_xor,
+                BytesMut::new(),
+                BytesMut::new(),
+                None,
+            )
+            .with_direct_control(direct_ctrl),
+        ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn accept_0rtt(
         &self,
         mut stream: BoxStream,
@@ -309,6 +333,7 @@ impl VlessEncryptionInbound {
         cipher_kind: AeadCipherKind,
         early_aead: soga_crypto::aead::AeadCipher,
         mut early_nonce: [u8; 12],
+        direct_ctrl: Option<Arc<VisionDirectControl>>,
     ) -> Result<BoxStream> {
         // `..`: read 32B `ticket_ct_32`, preserve raw ciphertext as C2S context & replay token.
         let mut ticket_ct_32 = [0u8; 32];
@@ -349,18 +374,21 @@ impl VlessEncryptionInbound {
         let mut prefix = BytesMut::with_capacity(16);
         prefix.extend_from_slice(&server_iv);
 
-        Ok(Box::new(VlessEncryptedStream::new(
-            stream,
-            c2s_aead,
-            [0u8; 12],
-            c2s_hdr_xor,
-            s2c_aead,
-            [0u8; 12],
-            s2c_hdr_xor,
-            BytesMut::new(),
-            prefix,
-            None,
-        )))
+        Ok(Box::new(
+            VlessEncryptedStream::new(
+                stream,
+                c2s_aead,
+                [0u8; 12],
+                c2s_hdr_xor,
+                s2c_aead,
+                [0u8; 12],
+                s2c_hdr_xor,
+                BytesMut::new(),
+                prefix,
+                None,
+            )
+            .with_direct_control(direct_ctrl),
+        ))
     }
 }
 

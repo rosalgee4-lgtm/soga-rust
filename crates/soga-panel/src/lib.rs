@@ -453,7 +453,7 @@ pub(crate) mod serde_util {
     use serde::{Deserialize, Deserializer};
     use serde_json::Value;
     use soga_config::ServerType;
-    use soga_proxy::{ProxyUser, XhttpExtra};
+    use soga_proxy::{ProxyUser, RangeParam, XhttpExtra};
     use tracing::warn;
 
     use crate::{
@@ -638,6 +638,32 @@ pub(crate) mod serde_util {
                 }
                 Ok(out)
             }
+            Value::Object(map) => {
+                let mut entries: Vec<(Option<u64>, String, Value)> = map
+                    .into_iter()
+                    .map(|(k, val)| (k.trim().parse::<u64>().ok(), k, val))
+                    .collect();
+                entries.sort_by(|a, b| match (a.0, b.0) {
+                    (Some(ia), Some(ib)) => ia.cmp(&ib),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.1.cmp(&b.1),
+                });
+                let mut out = Vec::with_capacity(entries.len());
+                for (_, _, item) in entries {
+                    match item {
+                        Value::String(s) => {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                out.push(t.to_owned());
+                            }
+                        }
+                        Value::Number(n) => out.push(n.to_string()),
+                        _ => {}
+                    }
+                }
+                Ok(out)
+            }
             Value::String(s) => Ok(s
                 .lines()
                 .flat_map(|line| line.split(','))
@@ -661,6 +687,32 @@ pub(crate) mod serde_util {
             Value::Array(arr) => {
                 let mut out = Vec::with_capacity(arr.len());
                 for item in arr {
+                    match item {
+                        Value::String(s) => {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                out.push(t.to_owned());
+                            }
+                        }
+                        Value::Number(n) => out.push(n.to_string()),
+                        _ => {}
+                    }
+                }
+                Ok(out)
+            }
+            Value::Object(map) => {
+                let mut entries: Vec<(Option<u64>, String, Value)> = map
+                    .into_iter()
+                    .map(|(k, val)| (k.trim().parse::<u64>().ok(), k, val))
+                    .collect();
+                entries.sort_by(|a, b| match (a.0, b.0) {
+                    (Some(ia), Some(ib)) => ia.cmp(&ib),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.1.cmp(&b.1),
+                });
+                let mut out = Vec::with_capacity(entries.len());
+                for (_, _, item) in entries {
                     match item {
                         Value::String(s) => {
                             let t = s.trim();
@@ -773,8 +825,8 @@ pub(crate) mod serde_util {
                         out.insert(key, val_str);
                     }
                 } else {
-                    for line in trimmed.lines() {
-                        if let Some((k, val)) = line.split_once('=')
+                    for entry in trimmed.lines().flat_map(|line| line.split(',')) {
+                        if let Some((k, val)) = entry.split_once('=')
                             && !k.trim().is_empty()
                         {
                             out.insert(k.trim().to_owned(), val.trim().to_owned());
@@ -804,7 +856,31 @@ pub(crate) mod serde_util {
         }
     }
 
-    /// Parse SIP003 Shadowsocks `plugin` + `plugin_opts` (`obfs=http;obfs-host=...;obfs-path=...`).
+    fn extract_obfs_from_map(
+        map: &serde_json::Map<String, Value>,
+    ) -> (SimpleObfsMode, String, String) {
+        let pick = |keys: &[&str]| -> String {
+            for key in keys {
+                if let Some(val) = map.get(*key) {
+                    match val {
+                        Value::String(s) if !s.trim().is_empty() => {
+                            return s.trim().to_owned();
+                        }
+                        Value::Number(n) => return n.to_string(),
+                        _ => {}
+                    }
+                }
+            }
+            String::new()
+        };
+        let mode_raw = pick(&["mode", "obfs"]);
+        let host = pick(&["host", "obfs-host", "obfs_host"]);
+        let path = pick(&["path", "obfs-path", "obfs_path", "obfs-uri"]);
+        (parse_ss_simple_obfs(&mode_raw), host, path)
+    }
+
+    /// Parse SIP003 Shadowsocks `plugin` + `plugin_opts` (`obfs=http;obfs-host=...;obfs-path=...`,
+    /// `mode=http;host=...;path=...`, or a JSON-encoded object string).
     pub fn parse_sip003_obfs(
         plugin: &str,
         plugin_opts: &str,
@@ -820,20 +896,27 @@ pub(crate) mod serde_util {
             bail!("unsupported ss plugin '{}'", plugin.trim());
         }
 
+        let trimmed_opts = plugin_opts.trim();
+        if trimmed_opts.starts_with('{')
+            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed_opts)
+        {
+            return Ok(extract_obfs_from_map(&map));
+        }
+
         let mut mode = SimpleObfsMode::None;
         let mut host = String::new();
         let mut path = String::new();
 
-        for part in plugin_opts.split(';') {
+        for part in trimmed_opts.split(';') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if let Some((k, v)) = trimmed.split_once('=') {
                 match k.trim().to_ascii_lowercase().as_str() {
-                    "obfs" => mode = parse_ss_simple_obfs(v),
-                    "obfs-host" | "host" => host = v.trim().to_owned(),
-                    "obfs-path" | "obfs-uri" | "path" => path = v.trim().to_owned(),
+                    "obfs" | "mode" => mode = parse_ss_simple_obfs(v),
+                    "obfs-host" | "obfs_host" | "host" => host = v.trim().to_owned(),
+                    "obfs-path" | "obfs_path" | "obfs-uri" | "path" => path = v.trim().to_owned(),
                     _ => {}
                 }
             } else if matches!(trimmed, "http" | "tls") {
@@ -842,6 +925,28 @@ pub(crate) mod serde_util {
         }
 
         Ok((mode, host, path))
+    }
+
+    /// Parse Shadowsocks `plugin` + polymorphic `plugin_opts` (`Value::String` or `Value::Object`).
+    pub fn parse_sip003_obfs_value(
+        plugin: &str,
+        plugin_opts: Option<&Value>,
+    ) -> Result<(SimpleObfsMode, String, String)> {
+        let p = plugin.trim().to_ascii_lowercase();
+        if p.is_empty() || p == "none" {
+            return Ok((SimpleObfsMode::None, String::new(), String::new()));
+        }
+        if !matches!(
+            p.as_str(),
+            "obfs" | "obfs-local" | "simple-obfs" | "simple_obfs"
+        ) {
+            bail!("unsupported ss plugin '{}'", plugin.trim());
+        }
+        match plugin_opts {
+            Some(Value::String(s)) => parse_sip003_obfs(plugin, s),
+            Some(Value::Object(map)) => Ok(extract_obfs_from_map(map)),
+            _ => Ok((SimpleObfsMode::None, String::new(), String::new())),
+        }
     }
 
     /// Case-insensitive Mieru transport parser ().
@@ -853,64 +958,212 @@ pub(crate) mod serde_util {
         }
     }
 
-    fn sanitize_xhttp_extra_map(map: &mut serde_json::Map<String, Value>) {
-        if let Some(v) = map.remove("noSSEHeader") {
-            map.entry("noSseHeader").or_insert(v);
-        }
-        if let Some(headers_val) = map.get_mut("headers") {
-            match headers_val {
-                Value::Object(hmap) => {
-                    let mut cleaned = serde_json::Map::with_capacity(hmap.len());
-                    for (k, val) in std::mem::take(hmap) {
-                        match val {
-                            Value::String(s) => {
-                                cleaned.insert(k, Value::String(s));
-                            }
-                            Value::Number(n) => {
-                                cleaned.insert(k, Value::String(n.to_string()));
-                            }
-                            Value::Bool(b) => {
-                                cleaned.insert(k, Value::String(b.to_string()));
-                            }
-                            _ => {}
-                        }
-                    }
-                    *headers_val = Value::Object(cleaned);
-                }
-                // PHP `json_encode([])` serializes an empty associative array as `[]`;
-                // coerce non-object `headers` to `{}` so sibling `extra` fields are preserved.
-                _ => {
-                    *headers_val = Value::Object(serde_json::Map::new());
-                }
+    fn xhttp_pick_headers(map: &serde_json::Map<String, Value>) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if let Some(Value::Object(hmap)) = map.get("headers") {
+            for (k, val) in hmap {
+                let val_str = match val {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => continue,
+                };
+                out.insert(k.clone(), val_str);
             }
         }
-        for dl_key in ["downloadSettings", "download_settings"] {
-            if let Some(Value::Object(dl_map)) = map.get_mut(dl_key) {
-                sanitize_xhttp_extra_map(dl_map);
-                for xh_key in ["xhttpSettings", "xhttp_settings", "splithttpSettings"] {
-                    if let Some(Value::Object(xh_map)) = dl_map.get_mut(xh_key)
-                        && let Some(Value::Object(inner_extra)) = xh_map.get_mut("extra")
-                    {
-                        sanitize_xhttp_extra_map(inner_extra);
-                    }
-                }
-            }
-        }
+        out
     }
 
-    /// Parse `xhttp_settings.extra` when present as a JSON Object,
-    /// normalizing Xray uppercase-acronym keys (such as `"noSSEHeader"` -> `"noSseHeader"`)
-    /// and PHP empty-array `"headers": []`.
+    fn xhttp_pick_range(
+        map: &serde_json::Map<String, Value>,
+        keys: &[&str],
+    ) -> Option<RangeParam> {
+        for key in keys {
+            let Some(val) = map.get(*key) else {
+                continue;
+            };
+            match val {
+                Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        return Some(RangeParam::fixed(u));
+                    }
+                    if let Some(i) = n.as_i64()
+                        && i >= 0
+                    {
+                        return Some(RangeParam::fixed(i as u64));
+                    }
+                }
+                Value::String(s) => {
+                    if let Ok(rp) = RangeParam::parse_str(s) {
+                        return Some(rp);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn xhttp_pick_bool(map: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+        for key in keys {
+            let Some(val) = map.get(*key) else {
+                continue;
+            };
+            match val {
+                Value::Bool(b) => return *b,
+                Value::Number(n) => {
+                    if let Some(f) = n.as_f64() {
+                        return f != 0.0;
+                    }
+                }
+                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => return true,
+                    "0" | "false" | "no" | "off" => return false,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn xhttp_pick_i64(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<i64> {
+        for key in keys {
+            let Some(val) = map.get(*key) else {
+                continue;
+            };
+            match val {
+                Value::Number(n) => {
+                    if let Some(v) = n.as_i64() {
+                        return Some(v);
+                    }
+                }
+                Value::String(s) => {
+                    if let Ok(v) = s.trim().parse::<i64>() {
+                        return Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn xhttp_pick_i32(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<i32> {
+        for key in keys {
+            let Some(val) = map.get(*key) else {
+                continue;
+            };
+            match val {
+                Value::Number(n) => {
+                    if let Some(v) = n.as_i64().and_then(|x| i32::try_from(x).ok()) {
+                        return Some(v);
+                    }
+                }
+                Value::String(s) => {
+                    if let Ok(v) = s.trim().parse::<i32>() {
+                        return Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn xhttp_pick_string(map: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
+        for key in keys {
+            if let Some(Value::String(s)) = map.get(*key)
+                && !s.is_empty()
+            {
+                return s.clone();
+            }
+        }
+        String::new()
+    }
+
+    /// Parse `xhttp_settings.extra` field-by-field with fault tolerance so a single invalid field
+    /// only falls back to that field's default without discarding sibling fields.
     pub fn parse_xhttp_extra_value(extra_val: Option<&Value>) -> Result<XhttpExtra> {
-        let Some(Value::Object(map)) = extra_val else {
-            return Ok(XhttpExtra::default());
+        let parsed_from_str;
+        let map = match extra_val {
+            Some(Value::Object(m)) => m,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.starts_with('{') {
+                    return Ok(XhttpExtra::default());
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(Value::Object(m)) => {
+                        parsed_from_str = m;
+                        &parsed_from_str
+                    }
+                    _ => return Ok(XhttpExtra::default()),
+                }
+            }
+            _ => return Ok(XhttpExtra::default()),
         };
         if map.is_empty() {
             return Ok(XhttpExtra::default());
         }
-        let mut normalized = map.clone();
-        sanitize_xhttp_extra_map(&mut normalized);
-        Ok(serde_json::from_value(Value::Object(normalized)).unwrap_or_default())
+
+        Ok(XhttpExtra {
+            headers: xhttp_pick_headers(map),
+            x_padding_bytes: xhttp_pick_range(map, &["xPaddingBytes", "x_padding_bytes"]),
+            no_sse_header: xhttp_pick_bool(map, &["noSseHeader", "noSSEHeader", "no_sse_header"]),
+            sc_max_each_post_bytes: xhttp_pick_range(
+                map,
+                &["scMaxEachPostBytes", "sc_max_each_post_bytes"],
+            ),
+            sc_max_buffered_posts: xhttp_pick_i64(
+                map,
+                &["scMaxBufferedPosts", "sc_max_buffered_posts"],
+            ),
+            sc_stream_up_server_secs: xhttp_pick_range(
+                map,
+                &["scStreamUpServerSecs", "sc_stream_up_server_secs"],
+            ),
+            x_padding_obfs_mode: xhttp_pick_bool(
+                map,
+                &["xPaddingObfsMode", "x_padding_obfs_mode"],
+            ),
+            x_padding_key: xhttp_pick_string(map, &["xPaddingKey", "x_padding_key"]),
+            x_padding_header: xhttp_pick_string(map, &["xPaddingHeader", "x_padding_header"]),
+            x_padding_placement: xhttp_pick_string(
+                map,
+                &["xPaddingPlacement", "x_padding_placement"],
+            ),
+            x_padding_method: xhttp_pick_string(map, &["xPaddingMethod", "x_padding_method"]),
+            uplink_http_method: xhttp_pick_string(
+                map,
+                &["uplinkHttpMethod", "uplinkHTTPMethod", "uplink_http_method"],
+            ),
+            session_placement: xhttp_pick_string(
+                map,
+                &[
+                    "sessionPlacement",
+                    "sessionIDPlacement",
+                    "sessionIdPlacement",
+                    "session_placement",
+                ],
+            ),
+            session_key: xhttp_pick_string(
+                map,
+                &["sessionKey", "sessionIDKey", "sessionIdKey", "session_key"],
+            ),
+            seq_placement: xhttp_pick_string(map, &["seqPlacement", "seq_placement"]),
+            seq_key: xhttp_pick_string(map, &["seqKey", "seq_key"]),
+            uplink_data_placement: xhttp_pick_string(
+                map,
+                &["uplinkDataPlacement", "uplink_data_placement"],
+            ),
+            uplink_data_key: xhttp_pick_string(map, &["uplinkDataKey", "uplink_data_key"]),
+            uplink_chunk_size: xhttp_pick_range(map, &["uplinkChunkSize", "uplink_chunk_size"]),
+            server_max_header_bytes: xhttp_pick_i32(
+                map,
+                &["serverMaxHeaderBytes", "server_max_header_bytes"],
+            ),
+        })
     }
 
     /// Assemble VLESS post-quantum `mlkem768x25519plus.{mode}.{ticket}.{padding}.{private_key}`
@@ -2337,8 +2590,7 @@ mod tests {
         assert_eq!(ssr_data.node.port, 18389);
         assert_eq!(ssr_data.node.method, "aes-256-cfb");
         assert!(ssr_data.node.host.ends_with("2.cdn.test"));
-        assert_eq!(ssr_data.node.server_names.len(), 1);
-        assert!(ssr_data.node.server_names[0].ends_with("10.cdn.test"));
+        assert!(ssr_data.node.server_names.is_empty());
         assert_eq!(ssr_data.users.len(), 1);
         assert_eq!(ssr_data.users[0].id, 10);
 
@@ -3745,5 +3997,552 @@ mod tests {
             whm_rules,
             vec!["spam.org", "regexp:(?i)torrent", "domain:ads.org"]
         );
+    }
+
+    #[test]
+    fn test_ppanel_ss2022_server_key_ssr_type_conflict_online_flatten_and_plugin_opts() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        // 1. `#7`: PPanel plaintext `server_key` on `2022-blake3-*` encoded to Base64 of `key_len` bytes
+        let pp_ss128 = crate::ppanel::user::parse_v2_server_config(
+            ServerType::Ss,
+            "shadowsocks",
+            false,
+            br#"{
+                "code": 200,
+                "data": {
+                    "protocols": [
+                        {
+                            "type": "shadowsocks",
+                            "enable": true,
+                            "port": 8388,
+                            "cipher": "2022-blake3-aes-128-gcm",
+                            "server_key": "b831381d-6324-4d53-ad4f-8cda48b30811"
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .expect("ppanel ss2022-128 plaintext server_key");
+        assert_eq!(pp_ss128.0.password, STANDARD.encode(b"b831381d-6324-4d"));
+        assert_eq!(
+            soga_proxy::protocol::shadowsocks::decode_ss2022_psk(&pp_ss128.0.password, 16)
+                .expect("decode_ss2022_psk 16B"),
+            b"b831381d-6324-4d"
+        );
+
+        let pp_ss256 = crate::ppanel::user::parse_v2_server_config(
+            ServerType::Ss,
+            "shadowsocks",
+            false,
+            br#"{
+                "code": 200,
+                "data": {
+                    "protocols": [
+                        {
+                            "type": "shadowsocks",
+                            "enable": true,
+                            "port": 8389,
+                            "cipher": "2022-blake3-aes-256-gcm",
+                            "server_key": "b831381d-6324-4d53-ad4f-8cda48b30811"
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .expect("ppanel ss2022-256 plaintext server_key");
+        assert_eq!(
+            pp_ss256.0.password,
+            STANDARD.encode(b"b831381d-6324-4d53-ad4f-8cda48b3")
+        );
+        assert_eq!(
+            soga_proxy::protocol::shadowsocks::decode_ss2022_psk(&pp_ss256.0.password, 32)
+                .expect("decode_ss2022_psk 32B"),
+            b"b831381d-6324-4d53-ad4f-8cda48b3"
+        );
+
+        // Already-valid Base64 `server_key` is preserved verbatim
+        let valid_b64_16 = STANDARD.encode([0x42u8; 16]);
+        let pp_b64_kept =
+            crate::ppanel::user::normalize_ppanel_ss_server_key("2022-blake3-aes-128-gcm", &valid_b64_16);
+        assert_eq!(pp_b64_kept, valid_b64_16);
+
+        // 2. `#9` & `#123`: PPanel SSR `type` + `protocol` coexistence at index 0 MUST NOT error
+        //    nor block subsequent VLESS / Hysteria2 (`obfs-password` alias) / SS protocols!
+        let multi_proto_json = br#"{
+            "code": 200,
+            "data": {
+                "dns": [
+                    {
+                        "proto": "https",
+                        "address": "1.1.1.1/dns-query",
+                        "domains": { "0": "suffix:alpha.test", "2": "suffix:beta.test", "10": "suffix:gamma.test" }
+                    }
+                ],
+                "protocols": [
+                    {
+                        "type": "shadowsocksr",
+                        "enable": true,
+                        "port": 18388,
+                        "cipher": "aes-256-cfb",
+                        "protocol": "auth_aes128_md5",
+                        "obfs": "tls1.2_ticket_auth",
+                        "server_key": "ssr_shared_pw"
+                    },
+                    {
+                        "type": "unknown_future_proto",
+                        "enable": ["malformed_non_matching_entry_ignored"]
+                    },
+                    {
+                        "type": "hysteria2",
+                        "enable": true,
+                        "port": 2443,
+                        "security": "tls",
+                        "sni": "hy2.example.com",
+                        "obfs": "salamander",
+                        "obfs-password": "hy2-salamander-secret",
+                        "up_mbps": 100,
+                        "down_mbps": 200
+                    },
+                    {
+                        "type": "vless",
+                        "enable": true,
+                        "port": 443,
+                        "transport": "tcp",
+                        "security": "none"
+                    }
+                ]
+            }
+        }"#;
+
+        let (ssr_node, _, _, _) = crate::ppanel::user::parse_v2_server_config(
+            ServerType::Ssr,
+            "shadowsocksr",
+            false,
+            multi_proto_json,
+        )
+        .expect("ppanel ssr with coexisting type and protocol");
+        assert_eq!(ssr_node.port, 18388);
+        assert_eq!(ssr_node.method, "aes-256-cfb");
+        assert_eq!(ssr_node.protocol, "auth_aes128_md5");
+        assert_eq!(ssr_node.obfs, "tls1.2_ticket_auth");
+        assert_eq!(
+            ssr_node.dns_routes[0].domains,
+            vec!["domain:alpha.test", "domain:beta.test", "domain:gamma.test"]
+        );
+
+        let (hy2_node, _, _, _) = crate::ppanel::user::parse_v2_server_config(
+            ServerType::Hysteria,
+            "hysteria2",
+            false,
+            multi_proto_json,
+        )
+        .expect("ppanel hysteria2 after ssr entry");
+        assert_eq!(hy2_node.obfs, "salamander");
+        assert_eq!(hy2_node.obfs_password, "hy2-salamander-secret");
+
+        let (vless_node, _, _, _) = crate::ppanel::user::parse_v2_server_config(
+            ServerType::Vless,
+            "vless",
+            false,
+            multi_proto_json,
+        )
+        .expect("ppanel vless after ssr entry");
+        assert_eq!(vless_node.port, 443);
+
+        // 3. `#68`: `/v1/server/online` flattens `(uid, ip)` into single-string `"ip"` entries
+        let online_records = [AliveIpRecord {
+            user_id: 1001,
+            ips: vec!["1.2.3.4".into(), "5.6.7.8".into()],
+        }];
+        let online_payload = crate::ppanel::user::build_ppanel_online_payload(&online_records);
+        assert_eq!(
+            serde_json::to_string(&online_payload).unwrap(),
+            r#"{"users":[{"uid":1001,"ip":"1.2.3.4"},{"uid":1001,"ip":"5.6.7.8"}]}"#
+        );
+
+        // 4. `#123`: `plugin_opts` JSON object, SIP003 `mode=http;host=...`, and `plugin="none"` fallback
+        let (ss_obj_opts, _, _, _) = crate::ppanel::user::parse_v2_server_config(
+            ServerType::Ss,
+            "shadowsocks",
+            false,
+            br#"{
+                "code": 200,
+                "data": {
+                    "type": "shadowsocks",
+                    "enable": true,
+                    "port": 8388,
+                    "cipher": "aes-256-gcm",
+                    "plugin": "simple-obfs",
+                    "plugin_opts": { "mode": "http", "host": "obj.example.com", "path": "/obj" }
+                }
+            }"#,
+        )
+        .expect("ppanel plugin_opts json object");
+        assert_eq!(ss_obj_opts.ss_simple_obfs, SimpleObfsMode::Http);
+        assert_eq!(ss_obj_opts.host, "obj.example.com");
+        assert_eq!(ss_obj_opts.path, "/obj");
+
+        let (ss_str_opts, _, _, _) = crate::ppanel::user::parse_v2_server_config(
+            ServerType::Ss,
+            "shadowsocks",
+            false,
+            br#"{
+                "code": 200,
+                "data": {
+                    "type": "shadowsocks",
+                    "enable": true,
+                    "port": 8388,
+                    "cipher": "aes-256-gcm",
+                    "plugin": "obfs-local",
+                    "plugin_opts": "mode=tls;host=sip.example.com"
+                }
+            }"#,
+        )
+        .expect("ppanel plugin_opts mode=... string");
+        assert_eq!(ss_str_opts.ss_simple_obfs, SimpleObfsMode::Tls);
+        assert_eq!(ss_str_opts.host, "sip.example.com");
+
+        let (ss_none_fallback, _, _, _) = crate::ppanel::user::parse_v2_server_config(
+            ServerType::Ss,
+            "shadowsocks",
+            false,
+            br#"{
+                "code": 200,
+                "data": {
+                    "type": "shadowsocks",
+                    "enable": true,
+                    "port": 8388,
+                    "cipher": "aes-256-gcm",
+                    "plugin": "None",
+                    "obfs": "http",
+                    "obfs_host": "fallback.example.com",
+                    "obfs_path": "/fb"
+                }
+            }"#,
+        )
+        .expect("ppanel plugin=none fallback to obfs");
+        assert_eq!(ss_none_fallback.ss_simple_obfs, SimpleObfsMode::Http);
+        assert_eq!(ss_none_fallback.host, "fallback.example.com");
+        assert_eq!(ss_none_fallback.path, "/fb");
+    }
+
+    #[test]
+    fn test_sspanel_coexisting_custom_config_vmess_segments_zero_rate_and_uuid_v3_pipe() {
+        use md5::{Digest, Md5};
+
+        use crate::sspanel::db::{sql_batch_update_user_traffic, sql_insert_user_traffic_log};
+        use crate::sspanel::node::parse_sspanel_node;
+        use crate::sspanel::user::derive_sspanel_uuid_v3;
+        use crate::whmcs::db::{build_whmcs_db_node_config, sql_batch_update_whmcs_traffic};
+
+        // 1. `#8`: Coexisting synonymous keys in official SSPanel `custom_config` templates
+        let coexisting_cc = serde_json::json!({
+            "offset_port_node": "18443",
+            "offset_port_user": "443",
+            "v2_port": "9443",
+            "host": "ws.cdn.example.com",
+            "sni": "sni.tls.example.com",
+            "v2_host": "legacy.example.com",
+            "obfs_host": "obfs.example.com",
+            "path": "/ws-main",
+            "v2_path": "/ws-legacy",
+            "obfs_path": "/obfs",
+            "servicename": "grpc-main",
+            "service_name": "grpc-alt",
+            "method": "2022-blake3-aes-128-gcm",
+            "cipher": "aes-256-gcm",
+            "encryption": "aes-128-gcm",
+            "server_key": "MAIN_SERVER_KEY",
+            "password": "ALT_PASSWORD",
+            "network": "ws",
+            "security": "tls"
+        });
+        let vm_cc = parse_sspanel_node(
+            ServerType::Vmess,
+            "node.example.com",
+            Some(&coexisting_cc),
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("coexisting custom_config vmess");
+        assert_eq!(vm_cc.port, 18443);
+        assert_eq!(vm_cc.transport, TransportKind::Ws);
+        assert_eq!(vm_cc.tls_mode, TlsMode::Tls);
+        assert_eq!(vm_cc.host, "ws.cdn.example.com");
+        assert_eq!(vm_cc.path, "/ws-main");
+        assert_eq!(vm_cc.server_names, vec!["sni.tls.example.com"]);
+
+        let ss_cc = parse_sspanel_node(
+            ServerType::Ss,
+            "node.example.com",
+            Some(&coexisting_cc),
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("coexisting custom_config ss");
+        assert_eq!(ss_cc.port, 18443);
+        assert_eq!(ss_cc.cipher, "2022-blake3-aes-128-gcm");
+        assert_eq!(ss_cc.password, "MAIN_SERVER_KEY");
+
+        // Empty `offset_port_node` falls back to `offset_port_user` without duplicate field error
+        let empty_node_port_cc = serde_json::json!({
+            "offset_port_node": "",
+            "offset_port_user": "20443",
+            "host": "",
+            "sni": "fallback-sni.example.com"
+        });
+        let tr_cc = parse_sspanel_node(
+            ServerType::Trojan,
+            "trojan.example.com",
+            Some(&empty_node_port_cc),
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("empty offset_port_node fallback");
+        assert_eq!(tr_cc.port, 20443);
+        assert_eq!(tr_cc.server_names, vec!["fallback-sni.example.com"]);
+
+        // 2. `#67`: SSPanel VMess `server` segment order auto-detection (`;ws;tls`, 4-seg `;ws`, `;http`, `;grpc;tls`)
+        let vm_ws_tls = parse_sspanel_node(
+            ServerType::Vmess,
+            "hk.example.com;443;0;ws;tls;path=/v2|host=cdn.hk.example.com",
+            None,
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("vmess 6-seg ;ws;tls;opts");
+        assert_eq!(vm_ws_tls.transport, TransportKind::Ws);
+        assert_eq!(vm_ws_tls.tls_mode, TlsMode::Tls);
+        assert_eq!(vm_ws_tls.path, "/v2");
+        assert_eq!(vm_ws_tls.host, "cdn.hk.example.com");
+
+        let vm_5seg = parse_sspanel_node(
+            ServerType::Vmess,
+            "hk.example.com;443;0;ws;tls",
+            None,
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("vmess 5-seg ;ws;tls");
+        assert_eq!(vm_5seg.transport, TransportKind::Ws);
+        assert_eq!(vm_5seg.tls_mode, TlsMode::Tls);
+
+        let vm_4seg = parse_sspanel_node(
+            ServerType::Vmess,
+            "hk.example.com;80;0;ws",
+            None,
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("vmess 4-seg ;ws");
+        assert_eq!(vm_4seg.transport, TransportKind::Ws);
+        assert_eq!(vm_4seg.tls_mode, TlsMode::None);
+
+        let vm_http = parse_sspanel_node(
+            ServerType::Vmess,
+            "hk.example.com;8080;0;http",
+            None,
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("vmess 4-seg ;http");
+        assert_eq!(vm_http.transport, TransportKind::Http);
+        assert_eq!(vm_http.tls_mode, TlsMode::None);
+
+        let vm_grpc_tls = parse_sspanel_node(
+            ServerType::Vmess,
+            "hk.example.com;443;0;grpc;tls;servicename=gun",
+            None,
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("vmess ;grpc;tls");
+        assert_eq!(vm_grpc_tls.transport, TransportKind::Grpc);
+        assert_eq!(vm_grpc_tls.tls_mode, TlsMode::Tls);
+        assert_eq!(vm_grpc_tls.service_name, "gun");
+
+        // 3. `#62`: Explicit `0.0` traffic rate preserved as free (`0`), while SQL `NULL` / `< 0` / `NaN` -> `1.0`
+        let sample_traffic = vec![TrafficRecord {
+            user_id: 1001,
+            up: 1000,
+            down: 2000,
+        }];
+        assert_eq!(
+            sql_batch_update_user_traffic(&sample_traffic, 0.0, 1700000100).unwrap(),
+            "update user set u = case id when 1001 then u + 0 end, d = case id when 1001 then d + 0 end, t = 1700000100 where id in (1001)"
+        );
+        assert_eq!(
+            sql_insert_user_traffic_log(42, &sample_traffic, 0.0, 1700000100).unwrap(),
+            "insert into user_traffic_log(user_id, u, d, node_id, rate, traffic, log_time) values (1001,1000,2000,42,0,'0.00B',1700000100)"
+        );
+        assert_eq!(
+            sql_batch_update_user_traffic(&sample_traffic, -1.0, 1700000100).unwrap(),
+            "update user set u = case id when 1001 then u + 1000 end, d = case id when 1001 then d + 2000 end, t = 1700000100 where id in (1001)"
+        );
+        assert_eq!(
+            sql_batch_update_user_traffic(&sample_traffic, f64::NAN, 1700000100).unwrap(),
+            "update user set u = case id when 1001 then u + 1000 end, d = case id when 1001 then d + 2000 end, t = 1700000100 where id in (1001)"
+        );
+        assert_eq!(
+            crate::db::mysql_value_to_opt_f64(&mysql_async::Value::NULL).unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::db::mysql_value_to_opt_f64(&mysql_async::Value::Double(0.0)).unwrap(),
+            Some(0.0)
+        );
+        assert_eq!(
+            sql_batch_update_whmcs_traffic(ServerType::Vmess, &sample_traffic, 0.0, 1700000200)
+                .unwrap()
+                .unwrap(),
+            "update user set u = case id when 1001 then u + 0 end, d = case id when 1001 then d + 0 end, t = 1700000200 where id in (1001)"
+        );
+        let free_whmcs = make_conf("whmcs_port=443\nwhmcs_rate=0");
+        assert_eq!(
+            build_whmcs_db_node_config(&free_whmcs.whmcs, ServerType::Trojan)
+                .unwrap()
+                .traffic_rate,
+            0.0
+        );
+        let neg_whmcs = make_conf("whmcs_port=443\nwhmcs_rate=-2");
+        assert_eq!(
+            build_whmcs_db_node_config(&neg_whmcs.whmcs, ServerType::Trojan)
+                .unwrap()
+                .traffic_rate,
+            1.0
+        );
+
+        // 4. `#69`: `derive_sspanel_uuid_v3` uses `"{user_id}|{passwd}"` pipe delimiter
+        let dns_ns: [u8; 16] = [
+            0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4,
+            0x30, 0xc8,
+        ];
+        let mut pipe_md5 = Md5::new();
+        pipe_md5.update(dns_ns);
+        pipe_md5.update(b"10|legacy_password");
+        let mut expected_bytes: [u8; 16] = pipe_md5.finalize().into();
+        expected_bytes[6] = (expected_bytes[6] & 0x0f) | 0x30;
+        expected_bytes[8] = (expected_bytes[8] & 0x3f) | 0x80;
+        let expected_uuid = uuid::Uuid::from_bytes(expected_bytes).hyphenated().to_string();
+
+        let mut dash_md5 = Md5::new();
+        dash_md5.update(dns_ns);
+        dash_md5.update(b"10-legacy_password");
+        let mut old_dash_bytes: [u8; 16] = dash_md5.finalize().into();
+        old_dash_bytes[6] = (old_dash_bytes[6] & 0x0f) | 0x30;
+        old_dash_bytes[8] = (old_dash_bytes[8] & 0x3f) | 0x80;
+        let old_dash_uuid = uuid::Uuid::from_bytes(old_dash_bytes).hyphenated().to_string();
+
+        let got_uuid = derive_sspanel_uuid_v3(10, "legacy_password");
+        assert_eq!(got_uuid, expected_uuid);
+        assert_ne!(got_uuid, old_dash_uuid);
+    }
+
+    #[test]
+    fn test_xiaov2board_v2node_cert_compat_comma_dns_env_and_fault_tolerant_xhttp_extra() {
+        // 1. `#71`: `xiaov2board` `v2node` `"provider"` alias + comma-separated `dns_env`
+        let xiao_dns = crate::xiaov2board::user::parse_config_and_users(
+            ServerType::Vless,
+            true,
+            br#"{
+                "protocol": "vless",
+                "server_port": 443,
+                "network": "tcp",
+                "tls": 1,
+                "tls_settings": {
+                    "server_name": "v2node.example.com",
+                    "cert_mode": "dns",
+                    "provider": "cloudflare",
+                    "dns_env": "CF_API_EMAIL=ops@example.com,CF_DNS_API_TOKEN=cf_tok_999\nCF_ZONE_ID=zone_1"
+                }
+            }"#,
+            br#"{"users":[]}"#,
+        )
+        .expect("xiaov2board v2node dns provider + comma dns_env");
+        assert_eq!(xiao_dns.node.cert_mode_override.as_deref(), Some("dns"));
+        assert_eq!(
+            xiao_dns.node.cert_dns_provider.as_deref(),
+            Some("cloudflare")
+        );
+        assert_eq!(
+            xiao_dns
+                .node
+                .cert_dns_env
+                .get("CF_API_EMAIL")
+                .map(String::as_str),
+            Some("ops@example.com")
+        );
+        assert_eq!(
+            xiao_dns
+                .node
+                .cert_dns_env
+                .get("CF_DNS_API_TOKEN")
+                .map(String::as_str),
+            Some("cf_tok_999")
+        );
+        assert_eq!(
+            xiao_dns
+                .node
+                .cert_dns_env
+                .get("CF_ZONE_ID")
+                .map(String::as_str),
+            Some("zone_1")
+        );
+
+        // `cert_mode` `"file"`, `"none"`, or unlisted values fall back to local `soga.conf` without error
+        for mode in ["file", "none", "local_custom"] {
+            let body = format!(
+                r#"{{"protocol":"trojan","server_port":443,"tls":1,"tls_settings":{{"server_name":"a.example.com","cert_mode":"{mode}"}}}}"#
+            );
+            let parsed = crate::xiaov2board::user::parse_config_and_users(
+                ServerType::Trojan,
+                true,
+                body.as_bytes(),
+                br#"{"users":[]}"#,
+            )
+            .unwrap_or_else(|e| panic!("cert_mode={mode} should not bail: {e}"));
+            assert_eq!(parsed.node.cert_mode_override, None);
+        }
+
+        // 2. `#78`: `parse_xhttp_extra_value` sessionID aliases & per-field fault tolerance
+        let mixed_extra = serde_json::json!({
+            "headers": { "X-Ok": "yes", "X-Num": 42, "X-Skip": ["arr"] },
+            "xPaddingBytes": "100-broken",
+            "noSSEHeader": true,
+            "scMaxEachPostBytes": "4096-8192",
+            "scMaxBufferedPosts": "not-an-int",
+            "sessionIDPlacement": "header",
+            "sessionIDKey": "X-Session-ID",
+            "uplinkHTTPMethod": "PUT",
+            "seqKey": ["invalid-array-type"],
+            "serverMaxHeaderBytes": 9999999999999i64
+        });
+        let extra = crate::serde_util::parse_xhttp_extra_value(Some(&mixed_extra))
+            .expect("fault-tolerant parse_xhttp_extra_value");
+        assert_eq!(extra.headers.get("X-Ok").map(String::as_str), Some("yes"));
+        assert_eq!(extra.headers.get("X-Num").map(String::as_str), Some("42"));
+        assert!(!extra.headers.contains_key("X-Skip"));
+        assert_eq!(extra.x_padding_bytes, None);
+        assert!(extra.no_sse_header);
+        assert_eq!(
+            extra.sc_max_each_post_bytes,
+            Some(RangeParam::range(4096, 8192))
+        );
+        assert_eq!(extra.sc_max_buffered_posts, None);
+        assert_eq!(extra.session_placement, "header");
+        assert_eq!(extra.session_key, "X-Session-ID");
+        assert_eq!(extra.uplink_http_method, "PUT");
+        assert_eq!(extra.seq_key, "");
+        assert_eq!(extra.server_max_header_bytes, None);
     }
 }

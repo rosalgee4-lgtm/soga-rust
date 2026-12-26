@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::SystemTime;
 
 use anyhow::{Result, anyhow, bail};
@@ -126,6 +126,7 @@ pub struct SsrHttpServerStream<S> {
     read_prefix: Bytes,
     first_write_done: bool,
     write_buf: BytesMut,
+    write_waker: Option<Waker>,
 }
 
 impl<S> SsrHttpServerStream<S> {
@@ -135,6 +136,14 @@ impl<S> SsrHttpServerStream<S> {
             read_prefix: reconstructed_prefix,
             first_write_done: false,
             write_buf: BytesMut::new(),
+            write_waker: None,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -167,9 +176,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsrHttpServerStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.write_buf.is_empty() {
-            let _ = this.poll_drain_write_buf(cx, "SSR http server write zero");
-        }
         if !this.read_prefix.is_empty() {
             let take = this.read_prefix.len().min(buf.remaining());
             buf.put_slice(&this.read_prefix[..take]);
@@ -189,10 +195,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsrHttpServerStream<S> {
         let this = self.get_mut();
 
         if !this.write_buf.is_empty() {
-            std::task::ready!(this.poll_drain_write_buf(cx, "SSR http server write zero"))?;
+            match this.poll_drain_write_buf(cx, "SSR http server write zero") {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -206,24 +223,68 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsrHttpServerStream<S> {
             if let Poll::Ready(Err(e)) =
                 this.poll_drain_write_buf(cx, "SSR http server write zero")
             {
+                this.write_waker = None;
                 return Poll::Ready(Err(e));
             }
+            this.write_waker = None;
             return Poll::Ready(Ok(buf.len()));
         }
 
-        Pin::new(&mut this.inner).poll_write(cx, buf)
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        std::task::ready!(this.poll_drain_write_buf(cx, "SSR http server flush zero"))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match this.poll_drain_write_buf(cx, "SSR http server flush zero") {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut this = self;
-        std::task::ready!(this.as_mut().poll_flush(cx))?;
-        Pin::new(&mut this.get_mut().inner).poll_shutdown(cx)
+        match this.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        let this_mut = this.get_mut();
+        match Pin::new(&mut this_mut.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this_mut.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this_mut.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 }
 
@@ -237,6 +298,7 @@ pub struct SsrHttpClientStream<S> {
     response_stripped: bool,
     read_buf: BytesMut,
     write_buf: BytesMut,
+    write_waker: Option<Waker>,
 }
 
 impl<S> SsrHttpClientStream<S> {
@@ -250,6 +312,14 @@ impl<S> SsrHttpClientStream<S> {
             response_stripped: false,
             read_buf: BytesMut::with_capacity(2048),
             write_buf: BytesMut::new(),
+            write_waker: None,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -284,10 +354,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsrHttpClientStream<S> {
         let this = self.get_mut();
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
-        }
-
-        if !this.write_buf.is_empty() {
-            let _ = this.poll_drain_write_buf(cx, "SSR http client write zero");
         }
 
         if !this.response_stripped {
@@ -342,10 +408,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsrHttpClientStream<S> {
         let this = self.get_mut();
 
         if !this.write_buf.is_empty() {
-            std::task::ready!(this.poll_drain_write_buf(cx, "SSR http client write zero"))?;
+            match this.poll_drain_write_buf(cx, "SSR http client write zero") {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -357,23 +434,116 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsrHttpClientStream<S> {
             if let Poll::Ready(Err(e)) =
                 this.poll_drain_write_buf(cx, "SSR http client write zero")
             {
+                this.write_waker = None;
                 return Poll::Ready(Err(e));
             }
+            this.write_waker = None;
             return Poll::Ready(Ok(buf.len()));
         }
 
-        Pin::new(&mut this.inner).poll_write(cx, buf)
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        std::task::ready!(this.poll_drain_write_buf(cx, "SSR http client flush zero"))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match this.poll_drain_write_buf(cx, "SSR http client flush zero") {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut this = self;
-        std::task::ready!(this.as_mut().poll_flush(cx))?;
-        Pin::new(&mut this.get_mut().inner).poll_shutdown(cx)
+        match this.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        let this_mut = this.get_mut();
+        match Pin::new(&mut this_mut.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this_mut.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this_mut.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_ssr_http_server_and_client_split_duplex64_never_clobbers_write_waker() {
+        let (c_raw, s_raw) = tokio::io::duplex(64);
+        let mut cli =
+            SsrHttpClientStream::new(c_raw, false, "ssr.test".to_string(), "/".to_string());
+        let srv = SsrHttpServerStream::new(s_raw, Bytes::new());
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+
+        let large = vec![0x52u8; 4096];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut probe = [0u8; 4];
+            srv_rd.read_exact(&mut probe).await.unwrap();
+            assert_eq!(&probe, b"GET ");
+        });
+        tokio::task::yield_now().await;
+
+        cli.inner.write_all(b"GET ").await.unwrap();
+        r_task.await.unwrap();
+
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), cli.read_to_end(&mut downloaded))
+            .await
+            .expect("SsrHttpServerStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        assert_eq!(downloaded, expected);
     }
 }

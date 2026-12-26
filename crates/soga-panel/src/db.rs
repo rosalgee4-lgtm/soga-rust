@@ -267,31 +267,42 @@ pub fn row_string(row: &Row, idx: usize) -> Result<String> {
     }
 }
 
-/// Extract an `f64` from column `idx` of a [`Row`], supporting `INT`, `BIGINT UNSIGNED`,
-/// `FLOAT`, `DOUBLE`, `DECIMAL`/`VARCHAR` byte representations, and `NULL` (`0.0`).
-pub fn row_f64(row: &Row, idx: usize) -> Result<f64> {
-    let val = row
-        .as_ref(idx)
-        .ok_or_else(|| anyhow!("invalid column value"))?;
+/// Convert a [`mysql_async::Value`] into `Option<f64>`, returning `Ok(None)` for `NULL` or empty text.
+pub(crate) fn mysql_value_to_opt_f64(val: &Value) -> Result<Option<f64>> {
     match val {
-        Value::NULL => Ok(0.0),
-        Value::Int(v) => Ok(*v as f64),
-        Value::UInt(v) => Ok(*v as f64),
-        Value::Float(v) => Ok(*v as f64),
-        Value::Double(v) => Ok(*v),
+        Value::NULL => Ok(None),
+        Value::Int(v) => Ok(Some(*v as f64)),
+        Value::UInt(v) => Ok(Some(*v as f64)),
+        Value::Float(v) => Ok(Some(*v as f64)),
+        Value::Double(v) => Ok(Some(*v)),
         Value::Bytes(bytes) => {
             let s = std::str::from_utf8(bytes)
                 .map_err(|_| anyhow!("invalid column value"))?
                 .trim();
             if s.is_empty() {
-                Ok(0.0)
+                Ok(None)
             } else {
                 s.parse::<f64>()
+                    .map(Some)
                     .map_err(|_| anyhow!("invalid column value"))
             }
         }
         _ => bail!("invalid column value"),
     }
+}
+
+/// Extract an optional `f64` from column `idx` of a [`Row`], returning `Ok(None)` for `NULL` or empty text.
+pub fn row_opt_f64(row: &Row, idx: usize) -> Result<Option<f64>> {
+    let val = row
+        .as_ref(idx)
+        .ok_or_else(|| anyhow!("invalid column value"))?;
+    mysql_value_to_opt_f64(val)
+}
+
+/// Extract an `f64` from column `idx` of a [`Row`], supporting `INT`, `BIGINT UNSIGNED`,
+/// `FLOAT`, `DOUBLE`, `DECIMAL`/`VARCHAR` byte representations, and `NULL` (`0.0`).
+pub fn row_f64(row: &Row, idx: usize) -> Result<f64> {
+    Ok(row_opt_f64(row, idx)?.unwrap_or(0.0))
 }
 
 /// Extract an `i64` from column `idx` of a [`Row`], treating `NULL` as `0`.

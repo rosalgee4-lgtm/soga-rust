@@ -18,7 +18,7 @@
 
 - 端口、传输协议、TLS 结构与证书指纹均未变化：原地更新用户、规则、DNS 路由与限流配置，已有连接保持不变。
 - 仅证书更新：原地替换 TLS 配置，不重新绑定监听器。
-- 拓扑发生变化：启动新的监听器，保留未提交流量与 IP 缓存，再关闭旧监听器。
+- 拓扑发生变化：保留未提交流量与 IP 缓存，先关闭旧监听器释放端口，再绑定并启动新的监听器。
 
 删除用户时，其已有长连接会被取消；新增用户立即进入用户表。
 
@@ -34,14 +34,20 @@
 
 ### 2.1 dns.yml
 
-`dns.yml` 由 `default_dns`、`dns_cache_time`、`dns_strategy` 与 `dns` 配置驱动，每组上游可独立指定解析策略：
+`dns.yml` 采用顶层上游地址键映射格式（无顶层 `dns:` 包裹），配合 `default_dns`、`dns_cache_time` 与 `dns_strategy` 工作，每组上游可独立指定解析策略（`strategy`）与匹配规则列表（`rules`）：
 
 ```yaml
-dns:
-  "https://1.1.1.1/dns-query,https://8.8.8.8/dns-query":
-    strategy: ipv4_first
-  "tls://dns.example.com:853":
-    strategy: ipv6_first
+"https://1.1.1.1/dns-query,https://8.8.8.8/dns-query":
+  strategy: ipv4_first
+  rules:
+    - google.com
+    - cloudflare.com
+
+"tls://dns.example.com:853":
+  strategy: ipv6_first
+  rules:
+    - example.com
+    - example.org
 ```
 
 支持的上游形式包括：

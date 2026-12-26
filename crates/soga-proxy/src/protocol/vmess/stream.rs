@@ -9,8 +9,7 @@ use tokio::sync::Mutex;
 
 use super::body::{VMESS_MAX_CHUNK_PAYLOAD, VmessBodyCodec};
 use super::header::{
-    VmessRequestHeader, decode_aead_response_header, decode_legacy_md5_response_header,
-    encode_aead_response_header, encode_legacy_md5_response_header,
+    VmessRequestHeader, encode_aead_response_header, encode_legacy_md5_response_header,
 };
 use crate::buffer::{PooledBuf, SlidingReadBuf};
 use crate::{AsyncDatagram, AsyncStream, BoxFuture, TargetAddr};
@@ -194,14 +193,21 @@ impl<S: AsyncRead + Unpin> VmessStream<S> {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
-            verify_legacy_resp_slice(
+            let total_len = peek_and_verify_legacy_resp_len(
                 req_body_key,
                 req_body_iv,
                 *expected_resp_auth_v,
                 &sbuf.as_slice()[..4],
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            sbuf.consume(4);
+            if total_len > 4 {
+                match sbuf.poll_fill_exact(cx, &mut self.inner, total_len) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            sbuf.consume(total_len);
             if !sbuf.is_empty() {
                 self.read_wire_buf.extend_from_slice(sbuf.as_slice());
             }
@@ -256,15 +262,19 @@ fn verify_aead_resp_slice(
     if plain[0] != expected_v {
         anyhow::bail!("vmess response auth v mismatch");
     }
+    let cmd_len = usize::from(plain[3]);
+    if plain.len() < 4 + cmd_len {
+        anyhow::bail!("vmess response header too short");
+    }
     Ok(())
 }
 
-fn verify_legacy_resp_slice(
+fn peek_and_verify_legacy_resp_len(
     req_body_key: &[u8; 16],
     req_body_iv: &[u8; 16],
     expected_v: u8,
     slice4: &[u8],
-) -> Result<()> {
+) -> Result<usize> {
     use md5::{Digest, Md5};
     use soga_crypto::stream::{StreamCipher, StreamCipherKind};
 
@@ -276,10 +286,42 @@ fn verify_legacy_resp_slice(
     if plain[0] != expected_v {
         anyhow::bail!("legacy vmess response auth v mismatch");
     }
-    if plain[3] != 0 {
-        anyhow::bail!("unsupported legacy vmess dynamic port command");
+    Ok(4 + usize::from(plain[3]))
+}
+
+fn try_parse_client_resp_header(
+    req_body_key: &[u8; 16],
+    req_body_iv: &[u8; 16],
+    expected_resp_auth_v: u8,
+    is_aead: bool,
+    buf: &[u8],
+) -> Result<Option<usize>> {
+    if is_aead {
+        if buf.len() < 18 {
+            return Ok(None);
+        }
+        let total_len = try_peek_aead_resp_total_len(req_body_key, req_body_iv, &buf[..18])?;
+        if buf.len() < total_len {
+            return Ok(None);
+        }
+        verify_aead_resp_slice(
+            req_body_key,
+            req_body_iv,
+            expected_resp_auth_v,
+            &buf[..total_len],
+        )?;
+        Ok(Some(total_len))
+    } else {
+        if buf.len() < 4 {
+            return Ok(None);
+        }
+        let total_len =
+            peek_and_verify_legacy_resp_len(req_body_key, req_body_iv, expected_resp_auth_v, &buf[..4])?;
+        if buf.len() < total_len {
+            return Ok(None);
+        }
+        Ok(Some(total_len))
     }
-    Ok(())
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<S> {
@@ -337,7 +379,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<S> {
                 &mut *this.read_wire_buf,
             ) {
                 Poll::Ready(Ok(0)) => {
-                    if this.read_wire_buf.is_empty() {
+                    if this.read_wire_buf.is_empty() && !this.reader.has_pending_frame() {
                         this.read_eof = true;
                         return Poll::Ready(Ok(()));
                     }
@@ -524,11 +566,11 @@ impl<S: AsyncStream + 'static> AsyncDatagram for VmessUdpDatagram<S> {
         _target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            if payload.len() > VMESS_MAX_CHUNK_PAYLOAD {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "vmess udp packet exceeds maximum chunk size",
-                ));
+            // Never emit a 0-byte VMess EOF termination chunk on empty UDP packets,
+            // and drop single oversized datagrams exceeding `VMESS_MAX_CHUNK_PAYLOAD` (`0x3f80`)
+            // without terminating the entire UDP session.
+            if payload.is_empty() || payload.len() > VMESS_MAX_CHUNK_PAYLOAD {
+                return Ok(0);
             }
             let mut guard = self.write_half.lock().await;
             let VmessUdpWriter {
@@ -549,19 +591,36 @@ impl<S: AsyncStream + 'static> AsyncDatagram for VmessUdpDatagram<S> {
     fn recv_from<'a>(&'a self) -> BoxFuture<'a, io::Result<(Bytes, TargetAddr)>> {
         Box::pin(async move {
             let mut guard = self.read_half.lock().await;
-            if let Some((body_key, body_iv, auth_v, is_aead)) = guard.client_resp_pending.take() {
-                if is_aead {
-                    decode_aead_response_header(&body_key, &body_iv, auth_v, &mut guard.io)
-                        .await
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                } else {
-                    decode_legacy_md5_response_header(&body_key, &body_iv, auth_v, &mut guard.io)
-                        .await
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                }
-            }
-
             loop {
+                if let Some((body_key, body_iv, auth_v, is_aead)) = guard.client_resp_pending {
+                    match try_parse_client_resp_header(
+                        &body_key,
+                        &body_iv,
+                        auth_v,
+                        is_aead,
+                        &guard.wire_buf,
+                    )
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    {
+                        Some(consumed) => {
+                            let _ = guard.wire_buf.split_to(consumed);
+                            guard.client_resp_pending = None;
+                        }
+                        None => {
+                            let VmessUdpReader { io, wire_buf, .. } = &mut *guard;
+                            wire_buf.reserve(4096);
+                            let n = io.read_buf(&mut **wire_buf).await?;
+                            if n == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "vmess udp underlying EOF",
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                }
+
                 let VmessUdpReader {
                     io,
                     codec,

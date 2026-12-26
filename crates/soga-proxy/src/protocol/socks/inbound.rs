@@ -557,14 +557,18 @@ impl InboundProtocolHandler for Socks5Inbound {
                         bail!("unsupported socks5 cmd: {cmd}");
                     };
                     let uid = meta.user_id.expect("authenticated socks5 user_id");
-                    let _assoc_guard = UdpAssociationGuard::register(sessions, client_ip, uid);
+                    let assoc_guard = UdpAssociationGuard::register(sessions, client_ip, uid);
                     let bnd_addr =
                         resolve_udp_associate_bind_addr(meta.local_addr, self.config.udp_bind_ip);
                     write_reply(&mut stream, REP_SUCCEEDED, Some(&bnd_addr)).await?;
 
-                    // Keep the TCP control stream open until client EOF/disconnect;
-                    // `_assoc_guard` automatically unregisters `(client_ip, uid)` on return or task cancellation.
-                    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                    // Spawn a detached background task holding `assoc_guard` until the TCP
+                    // control connection closes, allowing `handle_stream` to return immediately
+                    // and exit the outer `InboundChain::accept` handshake timeout.
+                    tokio::spawn(async move {
+                        let _assoc_guard = assoc_guard;
+                        let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                    });
                     Ok(InboundOutcome::Drained)
                 }
                 _ => {
@@ -885,6 +889,9 @@ mod tests {
             bnd10,
             TargetAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1080)
         );
+        // `handle_stream` MUST return `Ok(InboundOutcome::Drained)` immediately after `REP_SUCCEEDED`
+        // while keeping the UDP association alive in a detached background task!
+        assert!(matches!(h10.await.unwrap().unwrap(), InboundOutcome::Drained));
         assert_eq!(inbound.lookup_udp_user(peer_ip), Some(10));
 
         let (ctrl20, bnd20, h20) = open_udp_associate(
@@ -897,6 +904,7 @@ mod tests {
         )
         .await;
         assert_eq!(bnd20.port, 1080);
+        assert!(matches!(h20.await.unwrap().unwrap(), InboundOutcome::Drained));
         // LIFO `last().copied()` matches (`*(last - 4)`).
         assert_eq!(inbound.lookup_udp_user(peer_ip), Some(20));
 
@@ -944,7 +952,12 @@ mod tests {
         // `u20`'s tunnel datagram immediately fails with `"socks5 udp association closed"`,
         // while `u10`'s association on `peer_ip` remains active!
         drop(ctrl20);
-        assert!(matches!(h20.await.unwrap().unwrap(), InboundOutcome::Drained));
+        for _ in 0..100 {
+            if inbound.lookup_udp_user(peer_ip) == Some(10) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         assert_eq!(inbound.lookup_udp_user(peer_ip), Some(10));
 
         let closed_err = socks_dgram
@@ -955,8 +968,96 @@ mod tests {
 
         // Closing `u10`'s TCP control stream prunes `peer_ip` completely from the map!
         drop(ctrl10);
-        assert!(matches!(h10.await.unwrap().unwrap(), InboundOutcome::Drained));
+        for _ in 0..100 {
+            if !inbound.has_udp_association(peer_ip) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         assert!(!inbound.has_udp_association(peer_ip));
         assert!(inbound.decode_udp_packet(&raw_udp_pkt, peer_ip).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_socks5_udp_associate_survives_past_60s_inbound_chain_handshake_timeout() {
+        use crate::chain::InboundChain;
+        use crate::user::PanelCredential;
+
+        let users = vec![ProxyUser {
+            id: 77,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::UserPass {
+                username: "long".to_string(),
+                password: "lived".to_string(),
+            },
+        }];
+        let inbound = Arc::new(SocksInbound::new(SocksInboundConfig::default(), &users));
+        let chain = InboundChain::new(
+            Vec::new(),
+            Arc::clone(&inbound) as Arc<dyn InboundProtocolHandler>,
+        )
+        .with_handshake_timeout(Duration::from_millis(80));
+
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88));
+        let (mut cli, srv) = tokio::io::duplex(2048);
+        let mut meta = ConnectionMeta::new(SocketAddr::new(peer_ip, 52000), "tcp");
+        meta.local_addr = Some("203.0.113.10:1080".parse().unwrap());
+
+        let accept_task = tokio::spawn(async move { chain.accept(Box::new(srv), meta).await });
+
+        cli.write_all(&[SOCKS5_VERSION, 0x01, AUTH_USER_PASS])
+            .await
+            .unwrap();
+        let mut mrep = [0u8; 2];
+        cli.read_exact(&mut mrep).await.unwrap();
+        assert_eq!(mrep, [SOCKS5_VERSION, AUTH_USER_PASS]);
+
+        cli.write_all(b"\x01\x04long\x05lived").await.unwrap();
+        let mut arep = [0u8; 2];
+        cli.read_exact(&mut arep).await.unwrap();
+        assert_eq!(arep, [USERPASS_VERSION, 0x00]);
+
+        cli.write_all(&[SOCKS5_VERSION, CMD_UDP_ASSOCIATE, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        cli.flush().await.unwrap();
+
+        let mut rhdr = [0u8; 3];
+        cli.read_exact(&mut rhdr).await.unwrap();
+        assert_eq!(rhdr, [SOCKS5_VERSION, REP_SUCCEEDED, 0x00]);
+        let bnd = read_addr(&mut cli).await.unwrap();
+        assert_eq!(
+            bnd,
+            TargetAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 1080)
+        );
+
+        // `InboundChain::accept` returns immediately without waiting for `cli` to close!
+        let outcome = accept_task.await.unwrap().unwrap();
+        assert!(matches!(outcome, InboundOutcome::Drained));
+        assert!(inbound.has_udp_association(peer_ip));
+
+        // Sleep 200ms (2.5x beyond the configured 80ms `InboundChain` handshake timeout):
+        // the UDP association MUST still be alive!
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(inbound.has_udp_association(peer_ip));
+
+        let dst = TargetAddr::new("1.1.1.1", 53);
+        let pkt = inbound.encode_udp_packet(&dst, b"still-associated-at-125s").unwrap();
+        let (got_dst, got_data, got_uid) = inbound.decode_udp_packet(&pkt, peer_ip).unwrap();
+        assert_eq!(got_dst, dst);
+        assert_eq!(&got_data[..], b"still-associated-at-125s");
+        assert_eq!(got_uid, Some(77));
+
+        // Now client closes TCP control stream -> association unregisters cleanly!
+        drop(cli);
+        for _ in 0..40 {
+            if !inbound.has_udp_association(peer_ip) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!inbound.has_udp_association(peer_ip));
     }
 }

@@ -5,7 +5,7 @@ use tokio::io::AsyncWriteExt;
 use super::SsrObfsKind;
 use super::http::SsrHttpClientStream;
 use super::ticket::{
-    SsrTicketStream, build_ticket_client_hello, verify_ticket_server_hello,
+    SsrTicketStream, build_ticket_client_hello, verify_ticket_server_hello_flight,
 };
 use crate::buffer::SlidingReadBuf;
 use crate::chain::OutboundTransportLayer;
@@ -91,24 +91,43 @@ impl OutboundTransportLayer for SsrObfsOutbound {
                     stream.write_all(&ch).await?;
                     stream.flush().await?;
 
-                    // Read & verify ServerHello HMAC-SHA1
+                    // Read & verify complete ServerHello + ChangeCipherSpec + Finished flight & trailing 10B HMAC-SHA1
                     let mut rbuf = SlidingReadBuf::with_capacity(512);
                     let sh_hdr = rbuf.fill_exact(&mut stream, 5).await?;
                     if sh_hdr[0] != 0x16 || sh_hdr[1] != 0x03 {
                         bail!("invalid SSR tls1.2_ticket_auth ServerHello record header");
                     }
                     let sh_len = u16::from_be_bytes([sh_hdr[3], sh_hdr[4]]) as usize;
-                    let full_sh = rbuf.fill_exact(&mut stream, 5 + sh_len).await?;
-                    verify_ticket_server_hello(
-                        &full_sh[5..5 + sh_len],
+                    let after_ccs_fin_hdr = 5 + sh_len + 6 + 5;
+                    let hdrs_slice = rbuf.fill_exact(&mut stream, after_ccs_fin_hdr).await?;
+                    let fin_hdr_off = 5 + sh_len + 6;
+                    if hdrs_slice[fin_hdr_off] != 0x16 || hdrs_slice[fin_hdr_off + 1] != 0x03 {
+                        bail!("invalid SSR tls1.2_ticket_auth Server Finished record header");
+                    }
+                    let fin_len = u16::from_be_bytes([
+                        hdrs_slice[fin_hdr_off + 3],
+                        hdrs_slice[fin_hdr_off + 4],
+                    ]) as usize;
+                    if !(10..=256).contains(&fin_len) {
+                        bail!("invalid SSR tls1.2_ticket_auth Server Finished length {fin_len}");
+                    }
+                    let total_flight_len = after_ccs_fin_hdr + fin_len;
+                    let full_flight = rbuf.fill_exact(&mut stream, total_flight_len).await?;
+                    verify_ticket_server_hello_flight(
+                        &full_flight[..total_flight_len],
                         &self.config.master_key,
                         &session_id,
                     )?;
 
-                    rbuf.consume(5 + sh_len);
+                    rbuf.consume(total_flight_len);
                     let trailing = rbuf.take_remaining();
 
-                    Ok(Box::new(SsrTicketStream::new(stream, trailing, true, None)) as BoxStream)
+                    Ok(Box::new(SsrTicketStream::new_client(
+                        stream,
+                        trailing,
+                        self.config.master_key.clone(),
+                        session_id,
+                    )) as BoxStream)
                 }
 
                 SsrObfsKind::SimpleObfsHttp | SsrObfsKind::SimpleObfsTls => {

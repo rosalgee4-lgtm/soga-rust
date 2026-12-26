@@ -132,7 +132,10 @@ impl AeadCipherKind {
     #[inline]
     pub fn is_ss2022_cipher_name(name: &str) -> bool {
         let trimmed = name.trim();
-        trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("2022-blake3-")
+        trimmed
+            .as_bytes()
+            .get(..12)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"2022-blake3-"))
     }
 }
 
@@ -961,5 +964,25 @@ mod tests {
         let mut oneshot = vec![0u8; 400];
         shake128_xof(&[b"mieru-nonce-prefix", b"mieru-derived-subkey"], &mut oneshot);
         assert_eq!(chunked, oneshot);
+    }
+
+    #[test]
+    fn test_multibyte_utf8_cipher_names_do_not_panic() {
+        for invalid in [
+            "a中文中文",
+            "2022-blake3中",
+            "  a中文中文  ",
+            "  2022-blake3中  ",
+            "中文aes-128-gcm",
+            "2022-blake3-中文",
+        ] {
+            assert!(AeadCipherKind::from_name(invalid).is_none());
+            assert!(invalid.parse::<AeadCipherKind>().is_err());
+        }
+        assert!(!AeadCipherKind::is_ss2022_cipher_name("a中文中文"));
+        assert!(!AeadCipherKind::is_ss2022_cipher_name("2022-blake3中"));
+        assert!(!AeadCipherKind::is_ss2022_cipher_name("中文"));
+        assert!(AeadCipherKind::is_ss2022_cipher_name("2022-blake3-中文"));
+        assert!(AeadCipherKind::is_ss2022_cipher_name("  2022-BLAKE3-aes-128-gcm  "));
     }
 }

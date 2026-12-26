@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -135,7 +136,7 @@ impl LogicalStreamHandle {
     }
 
     /// Marks the peer's write half closed (delivering read-EOF once queued chunks are read)
-    /// while keeping the local write half open if not yet shut down.
+    /// and causing subsequent local writes to fail immediately with `BrokenPipe`.
     pub fn mark_remote_closed(&self) {
         self.shared.remote_closed.store(true, Ordering::Release);
         let _ = self.tx.lock().take();
@@ -161,6 +162,7 @@ pub struct MieruLogicalStream {
     reserve_fut: Mutex<Option<ReservePermitFuture>>,
     shared: Arc<LogicalStreamShared>,
     close_sent: bool,
+    _underlay_guard: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl MieruLogicalStream {
@@ -182,8 +184,22 @@ impl MieruLogicalStream {
             reserve_fut: Mutex::new(None),
             shared,
             close_sent: false,
+            _underlay_guard: None,
         };
         (stream, handle)
+    }
+
+    /// Attaches a strong reference keepalive guard to the owning client underlay so 2-minute
+    /// time-slot pool rotation never drops an underlay while logical streams are still active.
+    #[inline]
+    pub fn set_underlay_guard(&mut self, guard: Arc<dyn Any + Send + Sync>) {
+        self._underlay_guard = Some(guard);
+    }
+
+    #[inline]
+    pub fn with_underlay_guard(mut self, guard: Arc<dyn Any + Send + Sync>) -> Self {
+        self._underlay_guard = Some(guard);
+        self
     }
 
     #[inline]
@@ -260,6 +276,7 @@ impl AsyncWrite for MieruLogicalStream {
         let this = self.get_mut();
         if this.close_sent
             || this.shared.write_closed.load(Ordering::Acquire)
+            || this.shared.remote_closed.load(Ordering::Acquire)
             || this.shared.closed.load(Ordering::Acquire)
         {
             *this.reserve_fut.get_mut() = None;
@@ -326,7 +343,9 @@ impl AsyncWrite for MieruLogicalStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.shared.closed.load(Ordering::Acquire) {
+        if this.shared.closed.load(Ordering::Acquire)
+            || this.shared.remote_closed.load(Ordering::Acquire)
+        {
             *this.reserve_fut.get_mut() = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -580,5 +599,12 @@ mod tests {
         }
         prod.await.unwrap();
         assert_eq!(total_read, total_chunks * chunk_size);
+
+        // 3. (#36) Once `mark_remote_closed()` fires on an open stream, `poll_write` must immediately return BrokenPipe!
+        let (tx2, _rx2) = mpsc::channel::<StreamWriteEvent>(16);
+        let (mut s2, h2) = MieruLogicalStream::pair(43, 16 * 1024, tx2);
+        h2.mark_remote_closed();
+        let err = s2.write(b"cancelled-download-chunk").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

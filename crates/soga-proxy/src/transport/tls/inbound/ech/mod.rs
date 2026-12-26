@@ -5,16 +5,28 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{BufMut, Bytes, BytesMut};
-use soga_crypto::kex::X25519KeyPair;
+use rand::RngCore;
+use rustls::{NamedGroup, SignatureScheme};
+use soga_crypto::kex::{HYBRID_PUBKEY_LEN, MlKem768X25519, X25519KeyPair};
+use tokio::io::AsyncWriteExt;
 
-use self::confirm::{EchConfirmStream, patch_server_hello_handshake_in_place};
+use self::confirm::{EchConfirmStream, compute_ech_accept_confirmation};
 use self::hpke::{
     HPKE_AEAD_AES_128_GCM, HPKE_AEAD_AES_256_GCM, HPKE_AEAD_CHACHA20_POLY1305,
     HPKE_KDF_HKDF_SHA256, HPKE_KEM_X25519_HKDF_SHA256, hpke_open_base, hpke_seal_base,
 };
+use crate::BoxStream;
 use crate::buffer::SlidingReadBuf;
 use crate::prefixed::PrefixedStream;
-use crate::BoxStream;
+use crate::transport::reality::TLS_GROUP_X25519_MLKEM768;
+use crate::transport::reality::stream::RealityStream;
+use crate::transport::reality::tls13::{
+    TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
+    Tls13HandshakeSchedule, Tls13RecordCipher, build_certificate_chain_hs,
+    build_certificate_verify_with_scheme_hs, build_encrypted_extensions_hs, build_finished_hs,
+    build_server_cert_verify_input, build_tls13_server_hello_hs, tls13_transcript_hash,
+};
+use crate::transport::tls::{EchTls13Credentials, VisionDirectControl, ring_crypto_provider};
 
 /// RFC 9849 `encrypted_client_hello` TLS extension type (`0xFE0D`).
 pub const TLS_EXT_ECH: u16 = 0xFE0D;
@@ -207,12 +219,26 @@ fn parse_single_ech_config(sk_x25519: [u8; 32], raw_cfg: &[u8]) -> Result<EchCon
     })
 }
 
+/// Result of inspecting the client's initial TLS flight for RFC 9849 Encrypted Client Hello.
+pub enum EchInterceptOutcome {
+    /// Client did not offer a matching outer ECH extension (or sent GREASE ECH);
+    /// replays all pre-read wire bytes unmodified into `rustls::ServerConnection`.
+    Passthrough(BoxStream),
+    /// Successfully HPKE-decapsulated `ClientHelloInner` for native RFC 9849 TLS 1.3 negotiation.
+    Accepted {
+        stream: BoxStream,
+        reconstructed_record: Vec<u8>,
+        ch_inner_hs: Vec<u8>,
+        trailing_wire: Bytes,
+    },
+}
+
 /// Server-side RFC 9849 Encrypted Client Hello (`0xFE0D`) interceptor.
 ///
-/// Decapsulates `ClientHelloOuter` via HPKE (`DHKEM(X25519, HKDF-SHA256)`), expands
-/// `ech_outer_extensions` (`0xFD00`), injects the reconstructed `ClientHelloInner` record
-/// via [`PrefixedStream`], and wraps the underlying stream with [`EchConfirmStream`] to
-/// stamp the 8-byte `ech accept confirmation` into `ServerHello.random[24..32]`.
+/// Decapsulates `ClientHelloOuter` via HPKE (`DHKEM(X25519, HKDF-SHA256)`) and expands
+/// `ech_outer_extensions` (`0xFD00`) into `ClientHelloInner` so [`crate::transport::tls::TlsInbound`]
+/// can execute a full native RFC 9849 TLS 1.3 server handshake with `accept_confirmation` stamped
+/// into `ServerHello.random[24..32]` prior to `HandshakeTrafficSecret` derivation.
 #[derive(Clone, Debug)]
 pub struct EchServerInterceptor {
     keys: Vec<EchConfigEntry>,
@@ -232,37 +258,134 @@ impl EchServerInterceptor {
         &self.keys
     }
 
-    /// Inspects the initial TLS record on `stream`:
-    /// - If `ClientHelloOuter` carries a valid `0xFE0D` outer ECH extension matching one of `self.keys`,
-    ///   reconstructs `ClientHelloInner` and wraps `stream` with [`EchConfirmStream`].
-    /// - Otherwise, replays all pre-read bytes unmodified via [`PrefixedStream`].
-    pub async fn intercept(&self, mut stream: BoxStream) -> Result<(BoxStream, bool)> {
-        let mut rbuf = SlidingReadBuf::with_capacity(2048);
-        let hdr = rbuf.fill_exact(&mut stream, 5).await?;
+    /// Inspects the initial TLS record(s) on `stream` and decapsulates `ClientHelloOuter` if an
+    /// outer `0xFE0D` ECH extension matches one of `self.keys`.
+    pub async fn intercept_outcome(&self, mut stream: BoxStream) -> Result<EchInterceptOutcome> {
+        let mut rbuf = SlidingReadBuf::with_capacity(4096);
+        let hdr = match rbuf.fill_exact(&mut stream, 5).await {
+            Ok(h) => h,
+            Err(_) => {
+                let raw = Bytes::copy_from_slice(rbuf.as_slice());
+                return Ok(EchInterceptOutcome::Passthrough(PrefixedStream::boxed(
+                    raw, stream,
+                )));
+            }
+        };
         if hdr[0] != 0x16 || hdr[1] != 0x03 {
             let raw = Bytes::copy_from_slice(rbuf.as_slice());
-            return Ok((PrefixedStream::boxed(raw, stream), false));
+            return Ok(EchInterceptOutcome::Passthrough(PrefixedStream::boxed(
+                raw, stream,
+            )));
         }
 
-        let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-        let full_rec = rbuf.fill_exact(&mut stream, 5 + rec_len).await?;
-
-        let Some((reconstructed_record, ch_inner_hs)) =
-            self.try_decrypt_client_hello_outer(&full_rec[..5 + rec_len])?
-        else {
-            let raw = Bytes::copy_from_slice(rbuf.as_slice());
-            return Ok((PrefixedStream::boxed(raw, stream), false));
+        // Support both single-record and multi-record fragmented `ClientHelloOuter` up to 17,408 B.
+        let mut assembled_hs = Vec::with_capacity(2048);
+        let mut wire_cursor = 0usize;
+        let outer_rec_ver = [hdr[1], hdr[2]];
+        let needed_hs_len = loop {
+            if assembled_hs.len() >= 4 {
+                if assembled_hs[0] != 0x01 {
+                    let raw = Bytes::copy_from_slice(rbuf.as_slice());
+                    return Ok(EchInterceptOutcome::Passthrough(PrefixedStream::boxed(
+                        raw, stream,
+                    )));
+                }
+                let hs_len = ((assembled_hs[1] as usize) << 16)
+                    | ((assembled_hs[2] as usize) << 8)
+                    | (assembled_hs[3] as usize);
+                if 4 + hs_len > 0x4400 {
+                    let raw = Bytes::copy_from_slice(rbuf.as_slice());
+                    return Ok(EchInterceptOutcome::Passthrough(PrefixedStream::boxed(
+                        raw, stream,
+                    )));
+                }
+                if assembled_hs.len() >= 4 + hs_len {
+                    break 4 + hs_len;
+                }
+            }
+            if wire_cursor + 5 > 0x4400 || rbuf.fill_exact(&mut stream, wire_cursor + 5).await.is_err() {
+                let raw = Bytes::copy_from_slice(rbuf.as_slice());
+                return Ok(EchInterceptOutcome::Passthrough(PrefixedStream::boxed(
+                    raw, stream,
+                )));
+            }
+            let (rt, rvm, rlen) = {
+                let s = &rbuf.as_slice()[wire_cursor..wire_cursor + 5];
+                (s[0], s[1], u16::from_be_bytes([s[3], s[4]]) as usize)
+            };
+            if rt != 0x16 || rvm != 0x03 || rlen == 0 || wire_cursor + 5 + rlen > 0x4400 {
+                let raw = Bytes::copy_from_slice(rbuf.as_slice());
+                return Ok(EchInterceptOutcome::Passthrough(PrefixedStream::boxed(
+                    raw, stream,
+                )));
+            }
+            if rbuf
+                .fill_exact(&mut stream, wire_cursor + 5 + rlen)
+                .await
+                .is_err()
+            {
+                let raw = Bytes::copy_from_slice(rbuf.as_slice());
+                return Ok(EchInterceptOutcome::Passthrough(PrefixedStream::boxed(
+                    raw, stream,
+                )));
+            }
+            assembled_hs
+                .extend_from_slice(&rbuf.as_slice()[wire_cursor + 5..wire_cursor + 5 + rlen]);
+            wire_cursor += 5 + rlen;
         };
 
-        rbuf.consume(5 + rec_len);
-        let trailing = rbuf.take_remaining();
+        let mut synthetic_outer_rec = Vec::with_capacity(5 + needed_hs_len);
+        synthetic_outer_rec.push(0x16);
+        synthetic_outer_rec.extend_from_slice(&outer_rec_ver);
+        synthetic_outer_rec.extend_from_slice(&(needed_hs_len as u16).to_be_bytes());
+        synthetic_outer_rec.extend_from_slice(&assembled_hs[..needed_hs_len]);
 
-        let mut replay = BytesMut::with_capacity(reconstructed_record.len() + trailing.len());
-        replay.extend_from_slice(&reconstructed_record);
-        replay.extend_from_slice(&trailing);
+        let Some((reconstructed_record, ch_inner_hs)) =
+            self.try_decrypt_client_hello_outer(&synthetic_outer_rec)?
+        else {
+            let raw = Bytes::copy_from_slice(rbuf.as_slice());
+            return Ok(EchInterceptOutcome::Passthrough(PrefixedStream::boxed(
+                raw, stream,
+            )));
+        };
 
-        let confirm_wrapped = EchConfirmStream::new(stream, ch_inner_hs);
-        Ok((PrefixedStream::boxed(replay.freeze(), confirm_wrapped), true))
+        rbuf.consume(wire_cursor);
+        let mut trailing = BytesMut::new();
+        if assembled_hs.len() > needed_hs_len {
+            let extra_hs = &assembled_hs[needed_hs_len..];
+            trailing.put_u8(0x16);
+            trailing.put_slice(&outer_rec_ver);
+            trailing.put_u16(extra_hs.len() as u16);
+            trailing.put_slice(extra_hs);
+        }
+        trailing.extend_from_slice(rbuf.as_slice());
+
+        Ok(EchInterceptOutcome::Accepted {
+            stream,
+            reconstructed_record,
+            ch_inner_hs,
+            trailing_wire: trailing.freeze(),
+        })
+    }
+
+    /// Legacy stream-wrapping helper retained for low-level unit tests.
+    pub async fn intercept(&self, stream: BoxStream) -> Result<(BoxStream, bool)> {
+        match self.intercept_outcome(stream).await? {
+            EchInterceptOutcome::Passthrough(s) => Ok((s, false)),
+            EchInterceptOutcome::Accepted {
+                stream,
+                reconstructed_record,
+                ch_inner_hs,
+                trailing_wire,
+            } => {
+                let mut replay =
+                    BytesMut::with_capacity(reconstructed_record.len() + trailing_wire.len());
+                replay.extend_from_slice(&reconstructed_record);
+                replay.extend_from_slice(&trailing_wire);
+                let confirm_wrapped = EchConfirmStream::new(stream, ch_inner_hs);
+                Ok((PrefixedStream::boxed(replay.freeze(), confirm_wrapped), true))
+            }
+        }
     }
 
     /// Pure RFC 9849 `ClientHelloOuter` -> `(ClientHelloInner_TLS_Record, ClientHelloInner_HandshakeMsg)` decapsulator.
@@ -400,8 +523,13 @@ impl EchServerInterceptor {
     }
 }
 
-/// QUIC server TLS configuration wrapper intercepting QUIC `CRYPTO` frames to perform RFC 9849
-/// Encrypted Client Hello (`0xFE0D`) HPKE decapsulation and `ServerHello.random[24..32]`
+/// QUIC server TLS configuration wrapper for ECH configurations.
+///
+/// Because `quinn`'s internal `rustls::quic::ServerConnection` derives QUIC Handshake keys and
+/// signs `CertificateVerify` / `Finished` before emitting `CRYPTO` frames, post-hoc mutation of
+/// `ServerHello.random[24..32]` would corrupt the TLS 1.3 transcript hash. When `quinn` cannot
+/// natively inject `ServerHello.random`, `EchQuicSession` passes `ClientHelloOuter` cleanly to
+/// `rustls` without tampering with signed QUIC `CRYPTO` frames.
 pub struct EchQuicServerConfig {
     inner: std::sync::Arc<quinn::crypto::rustls::QuicServerConfig>,
     ech: std::sync::Arc<EchServerInterceptor>,
@@ -446,8 +574,6 @@ impl quinn::crypto::ServerConfig for EchQuicServerConfig {
             ech: std::sync::Arc::clone(&self.ech),
             ch_in_buf: Vec::new(),
             decided_ch: false,
-            accepted_inner_ch: None,
-            patched_sh: false,
         })
     }
 }
@@ -457,8 +583,6 @@ struct EchQuicSession {
     ech: std::sync::Arc<EchServerInterceptor>,
     ch_in_buf: Vec<u8>,
     decided_ch: bool,
-    accepted_inner_ch: Option<Vec<u8>>,
-    patched_sh: bool,
 }
 
 impl quinn::crypto::Session for EchQuicSession {
@@ -517,13 +641,11 @@ impl quinn::crypto::Session for EchQuicSession {
         self.decided_ch = true;
         let raw = std::mem::take(&mut self.ch_in_buf);
         match self.ech.try_decrypt_client_hello_handshake(&raw) {
-            Ok(Some(inner_hs)) => {
-                let inner_ch_len = 4
-                    + (((inner_hs[1] as usize) << 16)
-                        | ((inner_hs[2] as usize) << 8)
-                        | (inner_hs[3] as usize));
-                self.accepted_inner_ch = Some(inner_hs[..inner_ch_len].to_vec());
-                self.inner.read_handshake(&inner_hs)
+            Ok(Some(_)) => {
+                tracing::debug!(
+                    "QUIC ECH ClientHelloOuter detected; delegating outer handshake without mutating signed CRYPTO frames"
+                );
+                self.inner.read_handshake(&raw)
             }
             Ok(None) => self.inner.read_handshake(&raw),
             Err(_) => Err(quinn_proto::TransportError {
@@ -544,16 +666,7 @@ impl quinn::crypto::Session for EchQuicSession {
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<quinn::crypto::Keys> {
-        let start_idx = buf.len();
-        let keys = self.inner.write_handshake(buf);
-        if !self.patched_sh
-            && let Some(ref inner_ch) = self.accepted_inner_ch
-            && buf.len() > start_idx
-            && let Ok(true) = patch_server_hello_handshake_in_place(inner_ch, &mut buf[start_idx..])
-        {
-            self.patched_sh = true;
-        }
-        keys
+        self.inner.write_handshake(buf)
     }
 
     fn next_1rtt_keys(&mut self) -> Option<quinn::crypto::KeyPair<Box<dyn quinn::crypto::PacketKey>>> {
@@ -868,11 +981,404 @@ pub fn build_ech_client_hello_outer(
     Ok((rec, inner_random))
 }
 
+fn map_wire_named_group(code: u16) -> Option<NamedGroup> {
+    match code {
+        0x001D => Some(NamedGroup::X25519),
+        0x0017 => Some(NamedGroup::secp256r1),
+        0x0018 => Some(NamedGroup::secp384r1),
+        _ => None,
+    }
+}
+
+fn map_tls13_sig_scheme(code: u16) -> Option<SignatureScheme> {
+    match code {
+        0x0403 => Some(SignatureScheme::ECDSA_NISTP256_SHA256),
+        0x0503 => Some(SignatureScheme::ECDSA_NISTP384_SHA384),
+        0x0603 => Some(SignatureScheme::ECDSA_NISTP521_SHA512),
+        0x0807 => Some(SignatureScheme::ED25519),
+        0x0808 => Some(SignatureScheme::ED448),
+        0x0804 => Some(SignatureScheme::RSA_PSS_SHA256),
+        0x0805 => Some(SignatureScheme::RSA_PSS_SHA384),
+        0x0806 => Some(SignatureScheme::RSA_PSS_SHA512),
+        _ => None,
+    }
+}
+
+fn sig_scheme_to_u16(scheme: SignatureScheme) -> Result<u16> {
+    match scheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256 => Ok(0x0403),
+        SignatureScheme::ECDSA_NISTP384_SHA384 => Ok(0x0503),
+        SignatureScheme::ECDSA_NISTP521_SHA512 => Ok(0x0603),
+        SignatureScheme::ED25519 => Ok(0x0807),
+        SignatureScheme::ED448 => Ok(0x0808),
+        SignatureScheme::RSA_PSS_SHA256 => Ok(0x0804),
+        SignatureScheme::RSA_PSS_SHA384 => Ok(0x0805),
+        SignatureScheme::RSA_PSS_SHA512 => Ok(0x0806),
+        other => bail!("unsupported TLS 1.3 CertificateVerify signature scheme {other:?}"),
+    }
+}
+
+/// Completed native RFC 9849 TLS 1.3 ECH server handshake result.
+pub struct NativeEchTls13ServerOutput {
+    pub stream: BoxStream,
+    pub inner_sni: Option<String>,
+    pub negotiated_alpn: Option<String>,
+    pub vision_ctrl: std::sync::Arc<VisionDirectControl>,
+}
+
+/// Executes a full native RFC 9849 + RFC 8446 TLS 1.3 server handshake for an HPKE-decapsulated
+/// `ClientHelloInner` (`ch_inner_hs`).
+///
+/// Computes the 8-byte RFC 9849 §7.2 `accept_confirmation` tag and writes it into
+/// `ServerHello.random[24..32]` **before** deriving `HandshakeTrafficSecret`, `CertificateVerify`,
+/// `Finished`, and `ApplicationTrafficSecret`, supporting:
+/// - Cipher suites: `0x1301` (`TLS_AES_128_GCM_SHA256`), `0x1302` (`TLS_AES_256_GCM_SHA384`),
+///   `0x1303` (`TLS_CHACHA20_POLY1305_SHA256`)
+/// - Key exchange: `X25519` (`0x001D`), `secp256r1` / P-256 (`0x0017`), `secp384r1` / P-384 (`0x0018`),
+///   and post-quantum hybrid `X25519MLKEM768` (`0x11EC`)
+/// - Certificate signing: ECDSA P-256/P-384, Ed25519, RSA-PSS via `rustls`'s `ring` provider
+/// - ALPN negotiation and `VisionDirectControl` zero-copy raw TCP splice.
+pub async fn complete_native_ech_tls13_server_handshake(
+    mut stream: BoxStream,
+    ch_inner_hs: &[u8],
+    trailing_wire: Bytes,
+    creds: &EchTls13Credentials,
+    server_alpn_protocols: &[Vec<u8>],
+) -> Result<NativeEchTls13ServerOutput> {
+    if ch_inner_hs.len() < 42 || ch_inner_hs[0] != 0x01 {
+        bail!("invalid ClientHelloInner handshake message");
+    }
+    let hs_len = ((ch_inner_hs[1] as usize) << 16)
+        | ((ch_inner_hs[2] as usize) << 8)
+        | (ch_inner_hs[3] as usize);
+    if ch_inner_hs.len() < 4 + hs_len {
+        bail!("truncated ClientHelloInner handshake body");
+    }
+    let ch_inner_exact = &ch_inner_hs[..4 + hs_len];
+    let parsed = parse_client_hello_body(&ch_inner_exact[4..])?;
+
+    let mut offered_suites = Vec::with_capacity(parsed.cipher_suites.len() / 2);
+    for pair in parsed.cipher_suites.chunks_exact(2) {
+        offered_suites.push(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+
+    let mut inner_sni: Option<String> = None;
+    let mut client_alpns: Vec<Vec<u8>> = Vec::new();
+    let mut supports_tls13 = false;
+    let mut client_sig_schemes: Vec<SignatureScheme> = Vec::new();
+    let mut client_keyshares: Vec<(u16, &[u8])> = Vec::new();
+
+    for ext in &parsed.extensions {
+        match ext.ext_type {
+            // server_name (0x0000)
+            0x0000 if ext.data.len() >= 5 => {
+                let nlen = u16::from_be_bytes([ext.data[3], ext.data[4]]) as usize;
+                if ext.data[2] == 0x00
+                    && ext.data.len() >= 5 + nlen
+                    && let Ok(host) = std::str::from_utf8(&ext.data[5..5 + nlen])
+                {
+                    inner_sni = Some(host.to_string());
+                }
+            }
+            // ALPN (0x0010)
+            0x0010 if ext.data.len() >= 2 => {
+                let list_len = u16::from_be_bytes([ext.data[0], ext.data[1]]) as usize;
+                if ext.data.len() >= 2 + list_len {
+                    let mut p = &ext.data[2..2 + list_len];
+                    while !p.is_empty() {
+                        let plen = p[0] as usize;
+                        if plen == 0 || p.len() < 1 + plen {
+                            break;
+                        }
+                        client_alpns.push(p[1..1 + plen].to_vec());
+                        p = &p[1 + plen..];
+                    }
+                }
+            }
+            // supported_versions (0x002B)
+            0x002B if !ext.data.is_empty() => {
+                let vlen = ext.data[0] as usize;
+                if vlen % 2 == 0 && ext.data.len() >= 1 + vlen {
+                    for pair in ext.data[1..1 + vlen].chunks_exact(2) {
+                        if u16::from_be_bytes([pair[0], pair[1]]) == 0x0304 {
+                            supports_tls13 = true;
+                        }
+                    }
+                }
+            }
+            // signature_algorithms (0x000D)
+            0x000D if ext.data.len() >= 2 => {
+                let slen = u16::from_be_bytes([ext.data[0], ext.data[1]]) as usize;
+                if slen % 2 == 0 && ext.data.len() >= 2 + slen {
+                    for pair in ext.data[2..2 + slen].chunks_exact(2) {
+                        let code = u16::from_be_bytes([pair[0], pair[1]]);
+                        if let Some(sc) = map_tls13_sig_scheme(code) {
+                            client_sig_schemes.push(sc);
+                        }
+                    }
+                }
+            }
+            // key_share (0x0033)
+            0x0033 if ext.data.len() >= 2 => {
+                let kslen = u16::from_be_bytes([ext.data[0], ext.data[1]]) as usize;
+                if ext.data.len() >= 2 + kslen {
+                    let mut ks = &ext.data[2..2 + kslen];
+                    while ks.len() >= 4 {
+                        let grp = u16::from_be_bytes([ks[0], ks[1]]);
+                        let kl = u16::from_be_bytes([ks[2], ks[3]]) as usize;
+                        if ks.len() < 4 + kl {
+                            break;
+                        }
+                        client_keyshares.push((grp, &ks[4..4 + kl]));
+                        ks = &ks[4 + kl..];
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !supports_tls13 {
+        bail!("ECH ClientHelloInner did not advertise TLS 1.3 (0x0304)");
+    }
+
+    // 1. Negotiate TLS 1.3 cipher suite (`0x1301`, `0x1302`, `0x1303`)
+    let suite = offered_suites
+        .iter()
+        .copied()
+        .find(|&cs| {
+            matches!(
+                cs,
+                TLS13_AES_128_GCM_SHA256
+                    | TLS13_AES_256_GCM_SHA384
+                    | TLS13_CHACHA20_POLY1305_SHA256
+            )
+        })
+        .ok_or_else(|| anyhow!("ECH ClientHelloInner offered no supported TLS 1.3 cipher suite"))?;
+
+    // 2. Negotiate ECDHE / PQ Hybrid KeyShare
+    let provider = ring_crypto_provider();
+    let mut negotiated_kex: Option<(u16, Vec<u8>, Vec<u8>)> = None;
+    for &(group_code, peer_pub) in &client_keyshares {
+        if group_code == TLS_GROUP_X25519_MLKEM768 && peer_pub.len() == HYBRID_PUBKEY_LEN {
+            let mut pk_arr = [0u8; HYBRID_PUBKEY_LEN];
+            pk_arr.copy_from_slice(peer_pub);
+            if let Ok((ct, ss)) = MlKem768X25519::encapsulate(&pk_arr) {
+                negotiated_kex = Some((group_code, ct.to_vec(), ss.to_vec()));
+                break;
+            }
+        } else if let Some(named_grp) = map_wire_named_group(group_code)
+            && let Some(kx) = provider.kx_groups.iter().find(|g| g.name() == named_grp)
+        {
+            let active = kx
+                .start()
+                .map_err(|e| anyhow!("TLS 1.3 ECH ECDHE start failed: {e}"))?;
+            let srv_pub = active.pub_key().to_vec();
+            let ss = active
+                .complete(peer_pub)
+                .map_err(|e| anyhow!("TLS 1.3 ECH ECDHE complete failed: {e}"))?;
+            negotiated_kex = Some((group_code, srv_pub, ss.secret_bytes().to_vec()));
+            break;
+        }
+    }
+    let (selected_group, server_keyshare, shared_secret) = negotiated_kex.ok_or_else(|| {
+        anyhow!("ECH ClientHelloInner offered no supported key_share (X25519 / P-256 / P-384 / X25519MLKEM768)")
+    })?;
+
+    // 3. Negotiate ALPN
+    let negotiated_alpn: Option<String> =
+        if !server_alpn_protocols.is_empty() && !client_alpns.is_empty() {
+            let matched = server_alpn_protocols
+                .iter()
+                .find(|sa| client_alpns.iter().any(|ca| ca.as_slice() == sa.as_slice()))
+                .ok_or_else(|| anyhow!("TLS 1.3 ECH no_application_protocol: ALPN mismatch"))?;
+            Some(
+                std::str::from_utf8(matched)
+                    .map_err(|_| anyhow!("non-UTF8 negotiated ALPN"))?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+    // 4. Select TLS 1.3 CertificateVerify signer
+    if client_sig_schemes.is_empty() {
+        client_sig_schemes = vec![
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ED25519,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+        ];
+    }
+    let signer = creds
+        .signing_key
+        .choose_scheme(&client_sig_schemes)
+        .ok_or_else(|| {
+            anyhow!("server private key incompatible with client TLS 1.3 signature_algorithms")
+        })?;
+    let scheme_u16 = sig_scheme_to_u16(signer.scheme())?;
+
+    // 5. Build ServerHello with RFC 9849 §7.2 `accept_confirmation` in `random[24..32]` BEFORE key schedule!
+    let mut server_random = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut server_random[..24]);
+    let sh_zeroed = build_tls13_server_hello_hs(
+        &server_random,
+        parsed.session_id,
+        suite,
+        selected_group,
+        &server_keyshare,
+    );
+    let accept_confirm = compute_ech_accept_confirmation(ch_inner_exact, &sh_zeroed)?;
+    server_random[24..32].copy_from_slice(&accept_confirm);
+    let sh_hs = build_tls13_server_hello_hs(
+        &server_random,
+        parsed.session_id,
+        suite,
+        selected_group,
+        &server_keyshare,
+    );
+
+    // 6. Initialize TLS 1.3 Handshake Key Schedule over `Transcript(ClientHelloInner || ServerHello_with_confirm)`
+    let mut transcript = Vec::with_capacity(ch_inner_exact.len() + sh_hs.len() + 2048);
+    transcript.extend_from_slice(ch_inner_exact);
+    transcript.extend_from_slice(&sh_hs);
+
+    let schedule = Tls13HandshakeSchedule::new(suite, &shared_secret, &transcript)?;
+    let mut srv_hs_cipher =
+        Tls13RecordCipher::from_traffic_secret(suite, &schedule.server_hs_traffic)?;
+    let mut cli_hs_cipher =
+        Tls13RecordCipher::from_traffic_secret(suite, &schedule.client_hs_traffic)?;
+
+    let ee_hs = build_encrypted_extensions_hs(negotiated_alpn.as_deref());
+    transcript.extend_from_slice(&ee_hs);
+
+    let cert_hs = build_certificate_chain_hs(&creds.cert_chain);
+    transcript.extend_from_slice(&cert_hs);
+
+    let cert_thash = tls13_transcript_hash(suite, &transcript)?;
+    let cv_input = build_server_cert_verify_input(&cert_thash);
+    let signature = signer
+        .sign(&cv_input)
+        .map_err(|e| anyhow!("TLS 1.3 ECH CertificateVerify signing failed: {e}"))?;
+    let cv_hs = build_certificate_verify_with_scheme_hs(scheme_u16, &signature);
+    transcript.extend_from_slice(&cv_hs);
+
+    let pre_fin_thash = tls13_transcript_hash(suite, &transcript)?;
+    let srv_fin_verify = Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+        suite,
+        &schedule.server_hs_traffic,
+        &pre_fin_thash,
+    )?;
+    let srv_fin_hs = build_finished_hs(&srv_fin_verify);
+    transcript.extend_from_slice(&srv_fin_hs);
+
+    let through_srv_fin_thash = tls13_transcript_hash(suite, &transcript)?;
+
+    // 7. Emit ServerHello + ChangeCipherSpec + Encrypted(EE, Certificate, CertificateVerify, Finished)
+    let mut flight = BytesMut::with_capacity(256 + cert_hs.len() + cv_hs.len());
+    flight.put_u8(0x16);
+    flight.put_u16(0x0303);
+    flight.put_u16(sh_hs.len() as u16);
+    flight.put_slice(&sh_hs);
+    flight.put_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+
+    srv_hs_cipher.encrypt_record(0x16, &ee_hs, 0, &mut flight)?;
+    srv_hs_cipher.encrypt_record(0x16, &cert_hs, 0, &mut flight)?;
+    srv_hs_cipher.encrypt_record(0x16, &cv_hs, 0, &mut flight)?;
+    srv_hs_cipher.encrypt_record(0x16, &srv_fin_hs, 0, &mut flight)?;
+
+    stream.write_all(&flight).await?;
+    stream.flush().await?;
+
+    // 8. Read & verify Client Finished
+    let expected_cli_fin = Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+        suite,
+        &schedule.client_hs_traffic,
+        &through_srv_fin_thash,
+    )?;
+    let mut rbuf = SlidingReadBuf::with_capacity(4096);
+    if !trailing_wire.is_empty() {
+        rbuf.extend_from_slice(&trailing_wire);
+    }
+    let mut cli_hs_buf = BytesMut::with_capacity(64);
+    let mut cli_fin_verified = false;
+
+    while !cli_fin_verified {
+        let rec_hdr: [u8; 5] = rbuf.fill_exact(&mut stream, 5).await?.try_into().unwrap();
+        let rlen = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
+        rbuf.fill_exact(&mut stream, 5 + rlen).await?;
+
+        if rec_hdr[0] == 0x14 {
+            rbuf.consume(5 + rlen);
+            continue;
+        }
+        if rec_hdr[0] != 0x17 {
+            bail!(
+                "expected encrypted TLS 1.3 Client Finished record (0x17), got 0x{:02x}",
+                rec_hdr[0]
+            );
+        }
+        let mut ct = rbuf.as_slice()[5..5 + rlen].to_vec();
+        rbuf.consume(5 + rlen);
+
+        let (inner_type, plain) = cli_hs_cipher.decrypt_record(&rec_hdr, &mut ct)?;
+        if inner_type == 0x15 {
+            bail!("client aborted ECH TLS 1.3 handshake with TLS alert");
+        }
+        if inner_type != 0x16 {
+            bail!("unexpected inner TLS 1.3 record type 0x{inner_type:02x} before Client Finished");
+        }
+        cli_hs_buf.extend_from_slice(&plain);
+
+        while cli_hs_buf.len() >= 4 {
+            let msg_type = cli_hs_buf[0];
+            let msg_len = ((cli_hs_buf[1] as usize) << 16)
+                | ((cli_hs_buf[2] as usize) << 8)
+                | (cli_hs_buf[3] as usize);
+            if cli_hs_buf.len() < 4 + msg_len {
+                break;
+            }
+            let msg = cli_hs_buf.split_to(4 + msg_len);
+            if msg_type != 0x14 || msg_len != expected_cli_fin.len() {
+                bail!("unexpected handshake message 0x{msg_type:02x} (expected Client Finished)");
+            }
+            let mut diff = 0u8;
+            for i in 0..expected_cli_fin.len() {
+                diff |= msg[4 + i] ^ expected_cli_fin[i];
+            }
+            if diff != 0 {
+                bail!("TLS 1.3 ECH Client Finished verify_data mismatch");
+            }
+            cli_fin_verified = true;
+        }
+    }
+
+    if !cli_hs_buf.is_empty() {
+        bail!("unexpected trailing handshake bytes after Client Finished");
+    }
+
+    let (cli_app_cipher, srv_app_cipher) =
+        schedule.derive_application_ciphers(&through_srv_fin_thash)?;
+    let tls13_stream =
+        RealityStream::new(stream, cli_app_cipher, srv_app_cipher, rbuf.take_remaining());
+    let vision_ctrl = tls13_stream.direct_control();
+
+    Ok(NativeEchTls13ServerOutput {
+        stream: Box::new(tls13_stream),
+        inner_sni,
+        negotiated_alpn,
+        vision_ctrl,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport::tls::inbound::ech::confirm::{
-        compute_ech_accept_confirmation, patch_server_hello_record_in_place,
+        compute_ech_accept_confirmation, patch_server_hello_handshake_in_place,
+        patch_server_hello_record_in_place,
     };
 
     #[test]
@@ -951,5 +1457,374 @@ mod tests {
             patch_server_hello_handshake_in_place(&quic_inner_hs, &mut fake_quic_sh_hs).unwrap();
         assert!(patched);
         assert_eq!(&fake_quic_sh_hs[30..38], &expected_confirm);
+    }
+
+    #[tokio::test]
+    async fn test_real_tls13_ech_full_handshake_accept_confirmation_cert_verify_and_app_data() {
+        use rustls::RootCertStore;
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::transport::reality::hello::parse_reality_server_hello;
+        use crate::transport::tls::{
+            TlsInbound, TlsInboundConfig, build_server_tls_config, ensure_rustls_crypto_provider,
+            generate_self_signed_cert,
+        };
+        use crate::{ConnectionMeta, InboundTransportLayer};
+
+        ensure_rustls_crypto_provider();
+        let (certs, key) =
+            generate_self_signed_cert(&["secret-inner.ech.local".to_string()]).unwrap();
+        let srv_cfg =
+            build_server_tls_config(certs.clone(), key, &["h2".to_string(), "http/1.1".to_string()])
+                .unwrap();
+
+        let (ech_entry, ech_pem) = generate_ech_keypair(19, "public-cover.example.com");
+        let interceptor = EchServerInterceptor::from_pem_or_base64(&ech_pem).unwrap();
+        let inbound = TlsInbound::new(TlsInboundConfig::new(srv_cfg).with_ech(Some(interceptor)));
+
+        // Exercise ALL THREE TLS 1.3 cipher suites (`0x1301`, `0x1302` SHA-384, `0x1303`) AND both `X25519` (`0x001D`) and `P-256` (`0x0017`)!
+        for (suite, group_code, named_group) in [
+            (TLS13_AES_128_GCM_SHA256, 0x001Du16, NamedGroup::X25519),
+            (TLS13_AES_256_GCM_SHA384, 0x0017u16, NamedGroup::secp256r1),
+            (TLS13_CHACHA20_POLY1305_SHA256, 0x001Du16, NamedGroup::X25519),
+        ] {
+            let provider = ring_crypto_provider();
+            let kx = provider
+                .kx_groups
+                .iter()
+                .find(|g| g.name() == named_group)
+                .unwrap();
+            let cli_active_kx = kx.start().unwrap();
+            let cli_pub = cli_active_kx.pub_key().to_vec();
+
+            let mut inner_random = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut inner_random);
+            let mut outer_random = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut outer_random);
+            let mut outer_sid = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut outer_sid);
+
+            let suites = suite.to_be_bytes();
+            let alpn_payload: &[u8] = &[0x00, 0x03, 0x02, b'h', b'2'];
+            let sig_algs_payload: &[u8] = &[0x00, 0x06, 0x04, 0x03, 0x05, 0x03, 0x08, 0x07];
+            let mut ks_payload = BytesMut::new();
+            ks_payload.put_u16((4 + cli_pub.len()) as u16);
+            ks_payload.put_u16(group_code);
+            ks_payload.put_u16(cli_pub.len() as u16);
+            ks_payload.put_slice(&cli_pub);
+
+            // Construct `EncodedClientHelloInner` referencing ALPN, SupportedVersions, SigAlgs, KeyShare via `0xFD00` OuterExtensions!
+            let inner_host = b"secret-inner.ech.local";
+            let mut inner_exts = BytesMut::new();
+            inner_exts.put_u16(0x0000);
+            inner_exts.put_u16((5 + inner_host.len()) as u16);
+            inner_exts.put_u16((3 + inner_host.len()) as u16);
+            inner_exts.put_u8(0x00);
+            inner_exts.put_u16(inner_host.len() as u16);
+            inner_exts.put_slice(inner_host);
+            // Inner ECH marker `0xFE0D = [0x01]`
+            inner_exts.put_u16(TLS_EXT_ECH);
+            inner_exts.put_u16(1);
+            inner_exts.put_u8(0x01);
+            // `ech_outer_extensions` (`0xFD00`) -> `[0x0010, 0x002B, 0x000D, 0x0033]`
+            inner_exts.put_u16(TLS_EXT_ECH_OUTER_EXTENSIONS);
+            inner_exts.put_u16(9);
+            inner_exts.put_u8(8);
+            inner_exts.put_u16(0x0010);
+            inner_exts.put_u16(0x002B);
+            inner_exts.put_u16(0x000D);
+            inner_exts.put_u16(0x0033);
+
+            let mut encoded_inner = BytesMut::new();
+            encoded_inner.put_u16(0x0303);
+            encoded_inner.put_slice(&inner_random);
+            encoded_inner.put_u8(0); // empty legacy_session_id in EncodedClientHelloInner
+            encoded_inner.put_u16(2);
+            encoded_inner.put_slice(&suites);
+            encoded_inner.put_u8(1);
+            encoded_inner.put_u8(0x00);
+            encoded_inner.put_u16(inner_exts.len() as u16);
+            encoded_inner.put_slice(&inner_exts);
+            encoded_inner.put_bytes(0, 8); // ECH zero padding
+
+            let ct_len = encoded_inner.len() + 16;
+
+            // Build `ClientHelloOuter`
+            let mut outer_exts = BytesMut::new();
+            let ob = ech_entry.public_name.as_bytes();
+            outer_exts.put_u16(0x0000);
+            outer_exts.put_u16((5 + ob.len()) as u16);
+            outer_exts.put_u16((3 + ob.len()) as u16);
+            outer_exts.put_u8(0x00);
+            outer_exts.put_u16(ob.len() as u16);
+            outer_exts.put_slice(ob);
+
+            outer_exts.put_u16(0x0010);
+            outer_exts.put_u16(alpn_payload.len() as u16);
+            outer_exts.put_slice(alpn_payload);
+
+            outer_exts.put_slice(&[0x00, 0x2B, 0x00, 0x03, 0x02, 0x03, 0x04]);
+
+            outer_exts.put_u16(0x000D);
+            outer_exts.put_u16(sig_algs_payload.len() as u16);
+            outer_exts.put_slice(sig_algs_payload);
+
+            outer_exts.put_u16(0x0033);
+            outer_exts.put_u16(ks_payload.len() as u16);
+            outer_exts.put_slice(&ks_payload);
+
+            let ech_ext_pos = outer_exts.len();
+            let ech_data_len = 1 + 2 + 2 + 1 + 2 + 32 + 2 + ct_len;
+            outer_exts.put_u16(TLS_EXT_ECH);
+            outer_exts.put_u16(ech_data_len as u16);
+            outer_exts.put_u8(0x00);
+            outer_exts.put_u16(HPKE_KDF_HKDF_SHA256);
+            outer_exts.put_u16(HPKE_AEAD_AES_128_GCM);
+            outer_exts.put_u8(ech_entry.config_id);
+            outer_exts.put_u16(32);
+            outer_exts.put_bytes(0, 32);
+            outer_exts.put_u16(ct_len as u16);
+            outer_exts.put_bytes(0, ct_len);
+
+            let mut outer_body = BytesMut::new();
+            outer_body.put_u16(0x0303);
+            outer_body.put_slice(&outer_random);
+            outer_body.put_u8(32);
+            outer_body.put_slice(&outer_sid);
+            outer_body.put_u16(2);
+            outer_body.put_slice(&suites);
+            outer_body.put_u8(1);
+            outer_body.put_u8(0x00);
+            let exts_off = outer_body.len() + 2;
+            outer_body.put_u16(outer_exts.len() as u16);
+            outer_body.put_slice(&outer_exts);
+
+            let (enc, hpke_ss) = hpke::dhkem_x25519_encap(&ech_entry.pk_x25519).unwrap();
+            let enc_off = exts_off + ech_ext_pos + 4 + 8;
+            outer_body[enc_off..enc_off + 32].copy_from_slice(&enc);
+            let mut hpke_ctx = hpke::HpkeAeadContext::key_schedule_base(
+                HPKE_KDF_HKDF_SHA256,
+                HPKE_AEAD_AES_128_GCM,
+                &hpke_ss,
+                &ech_entry.hpke_info(),
+            )
+            .unwrap();
+            let ct = hpke_ctx.seal(&outer_body, &encoded_inner).unwrap();
+            let pay_off = enc_off + 32 + 2;
+            outer_body[pay_off..pay_off + ct_len].copy_from_slice(&ct);
+
+            let outer_hs_len = outer_body.len();
+            let mut outer_rec = Vec::with_capacity(9 + outer_hs_len);
+            outer_rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+            outer_rec.extend_from_slice(&((4 + outer_hs_len) as u16).to_be_bytes());
+            outer_rec.push(0x01);
+            outer_rec.push(((outer_hs_len >> 16) & 0xFF) as u8);
+            outer_rec.push(((outer_hs_len >> 8) & 0xFF) as u8);
+            outer_rec.push((outer_hs_len & 0xFF) as u8);
+            outer_rec.extend_from_slice(&outer_body);
+
+            // Reconstruct the exact `ClientHelloInner` handshake message on the client side for transcript verification
+            let parsed_outer_for_cli = parse_client_hello_body(&outer_body).unwrap();
+            let ch_inner_body =
+                reconstruct_client_hello_inner_body(&encoded_inner[..encoded_inner.len() - 8], &parsed_outer_for_cli)
+                    .unwrap();
+            let mut ch_inner_hs = Vec::with_capacity(4 + ch_inner_body.len());
+            ch_inner_hs.push(0x01);
+            ch_inner_hs.push(((ch_inner_body.len() >> 16) & 0xFF) as u8);
+            ch_inner_hs.push(((ch_inner_body.len() >> 8) & 0xFF) as u8);
+            ch_inner_hs.push((ch_inner_body.len() & 0xFF) as u8);
+            ch_inner_hs.extend_from_slice(&ch_inner_body);
+
+            let (mut c_raw, s_raw) = tokio::io::duplex(64 * 1024);
+            let in_c = inbound.clone();
+            let srv_task = tokio::spawn(async move {
+                let meta = ConnectionMeta::new("198.51.100.77:51234".parse().unwrap(), "tcp");
+                let (mut srv_stream, srv_meta) = in_c.upgrade(Box::new(s_raw), meta).await.unwrap();
+                assert_eq!(srv_meta.sni.as_deref(), Some("secret-inner.ech.local"));
+                assert_eq!(srv_meta.alpn.as_deref(), Some("h2"));
+                assert!(srv_meta.supports_vision_direct);
+
+                let mut req = [0u8; 21];
+                srv_stream.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req, b"ech-protected-request");
+                srv_stream.write_all(b"ech-protected-response").await.unwrap();
+                srv_stream.flush().await.unwrap();
+            });
+
+            // Client sends `ClientHelloOuter`
+            c_raw.write_all(&outer_rec).await.unwrap();
+            c_raw.flush().await.unwrap();
+
+            // Client reads `ServerHello` and strictly verifies RFC 9849 §7.2 `accept_confirmation` in `ServerHello.random[24..32]`!
+            let mut sh_rec_hdr = [0u8; 5];
+            c_raw.read_exact(&mut sh_rec_hdr).await.unwrap();
+            assert_eq!(sh_rec_hdr[0], 0x16);
+            let sh_rec_len = u16::from_be_bytes([sh_rec_hdr[3], sh_rec_hdr[4]]) as usize;
+            let mut sh_hs_wire = vec![0u8; sh_rec_len];
+            c_raw.read_exact(&mut sh_hs_wire).await.unwrap();
+
+            let expected_confirm =
+                compute_ech_accept_confirmation(&ch_inner_hs, &sh_hs_wire).unwrap();
+            assert_eq!(
+                &sh_hs_wire[30..38],
+                &expected_confirm,
+                "ServerHello.random[24..32] must equal RFC 9849 accept_confirmation"
+            );
+
+            let parsed_sh = parse_reality_server_hello(&sh_hs_wire).unwrap();
+            assert_eq!(parsed_sh.cipher_suite, suite);
+            assert_eq!(parsed_sh.selected_group, group_code);
+
+            // Derive TLS 1.3 Handshake keys over `Transcript(ClientHelloInner || ServerHello_with_confirm)`!
+            let shared_secret = cli_active_kx
+                .complete(&parsed_sh.server_keyshare)
+                .unwrap()
+                .secret_bytes()
+                .to_vec();
+            let mut transcript = Vec::new();
+            transcript.extend_from_slice(&ch_inner_hs);
+            transcript.extend_from_slice(&sh_hs_wire);
+
+            let schedule =
+                Tls13HandshakeSchedule::new(suite, &shared_secret, &transcript).unwrap();
+            let mut srv_hs_cipher =
+                Tls13RecordCipher::from_traffic_secret(suite, &schedule.server_hs_traffic).unwrap();
+            let mut cli_hs_cipher =
+                Tls13RecordCipher::from_traffic_secret(suite, &schedule.client_hs_traffic).unwrap();
+
+            let mut roots = RootCertStore::empty();
+            roots.add(certs[0].clone()).unwrap();
+            let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                std::sync::Arc::new(roots),
+                ring_crypto_provider(),
+            )
+            .build()
+            .unwrap();
+
+            let mut hs_buf = BytesMut::new();
+            let mut leaf_cert_der: Option<Vec<u8>> = None;
+            let mut cv_verified = false;
+            let mut srv_fin_verified = false;
+
+            while !srv_fin_verified {
+                let mut rh = [0u8; 5];
+                c_raw.read_exact(&mut rh).await.unwrap();
+                let rl = u16::from_be_bytes([rh[3], rh[4]]) as usize;
+                let mut rb = vec![0u8; rl];
+                c_raw.read_exact(&mut rb).await.unwrap();
+                if rh[0] == 0x14 {
+                    continue;
+                }
+                assert_eq!(rh[0], 0x17);
+                let (it, pt) = srv_hs_cipher.decrypt_record(&rh, &mut rb).unwrap();
+                assert_eq!(it, 0x16);
+                hs_buf.extend_from_slice(&pt);
+
+                while hs_buf.len() >= 4 {
+                    let mt = hs_buf[0];
+                    let ml = ((hs_buf[1] as usize) << 16)
+                        | ((hs_buf[2] as usize) << 8)
+                        | (hs_buf[3] as usize);
+                    if hs_buf.len() < 4 + ml {
+                        break;
+                    }
+                    let msg = hs_buf.split_to(4 + ml);
+                    let body = &msg[4..];
+                    match mt {
+                        0x08 => {
+                            transcript.extend_from_slice(&msg);
+                        }
+                        0x0B => {
+                            let c_len = ((body[4] as usize) << 16)
+                                | ((body[5] as usize) << 8)
+                                | (body[6] as usize);
+                            let der = body[7..7 + c_len].to_vec();
+                            webpki_verifier
+                                .verify_server_cert(
+                                    &CertificateDer::from(der.clone()),
+                                    &[],
+                                    &ServerName::try_from("secret-inner.ech.local").unwrap(),
+                                    &[],
+                                    UnixTime::now(),
+                                )
+                                .expect("ECH inner certificate must pass WebPKI verification");
+                            leaf_cert_der = Some(der);
+                            transcript.extend_from_slice(&msg);
+                        }
+                        0x0F => {
+                            let scheme_code = u16::from_be_bytes([body[0], body[1]]);
+                            let sig_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+                            let sig = &body[4..4 + sig_len];
+                            let scheme = map_tls13_sig_scheme(scheme_code).unwrap();
+                            let th = tls13_transcript_hash(suite, &transcript).unwrap();
+                            let to_verify = build_server_cert_verify_input(&th);
+
+                            let (_, x509) = x509_parser::parse_x509_certificate(
+                                leaf_cert_der.as_deref().unwrap(),
+                            )
+                            .unwrap();
+                            let spki_key = x509.public_key().subject_public_key.data.as_ref();
+                            let algs = ring_crypto_provider()
+                                .signature_verification_algorithms
+                                .mapping
+                                .iter()
+                                .find(|(s, _)| *s == scheme)
+                                .map(|(_, algs)| *algs)
+                                .unwrap();
+                            assert!(
+                                algs.iter()
+                                    .any(|a| a.verify_signature(spki_key, &to_verify, sig).is_ok()),
+                                "CertificateVerify ECDSA signature must verify over ECH transcript"
+                            );
+                            cv_verified = true;
+                            transcript.extend_from_slice(&msg);
+                        }
+                        0x14 => {
+                            assert!(cv_verified);
+                            let pre_fin_th = tls13_transcript_hash(suite, &transcript).unwrap();
+                            let exp_fin =
+                                Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+                                    suite,
+                                    &schedule.server_hs_traffic,
+                                    &pre_fin_th,
+                                )
+                                .unwrap();
+                            assert_eq!(body, exp_fin.as_slice());
+                            transcript.extend_from_slice(&msg);
+                            srv_fin_verified = true;
+                        }
+                        _ => transcript.extend_from_slice(&msg),
+                    }
+                }
+            }
+
+            let through_fin_th = tls13_transcript_hash(suite, &transcript).unwrap();
+            let cli_fin_vd = Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+                suite,
+                &schedule.client_hs_traffic,
+                &through_fin_th,
+            )
+            .unwrap();
+            let mut cli_fin_wire = BytesMut::new();
+            cli_fin_wire.put_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+            cli_hs_cipher
+                .encrypt_record(0x16, &build_finished_hs(&cli_fin_vd), 0, &mut cli_fin_wire)
+                .unwrap();
+            c_raw.write_all(&cli_fin_wire).await.unwrap();
+            c_raw.flush().await.unwrap();
+
+            let (c_app, s_app) = schedule.derive_application_ciphers(&through_fin_th).unwrap();
+            let mut cli_tls = RealityStream::new(c_raw, s_app, c_app, Bytes::new());
+
+            cli_tls.write_all(b"ech-protected-request").await.unwrap();
+            cli_tls.flush().await.unwrap();
+            let mut resp = [0u8; 22];
+            cli_tls.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"ech-protected-response");
+
+            srv_task.await.unwrap();
+        }
     }
 }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use soga_config::AccessLogConf;
 use tracing::warn;
 
@@ -10,6 +10,26 @@ pub mod file;
 use crate::access_log::sink::AccessLogSink;
 pub use clickhouse::ClickHouseAccessLogSink;
 pub use file::FileAccessLogSink;
+
+/// Strictly validates `conf` for transactional `SIGUSR1` hot-reload preflight checks (`Services::reload`).
+pub fn validate_local_sink_conf(conf: &AccessLogConf) -> Result<()> {
+    if !conf.enable {
+        return Ok(());
+    }
+    if conf.mode.eq_ignore_ascii_case("clickhouse") {
+        if conf.clickhouse_url.trim().is_empty() {
+            bail!("access_log_clickhouse_addr is empty or invalid");
+        }
+        ClickHouseAccessLogSink::validate_conf(conf)
+    } else {
+        let dir = conf.dir.trim();
+        if dir.is_empty() {
+            bail!("access_log_dir is empty or invalid");
+        }
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create access_log_dir '{dir}'"))
+    }
+}
 
 /// Builds the configured local access log sink (`"local"` hourly rotating file or `"clickhouse"` HTTP batcher),
 /// returning `Ok(None)` when disabled, misconfigured, or writer startup fails (`..`, `..`).

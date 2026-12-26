@@ -451,7 +451,7 @@ pub struct XhttpExtra {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub x_padding_bytes: Option<RangeParam>,
-    #[serde(default)]
+    #[serde(default, alias = "noSSEHeader")]
     pub no_sse_header: bool,
     #[serde(default)]
     pub sc_max_each_post_bytes: Option<RangeParam>,
@@ -469,11 +469,11 @@ pub struct XhttpExtra {
     pub x_padding_placement: String,
     #[serde(default)]
     pub x_padding_method: String,
-    #[serde(default)]
+    #[serde(default, alias = "uplinkHTTPMethod")]
     pub uplink_http_method: String,
-    #[serde(default)]
+    #[serde(default, alias = "sessionIDPlacement", alias = "sessionIdPlacement")]
     pub session_placement: String,
-    #[serde(default)]
+    #[serde(default, alias = "sessionIDKey", alias = "sessionIdKey")]
     pub session_key: String,
     #[serde(default)]
     pub seq_placement: String,
@@ -675,4 +675,38 @@ pub trait OutboundConnector: Send + Sync {
         &'a self,
         meta: &'a ConnectionMeta,
     ) -> BoxFuture<'a, Result<BoxDatagram>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_xhttp_extra_session_id_and_acronym_aliases() {
+        let parsed: XhttpExtra = serde_json::from_str(
+            r#"{
+                "noSSEHeader": true,
+                "uplinkHTTPMethod": "PUT",
+                "sessionIDPlacement": "header",
+                "sessionIDKey": "X-Session-ID",
+                "xPaddingBytes": "100-500"
+            }"#,
+        )
+        .expect("deserialize uppercase ID aliases");
+        assert!(parsed.no_sse_header);
+        assert_eq!(parsed.uplink_http_method, "PUT");
+        assert_eq!(parsed.session_placement, "header");
+        assert_eq!(parsed.session_key, "X-Session-ID");
+        assert_eq!(parsed.x_padding_bytes, Some(RangeParam::range(100, 500)));
+
+        let parsed_camel: XhttpExtra = serde_json::from_str(
+            r#"{
+                "sessionIdPlacement": "cookie",
+                "sessionIdKey": "sid"
+            }"#,
+        )
+        .expect("deserialize mixed-case Id aliases");
+        assert_eq!(parsed_camel.session_placement, "cookie");
+        assert_eq!(parsed_camel.session_key, "sid");
+    }
 }

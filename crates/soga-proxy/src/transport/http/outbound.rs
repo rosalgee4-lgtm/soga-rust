@@ -55,10 +55,13 @@ impl OutboundTransportLayer for HttpOutbound {
         _meta: &'a ConnectionMeta,
     ) -> BoxFuture<'a, Result<BoxStream>> {
         Box::pin(async move {
-            let path = if self.config.path.is_empty() {
-                "/"
+            let trimmed_path = self.config.path.trim();
+            let path = if trimmed_path.is_empty() {
+                std::borrow::Cow::Borrowed("/")
+            } else if trimmed_path.starts_with('/') {
+                std::borrow::Cow::Borrowed(trimmed_path)
             } else {
-                self.config.path.as_str()
+                std::borrow::Cow::Owned(format!("/{trimmed_path}"))
             };
             let host = if !self.config.host.is_empty() {
                 self.config.host.clone()
@@ -137,5 +140,36 @@ mod tests {
             assert!(res.is_err());
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_http_path_without_leading_slash_auto_normalized() {
+        use crate::InboundTransportLayer;
+        use crate::transport::http::{HttpInbound, HttpInboundConfig};
+
+        let (c_raw, s_raw) = tokio::io::duplex(8192);
+        let inbound = HttpInbound::new(HttpInboundConfig {
+            path: "http-no-slash".to_string(),
+            host: None,
+            accept_proxy_headers: false,
+        });
+        let outbound = HttpOutbound::new(HttpOutboundConfig {
+            path: "http-no-slash".to_string(),
+            ..HttpOutboundConfig::default()
+        });
+
+        let target = TargetAddr::new("example.com", 443);
+        let meta = ConnectionMeta::new("127.0.0.1:50002".parse().unwrap(), "tcp");
+
+        let (c_res, s_res) = tokio::join!(
+            outbound.wrap_stream(Box::new(c_raw), &target, &meta),
+            inbound.upgrade(Box::new(s_raw), meta.clone()),
+        );
+        let mut cli = c_res.unwrap();
+        let (mut srv, _) = s_res.unwrap();
+        cli.write_all(b"ok").await.unwrap();
+        let mut got = [0u8; 2];
+        srv.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ok");
     }
 }

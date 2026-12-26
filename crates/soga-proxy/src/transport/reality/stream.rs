@@ -1,7 +1,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -26,6 +26,7 @@ pub struct RealityStream<S = BoxStream> {
     plain_pos: usize,
     write_buf: PooledBuf,
     write_pos: usize,
+    write_waker: Option<Waker>,
     direct_ctrl: Arc<VisionDirectControl>,
     eof: bool,
     close_notify_sent: bool,
@@ -51,9 +52,17 @@ impl<S> RealityStream<S> {
             plain_pos: 0,
             write_buf: PooledBuf::acquire(REALITY_RECORD_BUF_CAP),
             write_pos: 0,
+            write_waker: None,
             direct_ctrl: VisionDirectControl::new(),
             eof: false,
             close_notify_sent: false,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -109,10 +118,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityStream<S> {
         let this = self.get_mut();
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
-        }
-
-        if this_has_pending_tx(this.write_pos, this.write_buf.len()) {
-            let _ = this.poll_drain_write_buf(cx, "REALITY stream write zero");
         }
 
         loop {
@@ -248,15 +253,35 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityStream<S> {
         let this = self.get_mut();
 
         if this_has_pending_tx(this.write_pos, this.write_buf.len()) {
-            std::task::ready!(this.poll_drain_write_buf(cx, "REALITY stream write zero"))?;
+            match this.poll_drain_write_buf(cx, "REALITY stream write zero") {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {}
+            }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
         if this.direct_ctrl.is_write_direct() {
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
+            return match Pin::new(&mut this.inner).poll_write(cx, buf) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            };
         }
 
         let chunk = buf.len().min(MAX_TLS13_APP_PLAINTEXT);
@@ -267,19 +292,36 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityStream<S> {
             .map_err(|e| io::Error::other(e.to_string()))?;
 
         if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx, "REALITY stream write zero") {
+            this.write_waker = None;
             return Poll::Ready(Err(e));
         }
+        this.write_waker = None;
         Poll::Ready(Ok(chunk))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match this.poll_drain_write_buf(cx, "REALITY stream flush zero") {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -293,14 +335,92 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityStream<S> {
         }
         while this_has_pending_tx(this.write_pos, this.write_buf.len()) {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => break,
                 Poll::Ready(Ok(n)) => this.write_pos += n,
             }
         }
         this.write_buf.clear();
         this.write_pos = 0;
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::transport::reality::tls13::TLS13_AES_256_GCM_SHA384;
+
+    #[tokio::test]
+    async fn test_reality_stream_split_duplex64_sha384_never_clobbers_write_waker() {
+        let c2s_sec = [0x11u8; 48];
+        let s2c_sec = [0x22u8; 48];
+
+        let (c_raw, s_raw) = tokio::io::duplex(64);
+        let mut cli = RealityStream::new(
+            c_raw,
+            Tls13RecordCipher::from_traffic_secret(TLS13_AES_256_GCM_SHA384, &s2c_sec).unwrap(),
+            Tls13RecordCipher::from_traffic_secret(TLS13_AES_256_GCM_SHA384, &c2s_sec).unwrap(),
+            Bytes::new(),
+        );
+        let srv = RealityStream::new(
+            s_raw,
+            Tls13RecordCipher::from_traffic_secret(TLS13_AES_256_GCM_SHA384, &c2s_sec).unwrap(),
+            Tls13RecordCipher::from_traffic_secret(TLS13_AES_256_GCM_SHA384, &s2c_sec).unwrap(),
+            Bytes::new(),
+        );
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+
+        let large = vec![0xA5u8; 8192];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut b = [0u8; 4];
+            srv_rd.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ping");
+        });
+        tokio::task::yield_now().await;
+
+        cli.write_all(b"ping").await.unwrap();
+        cli.flush().await.unwrap();
+        r_task.await.unwrap();
+
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), cli.read_to_end(&mut downloaded))
+            .await
+            .expect("RealityStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        assert_eq!(downloaded, expected);
     }
 }

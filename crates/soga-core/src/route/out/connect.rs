@@ -1467,7 +1467,11 @@ impl CompiledOutbound {
                     global_padding: true,
                     authenticated_length: raw.authenticated_length,
                 };
-                Arc::new(VmessOutbound::with_lower(cfg, lower).with_alter_id(raw.alter_id))
+                Arc::new(
+                    VmessOutbound::with_lower(cfg, lower)
+                        .with_alter_id(raw.alter_id)
+                        .with_xudp(raw.xudp),
+                )
             }
             OutboundKind::Vless => {
                 let uuid = PanelCredential::Uuid(raw.uuid.trim().to_string())
@@ -1650,6 +1654,60 @@ impl CompiledOutbound {
     pub fn set_healthy(&self, next: bool) -> Option<bool> {
         let prev = self.healthy.swap(next, Ordering::AcqRel);
         (prev != next).then_some(next)
+    }
+
+    /// Constructs a built-in `"direct"` [`CompiledOutbound`] inheriting global `soga.conf` socket and DNS settings.
+    pub fn builtin_direct(conf: &Conf, dns: Option<Arc<DnsResolver>>) -> Arc<Self> {
+        let dialer = Arc::new(DualSourceDialer::from_global_conf(conf, dns));
+        let dns_strategy = dialer.dns_strategy();
+        Arc::new(Self {
+            name: "direct".to_string(),
+            kind: OutboundKind::Direct,
+            dns_strategy,
+            use_tls: false,
+            skip_cert_verify: false,
+            sni: None,
+            send_tcp_pp: None,
+            send_udp_ppv2: false,
+            probe_target: None,
+            probe_is_udp_only: false,
+            healthy: AtomicBool::new(true),
+            connector: dialer,
+        })
+    }
+
+    /// Constructs a built-in `"block"` [`CompiledOutbound`] rejecting all TCP/UDP connections immediately.
+    pub fn builtin_block() -> Arc<Self> {
+        Arc::new(Self {
+            name: "block".to_string(),
+            kind: OutboundKind::Block,
+            dns_strategy: DnsStrategy::Ipv4First,
+            use_tls: false,
+            skip_cert_verify: false,
+            sni: None,
+            send_tcp_pp: None,
+            send_udp_ppv2: false,
+            probe_target: None,
+            probe_is_udp_only: false,
+            healthy: AtomicBool::new(true),
+            connector: Arc::new(BlockOutbound {
+                name: "block".to_string(),
+            }),
+        })
+    }
+
+    /// Performs a real protocol-level UDP/QUIC session handshake (`Hysteria2` HTTP/3 `/auth` or `Mieru` UDP handshake)
+    /// within `timeout`, returning `true` only when the remote endpoint completes authentication.
+    pub async fn probe_udp_only_handshake(&self, timeout: Duration) -> bool {
+        let probe_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let meta = ConnectionMeta::new(probe_peer, "udp");
+        match tokio::time::timeout(timeout, self.connector.connect_datagram(&meta)).await {
+            Ok(Ok(dgram)) => {
+                drop(dgram);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -2387,5 +2445,55 @@ mod tests {
         })
         .await
         .expect("socks5 + mieru udp dns test timed out");
+    }
+
+    #[tokio::test]
+    async fn test_direct_outbound_with_server_restores_udp_reply_source_addr() {
+        let conf = load_with_env(&CliArgs::default(), Some("nodes=ss:1"), &[]).unwrap();
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_port = udp_srv.local_addr().unwrap().port();
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            for _ in 0..2 {
+                let (n, peer) = udp_srv.recv_from(&mut buf).await.unwrap();
+                udp_srv.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+
+        let meta = ConnectionMeta::new("198.51.100.5:42000".parse().unwrap(), "udp");
+
+        // 1. `type = "direct"` with `server` + `port > 0` (`FixedOutbound`)
+        let raw_fixed = RawOut {
+            name: "direct-fixed-dns".to_string(),
+            out_type: "direct".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: PortField::Single(srv_port),
+            ..RawOut::default()
+        };
+        let out_fixed = CompiledOutbound::build(&raw_fixed, 0, &conf).unwrap();
+        let dgram_fixed = out_fixed.connect_datagram(&meta).await.unwrap();
+        let orig1 = TargetAddr::new("8.8.8.8", 53);
+        dgram_fixed.send_to(b"fixed-q", &orig1).await.unwrap();
+        let (rep1, src1) = dgram_fixed.recv_from().await.unwrap();
+        assert_eq!(rep1.as_ref(), b"fixed-q");
+        assert_eq!(src1, orig1);
+
+        // 2. `type = "direct"` with `server` and `port = 0` (`RedirectOutbound` preserving port)
+        let raw_redir = RawOut {
+            name: "direct-host-redir".to_string(),
+            out_type: "direct".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: PortField::Single(0),
+            ..RawOut::default()
+        };
+        let out_redir = CompiledOutbound::build(&raw_redir, 1, &conf).unwrap();
+        let dgram_redir = out_redir.connect_datagram(&meta).await.unwrap();
+        let orig2 = TargetAddr::new("9.9.9.9", srv_port);
+        dgram_redir.send_to(b"redir-q", &orig2).await.unwrap();
+        let (rep2, src2) = dgram_redir.recv_from().await.unwrap();
+        assert_eq!(rep2.as_ref(), b"redir-q");
+        assert_eq!(src2, orig2);
+
+        srv_task.await.unwrap();
     }
 }

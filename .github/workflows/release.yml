@@ -21,62 +21,102 @@ env:
 jobs:
   build-linux:
     name: Build soga-linux-${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
+            runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            strip_bin: strip
-            cross: false
+            manylinux_image: quay.io/pypa/manylinux2014_x86_64
+            run_tests: true
           - arch: arm64
+            runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            strip_bin: aarch64-linux-gnu-strip
-            cross: true
+            manylinux_image: quay.io/pypa/manylinux2014_aarch64
+            run_tests: false
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install aarch64 cross-toolchain
-        if: matrix.cross
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - name: Cache Cargo artifacts
+      - name: Install Rust stable toolchain (host tests)
+        if: ${{ matrix.run_tests }}
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo test artifacts (host)
+        if: ${{ matrix.run_tests }}
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: host-test-${{ matrix.target }}
 
       - name: Run workspace unit & integration tests (x86_64)
-        if: ${{ !matrix.cross }}
+        if: ${{ matrix.run_tests }}
         run: cargo test --workspace --locked
 
-      - name: Build stripped release binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+      - name: Cache manylinux2014 Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo-manylinux
+          key: manylinux2014-cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            manylinux2014-cargo-${{ matrix.target }}-
+
+      - name: Build stripped release binary (GLIBC_2.17 manylinux2014)
         run: |
-          cargo build --release --locked --target ${{ matrix.target }}
-          ${{ matrix.strip_bin }} "target/${{ matrix.target }}/release/soga" || true
-          file "target/${{ matrix.target }}/release/soga"
-          if [ "${{ matrix.cross }}" = "false" ]; then
-            "target/${{ matrix.target }}/release/soga" -v
-            _RJEM_MALLOC_CONF="stats_print:true" "target/${{ matrix.target }}/release/soga" -v 2>&1 | grep -E "Version:|Global variable malloc_conf:"
+          mkdir -p "$HOME/.cargo-manylinux/registry" "$HOME/.cargo-manylinux/git" target-manylinux
+          docker run --rm -i \
+            -e CARGO_TERM_COLOR=always \
+            -e RUSTFLAGS="${RUSTFLAGS}" \
+            -e TARGET="${{ matrix.target }}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$PWD":/work \
+            -v "$HOME/.cargo-manylinux/registry":/root/.cargo/registry \
+            -v "$HOME/.cargo-manylinux/git":/root/.cargo/git \
+            -w /work \
+            "${{ matrix.manylinux_image }}" \
+            /bin/bash -eux <<'EOF'
+          trap 'chown -R "${HOST_UID}:${HOST_GID}" /work/target-manylinux /root/.cargo/registry /root/.cargo/git 2>/dev/null || true' EXIT
+          export PATH="/root/.cargo/bin:${PATH}"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          rustc -vV
+          gcc --version
+          CARGO_TARGET_DIR=/work/target-manylinux cargo build --release --locked --target "${TARGET}"
+          strip "/work/target-manylinux/${TARGET}/release/soga"
+          "/work/target-manylinux/${TARGET}/release/soga" -v
+          _RJEM_MALLOC_CONF="stats_print:true" "/work/target-manylinux/${TARGET}/release/soga" -v 2>&1 | grep -E "Version:|Global variable malloc_conf:"
+          EOF
+
+      - name: Verify maximum GLIBC symbol version (<= GLIBC_2.17)
+        run: |
+          BIN="target-manylinux/${{ matrix.target }}/release/soga"
+          file "$BIN"
+          readelf --version-info "$BIN"
+          if { objdump -T "$BIN"; readelf --version-info "$BIN"; } | grep -q 'GLIBC_PRIVATE'; then
+            echo "::error::Found forbidden GLIBC_PRIVATE symbol dependency in $BIN"
+            exit 1
+          fi
+          vers="$( { objdump -T "$BIN"; readelf --version-info "$BIN"; } | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV )"
+          echo "Detected GLIBC symbol versions:"
+          echo "$vers"
+          if [ -z "$vers" ]; then
+            echo "::error::No GLIBC version symbols detected in $BIN"
+            exit 1
+          fi
+          bad="$(printf '%s\n' "$vers" | awk -F'[._]' '$2 > 2 || ($2 == 2 && $3 > 17) { print }')"
+          if [ -n "$bad" ]; then
+            echo "::error::Found GLIBC version(s) newer than GLIBC_2.17: $bad"
+            exit 1
           fi
 
       - name: Package official release tarball
         run: |
           chmod +x ./scripts/package-release.sh
-          ./scripts/package-release.sh "target/${{ matrix.target }}/release/soga" "${{ matrix.arch }}" dist
+          ./scripts/package-release.sh "target-manylinux/${{ matrix.target }}/release/soga" "${{ matrix.arch }}" dist
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -93,6 +133,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - name: Download packaged artifacts
         uses: actions/download-artifact@v4

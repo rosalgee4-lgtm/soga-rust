@@ -6,7 +6,7 @@ use soga_config::{Conf, NodeSpec, ServerType};
 use soga_panel::PanelNodeConfig;
 use soga_proxy::TlsMode;
 
-use super::self_signed::{normalize_san_entry, sanitize_domain_filename};
+use super::self_signed::{normalize_san_entry, sanitize_domain_filename, to_punycode_or_lower};
 
 /// Effective certificate provisioning mode resolved for a specific `(NodeSpec, PanelNodeConfig)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,10 +159,11 @@ fn collect_effective_domains(conf: &Conf, panel_node: &PanelNodeConfig) -> Vec<S
     for source in candidates.iter().flatten() {
         let mut list = Vec::new();
         for part in source.split(',') {
-            if let Some(clean) = normalize_san_entry(part)
-                && !list.contains(&clean)
-            {
-                list.push(clean);
+            if let Some(clean) = normalize_san_entry(part) {
+                let canonical = to_punycode_or_lower(&clean);
+                if !list.contains(&canonical) {
+                    list.push(canonical);
+                }
             }
         }
         if !list.is_empty() {
@@ -172,10 +173,11 @@ fn collect_effective_domains(conf: &Conf, panel_node: &PanelNodeConfig) -> Vec<S
 
     let mut from_sni = Vec::new();
     for sni in &panel_node.server_names {
-        if let Some(clean) = normalize_san_entry(sni)
-            && !from_sni.contains(&clean)
-        {
-            from_sni.push(clean);
+        if let Some(clean) = normalize_san_entry(sni) {
+            let canonical = to_punycode_or_lower(&clean);
+            if !from_sni.contains(&canonical) {
+                from_sni.push(canonical);
+            }
         }
     }
     from_sni
@@ -430,5 +432,35 @@ mod tests {
             }
             other => panic!("expected AcmeDns01, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_chinese_idn_domain_acme_disk_paths_match_punycode_filename() {
+        let conf = load_with_env(
+            &CliArgs::default(),
+            Some("node_id=1\nlog_file_dir=/etc/soga\ncert_mode=http\ncert_domain=中文.com"),
+            &[],
+        )
+        .unwrap();
+        let mut panel_node = PanelNodeConfig::new(ServerType::Vless, 443);
+        panel_node.tls_mode = TlsMode::Tls;
+
+        let policy = resolve_node_cert_policy(
+            &conf,
+            NodeSpec::new(1, ServerType::Vless),
+            &panel_node,
+        )
+        .unwrap()
+        .expect("resolved IDN policy");
+
+        let (crt, key) = policy.acme_disk_paths().unwrap();
+        assert_eq!(crt, PathBuf::from("/etc/soga/xn--fiq228c.com.crt"));
+        assert_eq!(key, PathBuf::from("/etc/soga/xn--fiq228c.com.key"));
+
+        // Wildcard IDN under DNS-01 must also normalize consistently
+        assert_eq!(
+            sanitize_domain_filename("*.中文.com"),
+            "wildcard.xn--fiq228c.com"
+        );
     }
 }

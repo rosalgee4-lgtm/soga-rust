@@ -21,8 +21,8 @@ use crate::candidates::BanTracker;
 use crate::chain::AuthFailedWithStream;
 use crate::protocol::shadowsocks::stream::SsStream;
 use crate::protocol::shadowsocks::{
-    aes_ecb_decrypt_block, aes_ecb_encrypt_block, decode_ss2022_psk, is_ss2022_timestamp_valid,
-    ss2022_user_hash, unix_now_secs_u64,
+    aes_ecb_decrypt_block, aes_ecb_encrypt_block, decode_ss2022_user_psk,
+    is_ss2022_timestamp_valid, ss2022_user_hash, unix_now_secs_u64,
 };
 use crate::{BoxStream, ConnectionMeta, InboundOutcome, ProxyUser, TargetAddr, canonical_ip};
 
@@ -36,7 +36,7 @@ pub struct Ss2022User {
 
 impl Ss2022User {
     pub fn new(uid: u32, secret: &str, kind: AeadCipherKind) -> Result<Self> {
-        let u_psk = decode_ss2022_psk(secret, kind.key_len())?;
+        let u_psk = decode_ss2022_user_psk(secret, kind.key_len())?;
         let user_hash = ss2022_user_hash(&u_psk);
         Ok(Self {
             uid,
@@ -71,7 +71,10 @@ impl Ss2022UserSnapshot {
             } else {
                 match Ss2022User::new(u.id, secret, kind) {
                     Ok(user) => Arc::new(user),
-                    Err(_) => continue,
+                    Err(err) => {
+                        tracing::warn!("skip ss2022 user {}: {err}", u.id);
+                        continue;
+                    }
                 }
             };
             by_uid.insert(u.id, Arc::clone(&entry));

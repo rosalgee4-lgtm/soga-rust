@@ -126,6 +126,8 @@ impl ClickHouseClientState {
             bail!("access_log_clickhouse_addr is empty or invalid");
         }
         let endpoint_url = format!("{}/", normalized_url.trim_end_matches('/'));
+        reqwest::Url::parse(&endpoint_url)
+            .with_context(|| format!("invalid ClickHouse URL '{endpoint_url}'"))?;
 
         let database = sanitize_sql_identifier(&conf.clickhouse_database, "database")?;
         let table = sanitize_sql_identifier(&conf.clickhouse_table, "table")?;
@@ -180,10 +182,13 @@ impl ClickHouseClientState {
             return false;
         }
 
-        let Ok((create_db, create_table)) = build_clickhouse_ddl(&self.database, &self.table)
-        else {
-            self.last_ddl_failure = Some(Instant::now());
-            return false;
+        let (create_db, create_table) = match build_clickhouse_ddl(&self.database, &self.table) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.last_ddl_failure = Some(Instant::now());
+                warn!("build clickhouse DDL failed: {err:#}");
+                return false;
+            }
         };
 
         if let Err(err) = self.post_sql_body(create_db.into_bytes()).await {
@@ -212,6 +217,10 @@ impl ClickHouseClientState {
         }
         let records = std::mem::take(batch);
         if !self.ensure_ddl().await {
+            warn!(
+                "clickhouse DDL not ready, dropped {} access log records",
+                records.len()
+            );
             return;
         }
 
@@ -243,6 +252,11 @@ pub struct ClickHouseAccessLogSink {
 }
 
 impl ClickHouseAccessLogSink {
+    pub fn validate_conf(conf: &AccessLogConf) -> Result<()> {
+        let _ = ClickHouseClientState::from_conf(conf)?;
+        Ok(())
+    }
+
     pub async fn new(conf: &AccessLogConf) -> Result<Self> {
         let mut state = ClickHouseClientState::from_conf(conf)?;
         let batch_cap = state.batch_size;

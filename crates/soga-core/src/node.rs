@@ -1,18 +1,18 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use anyhow::Result;
 use parking_lot::Mutex;
 use soga_config::{Conf, NodeSpec};
-use soga_panel::{PanelData, PanelNodeConfig, SubmitBatch};
-use soga_proxy::{TlsMode, canonical_ip};
+use soga_panel::{PanelData, PanelNodeConfig, SubmitBatch, filter_submit_batch};
+use soga_proxy::{InboundProtocolHandler, ProxyUser, TlsMode, canonical_ip};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::audit::AuditEngine;
-use crate::cert::ResolvedTlsMaterial;
+use crate::cert::{CertManager, ResolvedTlsMaterial};
 use crate::dispatch::Dispatcher;
 use crate::dns::CompiledPanelDnsRoutes;
 use crate::inbound::{RunningInbound, start_node_inbound};
@@ -302,9 +302,12 @@ pub struct NodeRuntime {
     ip_cache: Arc<IpCacheManager>,
     limiters: Arc<NodeLimiters>,
     audit: Arc<AuditEngine>,
+    cert: Arc<CertManager>,
     dispatcher: Arc<Dispatcher>,
     inbound: AsyncMutex<Option<RunningInbound>>,
-    cancel: CancellationToken,
+    retired_handlers: Arc<Mutex<Vec<Weak<dyn InboundProtocolHandler>>>>,
+    listener_cancel: CancellationToken,
+    conn_cancel: CancellationToken,
 }
 
 impl std::fmt::Debug for NodeRuntime {
@@ -317,12 +320,61 @@ impl std::fmt::Debug for NodeRuntime {
 }
 
 impl NodeRuntime {
+    fn propagate_users_to_retired_handlers(
+        retired: &Mutex<Vec<Weak<dyn InboundProtocolHandler>>>,
+        users: &[ProxyUser],
+    ) {
+        let mut guard = retired.lock();
+        guard.retain(|w| {
+            if let Some(handler) = w.upgrade() {
+                handler.update_users(users);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn apply_hot_policy_and_users(
+        &self,
+        conf: &Conf,
+        panel_data: &PanelData,
+        users: &[ProxyUser],
+        compiled_panel_dns: CompiledPanelDnsRoutes,
+    ) {
+        let diff = self.user_store.update_users(users);
+        if diff.has_changes() {
+            info!(
+                "{} users: total {}, added {}, changed {}, removed {}",
+                self.spec, diff.total, diff.added, diff.changed, diff.removed
+            );
+        }
+        self.ip_cache.update_conf(conf);
+        self.limiters.update_node_limits(
+            panel_data.node.speed_limit_bps,
+            panel_data.node.client_limit,
+        );
+        self.limiters.update_users(users);
+        self.limiters.update_whitelist(&panel_data.white_list);
+        self.audit.update_global_conf(conf);
+        self.audit.update_panel_policy(
+            &panel_data.audit_rules,
+            &panel_data.node.block_rules,
+            &panel_data.white_list,
+            panel_data.node.forbidden_bit_torrent,
+            compiled_panel_dns,
+        );
+        self.dispatcher
+            .update_policy(conf, panel_data.node.forbidden_bit_torrent);
+        Self::propagate_users_to_retired_handlers(&self.retired_handlers, users);
+    }
+
     /// Creates a new [`NodeRuntime`] or reconciles an existing one:
     /// - If `existing` has identical listener/TLS/protocol topology (or only a renewed TLS certificate),
     ///   performs lock-free in-place hot update of users, audit rules, whitelist, panel DNS routes, and limits!
     /// - Otherwise binds new TCP/UDP/QUIC listeners across resolved listen addresses (`listen=all` multi-NIC
-    ///   enumeration or explicit IP), preserves unsubmitted user traffic & IP cache state, and shuts down
-    ///   the replaced generation cleanly.
+    ///   enumeration or explicit IP), preserves unsubmitted user traffic, IP cache state, and surviving
+    ///   multiplexed connections (`conn_cancel` + `Dispatcher`), and shuts down only old listener sockets.
     pub async fn spawn_or_reconcile(
         existing: Option<&Arc<Self>>,
         spec: NodeSpec,
@@ -334,31 +386,59 @@ impl NodeRuntime {
         // 1. Clone the panel-provided user list.
         let users = panel_data.users.clone();
 
+        let prev_active_state = if let Some(prev) = existing {
+            let guard = prev.inbound.lock().await;
+            let has_active = guard.is_some();
+            let has_reloadable_tls = guard
+                .as_ref()
+                .is_some_and(|r| r.has_reloadable_tls_layer());
+            let prev_cert_sha = prev.topology.lock().cert_sha256;
+            Some((has_active, has_reloadable_tls, prev_cert_sha))
+        } else {
+            None
+        };
+
         // 2. Resolve TLS certificate material if required by `(spec, panel_data.node)`.
-        let tls_material = services.cert.resolve_for_node(spec, &panel_data.node).await?;
+        //    When `existing` already has active listeners, a certificate resolution failure logs `warn!`
+        //    instead of immediately aborting user/limiter/audit/DNS hot updates!
+        let mut cert_resolve_failed = None;
+        let tls_material = match services.cert.resolve_for_node(spec, &panel_data.node).await {
+            Ok(mat) => mat,
+            Err(err) => {
+                if prev_active_state.is_some_and(|(has_active, _, _)| has_active) {
+                    warn!(
+                        "{spec} certificate resolution failed ({err:#}); retaining existing TLS listeners if non-certificate topology is unchanged"
+                    );
+                    cert_resolve_failed = Some(err);
+                    None
+                } else {
+                    return Err(err);
+                }
+            }
+        };
 
         // 3. Resolve target listen IP addresses (`listen=all` or explicit/wildcard) and compute topology key.
         let listen_ips = resolve_listen_ips(&conf.listen.listen);
-        let next_topology = NodeTopologyKey::compute(
+        let mut next_topology = NodeTopologyKey::compute(
             spec,
             &conf,
             &panel_data.node,
             &listen_ips,
             tls_material.as_ref(),
         );
+        if cert_resolve_failed.is_some()
+            && let Some((true, _, Some(prev_sha))) = prev_active_state
+        {
+            next_topology.cert_sha256 = Some(prev_sha);
+        }
 
         let compiled_panel_dns =
             CompiledPanelDnsRoutes::compile(&panel_data.node.dns_routes, Some(&services.geo));
 
         // 4. Fast Path: In-place zero-downtime hot update when topology is unchanged AND listeners are active!
         if let Some(prev) = existing {
-            let (has_active_inbound, has_reloadable_tls) = {
-                let guard = prev.inbound.lock().await;
-                (
-                    guard.is_some(),
-                    guard.as_ref().is_some_and(|r| r.has_reloadable_tls_layer()),
-                )
-            };
+            let (has_active_inbound, has_reloadable_tls, _) =
+                prev_active_state.unwrap_or((false, false, None));
             let (same_topo, cert_only_diff) = {
                 let prev_topo = prev.topology.lock();
                 (
@@ -376,30 +456,7 @@ impl NodeRuntime {
                 }
 
                 *prev.topology.lock() = next_topology;
-                let diff = prev.user_store.update_users(&users);
-                if diff.has_changes() {
-                    info!(
-                        "{spec} users: total {}, added {}, changed {}, removed {}",
-                        diff.total, diff.added, diff.changed, diff.removed
-                    );
-                }
-                prev.ip_cache.update_conf(&conf);
-                prev.limiters.update_node_limits(
-                    panel_data.node.speed_limit_bps,
-                    panel_data.node.client_limit,
-                );
-                prev.limiters.update_users(&users);
-                prev.limiters.update_whitelist(&panel_data.white_list);
-                prev.audit.update_global_conf(&conf);
-                prev.audit.update_panel_policy(
-                    &panel_data.audit_rules,
-                    &panel_data.node.block_rules,
-                    &panel_data.white_list,
-                    panel_data.node.forbidden_bit_torrent,
-                    compiled_panel_dns,
-                );
-                prev.dispatcher
-                    .update_policy(&conf, panel_data.node.forbidden_bit_torrent);
+                prev.apply_hot_policy_and_users(&conf, panel_data, &users, compiled_panel_dns);
 
                 if let Some(ref running) = *prev.inbound.lock().await {
                     running.update_users(&users);
@@ -407,44 +464,65 @@ impl NodeRuntime {
 
                 return Ok(Arc::clone(prev));
             }
+
+            if let Some(cert_err) = cert_resolve_failed {
+                // Non-certificate topology changed while cert resolution failed: still refresh users,
+                // limiters, and audit rules on the running instance without tearing down working listeners.
+                prev.apply_hot_policy_and_users(&conf, panel_data, &users, compiled_panel_dns);
+                if let Some(ref running) = *prev.inbound.lock().await {
+                    running.update_users(&users);
+                }
+                return Err(cert_err);
+            }
+        } else if let Some(cert_err) = cert_resolve_failed {
+            return Err(cert_err);
         }
 
-        // 5. Rebind Path: Carry over user store, IP cache, limiters, and audit engine if replacing an
-        //    existing generation (preserving unsubmitted traffic, alive_ips, audit_logs, and speed history!),
-        //    shutting down old listeners first so exclusive UDP/QUIC ports never collide.
-        let node_cancel = services.cancel.child_token();
-
-        let (user_store, ip_cache, limiters, audit) = if let Some(prev) = existing {
+        // 5. Rebind Path: Carry over user store, IP cache, limiters, audit engine, uncancelled `conn_cancel`,
+        //    and `Dispatcher` when replacing an existing generation so surviving multiplexed H2 / gRPC /
+        //    XHTTP / Tunnel connections continue opening and relaying new streams seamlessly!
+        let (
+            user_store,
+            ip_cache,
+            limiters,
+            audit,
+            dispatcher,
+            retired_handlers,
+            conn_cancel,
+        ) = if let Some(prev) = existing {
             prev.shutdown_listeners_only().await;
-            let diff = prev.user_store.update_users(&users);
-            if diff.has_changes() {
-                info!(
-                    "{spec} users: total {}, added {}, changed {}, removed {}",
-                    diff.total, diff.added, diff.changed, diff.removed
+            prev.apply_hot_policy_and_users(&conf, panel_data, &users, compiled_panel_dns);
+
+            let (reused_conn_cancel, reused_dispatcher) = if prev.conn_cancel.is_cancelled() {
+                let fresh_conn_cancel = services.cancel.child_token();
+                let fresh_disp = Dispatcher::new(
+                    spec,
+                    &conf,
+                    panel_data.node.forbidden_bit_torrent,
+                    Arc::clone(&prev.user_store),
+                    Arc::clone(&prev.ip_cache),
+                    Arc::clone(&prev.limiters),
+                    Arc::clone(&prev.audit),
+                    Arc::clone(&services.router),
+                    Arc::clone(&services.access_log),
+                    fresh_conn_cancel.clone(),
                 );
-            }
-            prev.ip_cache.update_conf(&conf);
-            prev.limiters.update_node_limits(
-                panel_data.node.speed_limit_bps,
-                panel_data.node.client_limit,
-            );
-            prev.limiters.update_users(&users);
-            prev.limiters.update_whitelist(&panel_data.white_list);
-            prev.audit.update_global_conf(&conf);
-            prev.audit.update_panel_policy(
-                &panel_data.audit_rules,
-                &panel_data.node.block_rules,
-                &panel_data.white_list,
-                panel_data.node.forbidden_bit_torrent,
-                compiled_panel_dns,
-            );
+                (fresh_conn_cancel, fresh_disp)
+            } else {
+                (prev.conn_cancel.clone(), Arc::clone(&prev.dispatcher))
+            };
+
             (
                 Arc::clone(&prev.user_store),
                 Arc::clone(&prev.ip_cache),
                 Arc::clone(&prev.limiters),
                 Arc::clone(&prev.audit),
+                reused_dispatcher,
+                Arc::clone(&prev.retired_handlers),
+                reused_conn_cancel,
             )
         } else {
+            let fresh_conn_cancel = services.cancel.child_token();
             let store = Arc::new(CoreUserStore::new());
             let diff = store.update_users(&users);
             if diff.has_changes() {
@@ -454,7 +532,7 @@ impl NodeRuntime {
                 );
             }
             let cache =
-                IpCacheManager::load_and_spawn(&conf, spec, services.cancel.child_token()).await;
+                IpCacheManager::load_and_spawn(&conf, spec, fresh_conn_cancel.clone()).await;
             let lim = services.limiters.for_node(
                 spec,
                 panel_data.node.speed_limit_bps,
@@ -485,22 +563,31 @@ impl NodeRuntime {
                 }
             }));
 
-            (store, cache, lim, aud)
+            let disp = Dispatcher::new(
+                spec,
+                &conf,
+                panel_data.node.forbidden_bit_torrent,
+                Arc::clone(&store),
+                Arc::clone(&cache),
+                Arc::clone(&lim),
+                Arc::clone(&aud),
+                Arc::clone(&services.router),
+                Arc::clone(&services.access_log),
+                fresh_conn_cancel.clone(),
+            );
+
+            (
+                store,
+                cache,
+                lim,
+                aud,
+                disp,
+                Arc::new(Mutex::new(Vec::new())),
+                fresh_conn_cancel,
+            )
         };
 
-        let dispatcher = Dispatcher::new(
-            spec,
-            &conf,
-            panel_data.node.forbidden_bit_torrent,
-            Arc::clone(&user_store),
-            Arc::clone(&ip_cache),
-            Arc::clone(&limiters),
-            Arc::clone(&audit),
-            Arc::clone(&services.router),
-            Arc::clone(&services.access_log),
-            node_cancel.clone(),
-        );
-
+        let listener_cancel = conn_cancel.child_token();
         let running_inbound = start_node_inbound(
             spec,
             &conf,
@@ -510,7 +597,7 @@ impl NodeRuntime {
             &listen_ips,
             Arc::clone(ip_cache.cache()),
             Arc::clone(&dispatcher),
-            node_cancel.clone(),
+            listener_cancel.clone(),
         )
         .await?;
 
@@ -521,9 +608,12 @@ impl NodeRuntime {
             ip_cache,
             limiters,
             audit,
+            cert: Arc::clone(&services.cert),
             dispatcher,
             inbound: AsyncMutex::new(Some(running_inbound)),
-            cancel: node_cancel,
+            retired_handlers,
+            listener_cancel,
+            conn_cancel,
         }))
     }
 
@@ -562,6 +652,47 @@ impl NodeRuntime {
         }
     }
 
+    /// Drains a [`SubmitBatch`] evaluating `submit_alive_ip_min_kib` against the unfiltered
+    /// current-cycle per-user byte snapshot BEFORE filtering `traffic` by `submit_traffic_min_kib`,
+    /// so users whose traffic lies between the two thresholds still report online IPs accurately.
+    pub fn drain_submit_batch_with_thresholds(
+        &self,
+        submit_real_ip: bool,
+        submit_traffic_min_kib: f64,
+        submit_alive_ip_min_kib: f64,
+    ) -> SubmitBatch {
+        let min_traffic_bytes = if submit_traffic_min_kib > 0.0 {
+            (submit_traffic_min_kib * 1024.0) as u64
+        } else {
+            0
+        };
+        let (drained_traffic, cycle_traffic) = self
+            .user_store
+            .drain_traffic_with_cycle_snapshot(min_traffic_bytes);
+        let raw_alive_ips = self.limiters.drain_alive_ips(submit_real_ip);
+        let audit_logs = self.audit.drain_audit_logs();
+
+        let alive_eval = SubmitBatch {
+            traffic: cycle_traffic,
+            alive_ips: raw_alive_ips,
+            audit_logs,
+        };
+        let alive_filtered = filter_submit_batch(&alive_eval, 0.0, submit_alive_ip_min_kib);
+
+        let traffic_eval = SubmitBatch {
+            traffic: drained_traffic,
+            alive_ips: Vec::new(),
+            audit_logs: Vec::new(),
+        };
+        let traffic_filtered = filter_submit_batch(&traffic_eval, submit_traffic_min_kib, 0.0);
+
+        SubmitBatch {
+            traffic: traffic_filtered.traffic,
+            alive_ips: alive_filtered.alive_ips,
+            audit_logs: alive_filtered.audit_logs,
+        }
+    }
+
     /// Returns `(active_tcp_conns, active_udp_conns, online_users)`.
     pub fn connection_stats(&self) -> (u32, u32, usize) {
         (
@@ -573,15 +704,24 @@ impl NodeRuntime {
 
     async fn shutdown_listeners_only(&self) {
         if let Some(mut running) = self.inbound.lock().await.take() {
+            if let Some(proto) = running.protocol_handler() {
+                let mut guard = self.retired_handlers.lock();
+                guard.retain(|w| w.strong_count() > 0);
+                guard.push(Arc::downgrade(&proto));
+            }
             running.shutdown().await;
             info!("{} stopped", self.spec);
         }
-        self.cancel.cancel();
+        self.listener_cancel.cancel();
     }
 
-    /// Gracefully stops all node listeners, cancels active sessions, and flushes `ip_user_cache` to disk.
+    /// Gracefully stops all node listeners, cancels active sessions, unregisters managed certificates,
+    /// and flushes `ip_user_cache` to disk.
     pub async fn shutdown(&self) {
         self.shutdown_listeners_only().await;
+        self.conn_cancel.cancel();
+        self.retired_handlers.lock().clear();
+        self.cert.remove_node(&self.spec);
         self.ip_cache.shutdown().await;
     }
 }
@@ -1139,6 +1279,348 @@ mod tests {
         .unwrap();
         assert_eq!(runtime.user_store.len(), 200);
         runtime.shutdown().await;
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_cert_failure_on_running_tls_node_preserves_listeners_and_updates_users_and_rules() {
+        use crate::cert::self_signed::generate_self_signed;
+        use soga_config::{CliArgs, ServerType, load_with_env};
+        use soga_panel::PanelAuditRule;
+        use soga_proxy::{PanelCredential, ProxyUser};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "soga_node_cert_fail_hot_{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let crt_path = dir.join("manual.crt");
+        let key_path = dir.join("manual.key");
+
+        let mat = generate_self_signed(&["manual.example.com".to_owned()], "ec-256").unwrap();
+        tokio::fs::write(&crt_path, &mat.cert_pem).await.unwrap();
+        tokio::fs::write(&key_path, &mat.key_pem).await.unwrap();
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let conf_str = format!(
+            "nodes=vless:81\nlisten=127.0.0.1\nip_user_cache_save_enable=false\ncert_mode=file\ncert_file={}\nkey_file={}\n",
+            crt_path.display(),
+            key_path.display()
+        );
+        let conf = Arc::new(load_with_env(&CliArgs::default(), Some(&conf_str), &[]).unwrap());
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let spec = NodeSpec::new(81, ServerType::Vless);
+
+        let mut panel_node = PanelNodeConfig::new(ServerType::Vless, port);
+        panel_node.tls_mode = TlsMode::Tls;
+        panel_node.host = "manual.example.com".to_owned();
+
+        let u1 = ProxyUser {
+            id: 1,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Uuid("b831381d-6324-4d53-ad4f-000000000001".to_owned()),
+        };
+        let mut panel_data = PanelData {
+            node: panel_node,
+            users: vec![u1.clone()],
+            audit_rules: Vec::new(),
+            white_list: Vec::new(),
+            pull_interval_secs: None,
+            push_interval_secs: None,
+        };
+
+        let rt1 = NodeRuntime::spawn_or_reconcile(None, spec, &panel_data, &services)
+            .await
+            .unwrap();
+        assert_eq!(rt1.user_store.len(), 1);
+
+        // Delete manual certificate file from disk so `services.cert.resolve_for_node` fails with Err!
+        tokio::fs::remove_file(&crt_path).await.unwrap();
+        assert!(
+            services
+                .cert
+                .resolve_for_node(spec, &panel_data.node)
+                .await
+                .is_err()
+        );
+
+        // Push User 2 and an audit rule while cert resolution is broken:
+        // Running node MUST keep its existing TLS listener alive and apply user + audit updates in-place!
+        panel_data.users.push(ProxyUser {
+            id: 2,
+            speed_limit_bps: 500_000,
+            device_limit: 3,
+            tcp_limit: 5,
+            credential: PanelCredential::Uuid("b831381d-6324-4d53-ad4f-000000000002".to_owned()),
+        });
+        panel_data.audit_rules.push(PanelAuditRule {
+            id: 10,
+            rule: "domain:blocked-during-cert-outage.test".to_owned(),
+        });
+
+        let rt2 = NodeRuntime::spawn_or_reconcile(Some(&rt1), spec, &panel_data, &services)
+            .await
+            .expect("cert error must not block user & rule updates on running node");
+        assert!(Arc::ptr_eq(&rt1, &rt2));
+        assert_eq!(rt2.user_store.len(), 2);
+        assert_eq!(
+            rt2.limiters.effective_user_limits(2),
+            Some((500_000, 3, 5))
+        );
+
+        rt2.shutdown().await;
+        services.shutdown().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_listener_rebind_keeps_existing_h2_multiplexed_connection_capable_of_new_streams() {
+        use crate::cert::acme::BytesReplyBody;
+        use hyper::body::Body;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use soga_config::{CliArgs, ServerType, load_with_env};
+        use soga_proxy::{PanelCredential, ProxyUser, TransportKind};
+        use std::pin::Pin;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        // Target TCP echo server accepting 2 consecutive connections (Stream #1 before rebind, Stream #2 after rebind)
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = target_listener.accept().await.unwrap();
+                let mut buf = [0u8; 64];
+                let n = sock.read(&mut buf).await.unwrap();
+                sock.write_all(&buf[..n]).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+
+        let p1_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = p1_probe.local_addr().unwrap().port();
+        drop(p1_probe);
+        let p2_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = p2_probe.local_addr().unwrap().port();
+        drop(p2_probe);
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=vless:82\nlisten=127.0.0.1\nban_private_ip=false\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let spec = NodeSpec::new(82, ServerType::Vless);
+
+        let u1 = ProxyUser {
+            id: 801,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Uuid("b831381d-6324-4d53-ad4f-000000000801".to_owned()),
+        };
+        let u2 = ProxyUser {
+            id: 802,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Uuid("b831381d-6324-4d53-ad4f-000000000802".to_owned()),
+        };
+        let uuid1_bytes = u1.credential.parse_uuid_bytes().unwrap();
+        let uuid2_bytes = u2.credential.parse_uuid_bytes().unwrap();
+
+        let mut panel_node = PanelNodeConfig::new(ServerType::Vless, port1);
+        panel_node.transport = TransportKind::H2;
+        panel_node.path = "/h2-mux".to_owned();
+
+        let mut panel_data = PanelData {
+            node: panel_node,
+            users: vec![u1],
+            audit_rules: Vec::new(),
+            white_list: Vec::new(),
+            pull_interval_secs: None,
+            push_interval_secs: None,
+        };
+
+        let rt1 = NodeRuntime::spawn_or_reconcile(None, spec, &panel_data, &services)
+            .await
+            .unwrap();
+
+        // Dial ONE persistent HTTP/2 connection to `port1`
+        let tcp = TcpStream::connect(("127.0.0.1", port1)).await.unwrap();
+        let (mut h2_sender, h2_conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+                .await
+                .unwrap();
+        let h2_conn_task = tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+
+        let build_vless_frame = |uuid: [u8; 16], body: &[u8]| -> Vec<u8> {
+            let mut f = Vec::with_capacity(26 + body.len());
+            f.push(0x00); // VLESS v0
+            f.extend_from_slice(&uuid);
+            f.push(0x00); // addons len = 0
+            f.push(0x01); // CMD_TCP
+            f.extend_from_slice(&target_port.to_be_bytes());
+            f.push(0x01); // ATYP_IPV4
+            f.extend_from_slice(&[127, 0, 0, 1]);
+            f.extend_from_slice(body);
+            f
+        };
+
+        let read_h2_body = |mut resp: hyper::Response<hyper::body::Incoming>| async move {
+            let mut all = Vec::new();
+            while let Some(frame_res) =
+                futures_util::future::poll_fn(|cx| Pin::new(resp.body_mut()).poll_frame(cx)).await
+            {
+                let frame = frame_res.unwrap();
+                if let Ok(data) = frame.into_data() {
+                    all.extend_from_slice(&data);
+                }
+            }
+            all
+        };
+
+        // 1. Stream #1 BEFORE rebind
+        let req1 = http::Request::builder()
+            .method("POST")
+            .uri("http://localhost/h2-mux")
+            .body(BytesReplyBody::from_bytes(build_vless_frame(
+                uuid1_bytes,
+                b"stream-1-before-rebind",
+            )))
+            .unwrap();
+        let resp1 = h2_sender.send_request(req1).await.unwrap();
+        let body1 = read_h2_body(resp1).await;
+        assert_eq!(&body1[2..], b"stream-1-before-rebind");
+
+        // 2. Trigger Listener Rebind (`port1 -> port2`) AND add User 2 (`u2`)!
+        panel_data.node.port = port2;
+        panel_data.users.push(u2);
+        let rt2 = NodeRuntime::spawn_or_reconcile(Some(&rt1), spec, &panel_data, &services)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&rt1, &rt2));
+        drop(rt1);
+
+        // Old listener on `port1` is closed, so new TCP connects to `port1` fail:
+        assert!(TcpStream::connect(("127.0.0.1", port1)).await.is_err());
+
+        // 3. Stream #2 AFTER rebind on the SURVIVING HTTP/2 connection (authenticating as newly added `u2`!)
+        let req2 = http::Request::builder()
+            .method("POST")
+            .uri("http://localhost/h2-mux")
+            .body(BytesReplyBody::from_bytes(build_vless_frame(
+                uuid2_bytes,
+                b"stream-2-after-rebind",
+            )))
+            .unwrap();
+        let resp2 = h2_sender.send_request(req2).await.unwrap();
+        let body2 = read_h2_body(resp2).await;
+        assert_eq!(
+            &body2[2..],
+            b"stream-2-after-rebind",
+            "new stream on surviving H2 multiplexed connection must relay cleanly after listener rebind"
+        );
+
+        target_task.await.unwrap();
+        rt2.shutdown().await;
+        h2_conn_task.abort();
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_dual_min_traffic_thresholds_report_alive_ip_between_thresholds() {
+        use soga_config::{CliArgs, ServerType, load_with_env};
+        use soga_proxy::{PanelCredential, ProxyUser};
+        use tokio::net::TcpListener;
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=vless:83\nlisten=127.0.0.1\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let spec = NodeSpec::new(83, ServerType::Vless);
+
+        let users: Vec<ProxyUser> = [1u32, 2, 3]
+            .into_iter()
+            .map(|id| ProxyUser {
+                id,
+                speed_limit_bps: 0,
+                device_limit: 0,
+                tcp_limit: 0,
+                credential: PanelCredential::Uuid(format!(
+                    "b831381d-6324-4d53-ad4f-{id:012x}"
+                )),
+            })
+            .collect();
+
+        let panel_data = PanelData {
+            node: PanelNodeConfig::new(ServerType::Vless, port),
+            users,
+            audit_rules: Vec::new(),
+            white_list: Vec::new(),
+            pull_interval_secs: None,
+            push_interval_secs: None,
+        };
+        let rt = NodeRuntime::spawn_or_reconcile(None, spec, &panel_data, &services)
+            .await
+            .unwrap();
+
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        // User 1: 30 KiB (between submit_alive_ip_min_traffic=10 KiB and submit_traffic_min_traffic=100 KiB!)
+        rt.user_store.record_both(1, 10 * 1024, 20 * 1024);
+        rt.limiters
+            .record_user_traffic(1, peer, "203.0.113.11".parse().unwrap(), 30 * 1024);
+
+        // User 2: 2 KiB (below both thresholds -> neither traffic nor alive IP reported)
+        rt.user_store.record_both(2, 1024, 1024);
+        rt.limiters
+            .record_user_traffic(2, peer, "203.0.113.22".parse().unwrap(), 2 * 1024);
+
+        // User 3: 120 KiB (above both thresholds -> both traffic and alive IP reported)
+        rt.user_store.record_both(3, 60 * 1024, 60 * 1024);
+        rt.limiters
+            .record_user_traffic(3, peer, "203.0.113.33".parse().unwrap(), 120 * 1024);
+
+        let batch = rt.drain_submit_batch_with_thresholds(true, 100.0, 10.0);
+
+        assert_eq!(batch.traffic.len(), 1);
+        assert_eq!(batch.traffic[0].user_id, 3);
+        assert_eq!(batch.traffic[0].up + batch.traffic[0].down, 120 * 1024);
+
+        let reported_alive_uids: Vec<u32> = batch.alive_ips.iter().map(|a| a.user_id).collect();
+        assert_eq!(
+            reported_alive_uids,
+            vec![1, 3],
+            "User 1 (30 KiB >= 10 KiB alive threshold) must report online IP even though < 100 KiB traffic threshold"
+        );
+
+        // User 1's 30 KiB and User 2's 2 KiB remain safely buffered in `CoreUserStore`!
+        let remaining = rt.user_store.drain_traffic();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].user_id, 1);
+        assert_eq!(remaining[0].up + remaining[0].down, 30 * 1024);
+
+        rt.shutdown().await;
         services.shutdown().await;
     }
 }

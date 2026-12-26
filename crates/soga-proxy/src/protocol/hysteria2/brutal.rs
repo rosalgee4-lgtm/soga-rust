@@ -16,14 +16,13 @@ const INITIAL_RTT_FALLBACK: Duration = Duration::from_millis(50);
 
 /// Negotiates a Hysteria2 Brutal target send rate in bytes/sec from `(local_tx_bps, peer_rx_bps)`:
 /// - `min(local_tx_bps, peer_rx_bps)` when both `> 0`;
-/// - the non-zero side when only one is `> 0`;
-/// - `0` when both are `0` (falling back to standard QUIC congestion control).
+/// - `0` whenever either side is `0` (disabling Brutal and falling back to standard QUIC congestion control).
 #[inline]
 pub fn negotiate_brutal_bps(local_tx_bps: u64, peer_rx_bps: u64) -> u64 {
-    match (local_tx_bps, peer_rx_bps) {
-        (0, p) => p,
-        (l, 0) => l,
-        (l, p) => l.min(p),
+    if local_tx_bps == 0 || peer_rx_bps == 0 {
+        0
+    } else {
+        local_tx_bps.min(peer_rx_bps)
     }
 }
 
@@ -42,7 +41,7 @@ pub fn negotiate_inbound_brutal_bps(
 }
 
 /// Computes the client->server negotiated Brutal TX rate after `/auth`.
-/// When `server_cc_rx` is `None` (`"Hysteria-CC-RX: auto"`), falls back to standard CC (`0`).
+/// When `server_cc_rx` is `None` (`"Hysteria-CC-RX: auto"`) or `Some(0)`, falls back to standard CC (`0`).
 #[inline]
 pub fn negotiate_outbound_brutal_bps(client_tx_bps: u64, server_cc_rx: Option<u64>) -> u64 {
     match server_cc_rx {
@@ -117,7 +116,7 @@ impl ControllerFactory for BrutalConfig {
 }
 
 /// Hysteria2 Brutal Congestion Controller computing
-/// `window = (bps * rtt * 5 / 4) / ack_rate` clamped to `[2 * mtu, 64 MiB]`,
+/// `window = (bps * rtt) / ack_rate` (loss compensation capped at `1.25x`) clamped to `[2 * mtu, 64 MiB]`,
 /// with automatic RFC 9002 slow-start / AIMD congestion control fallback when `bps == 0`.
 #[derive(Clone, Debug)]
 pub struct BrutalController {
@@ -268,19 +267,21 @@ impl BrutalController {
         }
     }
 
-    /// Computes Brutal target window: `window = (bps * rtt * 5 / 4) / ack_rate` clamped to `[2 * mtu, 64 MiB]`.
+    /// Computes Brutal target window: `window = (bps * rtt_us / 1_000_000) / ack_rate`
+    /// with loss compensation capped at `1.25x` (`min_ack = (total * 4 / 5).max(1)`),
+    /// clamped to `[2 * mtu, 64 MiB]`.
     pub fn compute_brutal_window(&self, bps: u64) -> u64 {
         let min_win = (2 * self.mtu).min(MAX_BRUTAL_WINDOW);
         let rtt_us = self.smoothed_rtt.max(self.min_rtt).as_micros();
-        let mut win = (u128::from(bps) * rtt_us * 5) / 4_000_000;
+        let mut win = (u128::from(bps) * rtt_us) / 1_000_000;
 
         let (ack_sum, loss_sum) = self.observed_ack_loss();
         let total = ack_sum.saturating_add(loss_sum);
         if total >= MIN_ACK_SAMPLE_PKTS.saturating_mul(self.mtu) && loss_sum > 0 {
-            // Cap ACK-rate loss compensation at 5x (`minAckRate = 0.2`), matching Hysteria2 Brutal.
-            let min_ack = (total / 5).max(1);
-            let eff_ack = ack_sum.max(min_ack);
-            win = (win * u128::from(total)) / u128::from(eff_ack);
+            // Cap ACK-rate loss compensation at 1.25x (`min_ack = (total * 4 / 5).max(1)`).
+            let min_ack = ((u128::from(total) * 4) / 5).max(1);
+            let eff_ack = u128::from(ack_sum).max(min_ack);
+            win = (win * u128::from(total)) / eff_ack;
         }
 
         let clamped = win.min(u128::from(MAX_BRUTAL_WINDOW)) as u64;
@@ -383,5 +384,77 @@ impl Controller for BrutalController {
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_negotiate_brutal_bps_disables_brutal_when_either_side_is_zero() {
+        assert_eq!(negotiate_brutal_bps(0, 0), 0);
+        assert_eq!(negotiate_brutal_bps(100_000_000, 0), 0);
+        assert_eq!(negotiate_brutal_bps(0, 100_000_000), 0);
+        assert_eq!(negotiate_brutal_bps(50_000_000, 20_000_000), 20_000_000);
+
+        assert_eq!(negotiate_inbound_brutal_bps(100_000_000, 0, false), 0);
+        assert_eq!(negotiate_inbound_brutal_bps(0, 50_000_000, false), 0);
+        assert_eq!(
+            negotiate_inbound_brutal_bps(100_000_000, 25_000_000, false),
+            25_000_000
+        );
+        assert_eq!(
+            negotiate_inbound_brutal_bps(100_000_000, 25_000_000, true),
+            0
+        );
+
+        assert_eq!(negotiate_outbound_brutal_bps(50_000_000, Some(0)), 0);
+        assert_eq!(negotiate_outbound_brutal_bps(0, Some(50_000_000)), 0);
+        assert_eq!(negotiate_outbound_brutal_bps(50_000_000, None), 0);
+        assert_eq!(
+            negotiate_outbound_brutal_bps(50_000_000, Some(15_000_000)),
+            15_000_000
+        );
+    }
+
+    #[test]
+    fn test_compute_brutal_window_exact_bdp_and_1_25x_loss_cap() {
+        let t0 = Instant::now();
+        let mut ctrl = BrutalController::new(
+            Arc::new(AtomicU64::new(10_000_000)),
+            12_000,
+            t0,
+            1200,
+        );
+
+        // Zero loss at 40ms RTT & 10 MB/s: exact BDP = 10_000_000 * 0.040 = 400_000 bytes (no 1.25x inflation).
+        ctrl.record_ack_sample(
+            t0 + Duration::from_millis(100),
+            Some(t0 + Duration::from_millis(60)),
+            80_000,
+            false,
+            Some(Duration::from_millis(40)),
+        );
+        assert_eq!(ctrl.window(), 400_000);
+
+        // 20% packet loss (80k ACKed, 20k lost = 100k total): 400_000 / 0.8 = 500_000 bytes (1.25x).
+        ctrl.on_congestion_event(
+            t0 + Duration::from_millis(110),
+            t0 + Duration::from_millis(70),
+            false,
+            20_000,
+        );
+        assert_eq!(ctrl.window(), 500_000);
+
+        // Heavy 75% packet loss (80k ACKed, 240k lost = 320k total): must stay clamped at 1.25x (500_000 bytes),
+        // never exploding to 6.25x!
+        ctrl.on_congestion_event(
+            t0 + Duration::from_millis(120),
+            t0 + Duration::from_millis(80),
+            false,
+            220_000,
+        );
+        assert_eq!(ctrl.window(), 500_000);
     }
 }

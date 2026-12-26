@@ -185,10 +185,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessStream<S> {
     }
 }
 
+struct VlessUdpReaderState<S> {
+    reader: ReadHalf<VlessStream<S>>,
+    rx_buf: BytesMut,
+}
+
 /// VLESS v0 UDP datagram channel (`Cmd = 2`): frames each UDP packet as `[Len: u16 BE][Payload]`.
 pub struct VlessUdpDatagram<S> {
     target: TargetAddr,
-    reader: Mutex<ReadHalf<VlessStream<S>>>,
+    reader: Mutex<VlessUdpReaderState<S>>,
     writer: Mutex<WriteHalf<VlessStream<S>>>,
 }
 
@@ -198,7 +203,10 @@ impl<S: AsyncStream> VlessUdpDatagram<S> {
         let (rh, wh) = tokio::io::split(vs);
         Self {
             target,
-            reader: Mutex::new(rh),
+            reader: Mutex::new(VlessUdpReaderState {
+                reader: rh,
+                rx_buf: BytesMut::with_capacity(4096),
+            }),
             writer: Mutex::new(wh),
         }
     }
@@ -208,7 +216,10 @@ impl<S: AsyncStream> VlessUdpDatagram<S> {
         let (rh, wh) = tokio::io::split(vs);
         Self {
             target,
-            reader: Mutex::new(rh),
+            reader: Mutex::new(VlessUdpReaderState {
+                reader: rh,
+                rx_buf: BytesMut::with_capacity(4096),
+            }),
             writer: Mutex::new(wh),
         }
     }
@@ -240,11 +251,26 @@ impl<S: AsyncStream + 'static> AsyncDatagram for VlessUdpDatagram<S> {
 
     fn recv_from<'a>(&'a self) -> BoxFuture<'a, io::Result<(Bytes, TargetAddr)>> {
         Box::pin(async move {
-            let mut r = self.reader.lock().await;
-            let len = r.read_u16().await? as usize;
-            let mut payload = PooledBuf::acquire_zeroed(len);
-            r.read_exact(&mut payload[..len]).await?;
-            Ok((payload.freeze_prefix(len), self.target.clone()))
+            let mut guard = self.reader.lock().await;
+            loop {
+                if guard.rx_buf.len() >= 2 {
+                    let len = usize::from(u16::from_be_bytes([guard.rx_buf[0], guard.rx_buf[1]]));
+                    if guard.rx_buf.len() >= 2 + len {
+                        guard.rx_buf.advance(2);
+                        let payload = guard.rx_buf.split_to(len).freeze();
+                        return Ok((payload, self.target.clone()));
+                    }
+                }
+                let VlessUdpReaderState { reader, rx_buf } = &mut *guard;
+                rx_buf.reserve(4096);
+                let n = reader.read_buf(rx_buf).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "vless udp stream EOF",
+                    ));
+                }
+            }
         })
     }
 }
@@ -265,10 +291,11 @@ struct XudpWriterState<S> {
 
 struct XudpReaderState<S> {
     reader: ReadHalf<S>,
+    rx_buf: BytesMut,
     ended: bool,
 }
 
-/// Client-side VLESS Mux.Cool / XUDP full-cone datagram adapter (`VlessCommand::Mux` / `v1.mux.cool:666`).
+/// Client-side VLESS/VMess Mux.Cool / XUDP full-cone datagram adapter (`Cmd = 0x03` / `v1.mux.cool:666`).
 ///
 /// Frames the first outbound packet as `SessionId = 1, Status = New (0x01), Net = UDP (0x02)` with destination
 /// address, frames subsequent packets as `SessionId = 1, Status = Keep (0x02), Net = UDP (0x02)` with per-packet
@@ -286,6 +313,7 @@ impl<S: AsyncStream> VlessXudpDatagram<S> {
             default_target: parking_lot::Mutex::new(initial_target),
             reader: Mutex::new(XudpReaderState {
                 reader: rh,
+                rx_buf: BytesMut::with_capacity(4096),
                 ended: false,
             }),
             writer: Mutex::new(XudpWriterState {
@@ -294,6 +322,79 @@ impl<S: AsyncStream> VlessXudpDatagram<S> {
             }),
         }
     }
+}
+
+enum ParsedXudpFrame {
+    NeedMore,
+    Frame {
+        session_id: u16,
+        status: u8,
+        pkt_addr: Option<TargetAddr>,
+        payload: Option<Bytes>,
+    },
+}
+
+fn try_parse_xudp_frame(rx_buf: &mut BytesMut) -> io::Result<ParsedXudpFrame> {
+    if rx_buf.len() < 2 {
+        return Ok(ParsedXudpFrame::NeedMore);
+    }
+    let meta_len = usize::from(u16::from_be_bytes([rx_buf[0], rx_buf[1]]));
+    if !(4..=2048).contains(&meta_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid xudp metadata length {meta_len}"),
+        ));
+    }
+    if rx_buf.len() < 2 + meta_len {
+        return Ok(ParsedXudpFrame::NeedMore);
+    }
+
+    let session_id = u16::from_be_bytes([rx_buf[2], rx_buf[3]]);
+    let status = rx_buf[4];
+    let option = rx_buf[5];
+    let has_data = (option & XUDP_OPT_DATA) != 0;
+
+    let data_len = if has_data {
+        if rx_buf.len() < 2 + meta_len + 2 {
+            return Ok(ParsedXudpFrame::NeedMore);
+        }
+        let dlen = usize::from(u16::from_be_bytes([
+            rx_buf[2 + meta_len],
+            rx_buf[2 + meta_len + 1],
+        ]));
+        if rx_buf.len() < 2 + meta_len + 2 + dlen {
+            return Ok(ParsedXudpFrame::NeedMore);
+        }
+        dlen
+    } else {
+        0
+    };
+
+    let mut pkt_addr = None;
+    if (status == XUDP_STATUS_NEW || status == XUDP_STATUS_KEEP) && meta_len > 4 {
+        let net = rx_buf[2 + 4];
+        if net == XUDP_NET_UDP || net == XUDP_NET_TCP {
+            let (addr, _consumed) =
+                TargetAddr::decode_v2ray_slice(&rx_buf[2 + 5..2 + meta_len])
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            pkt_addr = Some(addr);
+        }
+    }
+
+    rx_buf.advance(2 + meta_len);
+    let payload = if has_data {
+        rx_buf.advance(2);
+        Some(rx_buf.split_to(data_len).freeze())
+    } else {
+        None
+    };
+
+    Ok(ParsedXudpFrame::Frame {
+        session_id,
+        status,
+        pkt_addr,
+        payload,
+    })
 }
 
 impl<S: AsyncStream + 'static> AsyncDatagram for VlessXudpDatagram<S> {
@@ -354,83 +455,65 @@ impl<S: AsyncStream + 'static> AsyncDatagram for VlessXudpDatagram<S> {
             }
 
             loop {
-                let meta_len = guard.reader.read_u16().await? as usize;
-                if !(4..=2048).contains(&meta_len) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid xudp metadata length {meta_len}"),
-                    ));
-                }
-
-                let mut meta = PooledBuf::acquire_zeroed(meta_len);
-                guard.reader.read_exact(&mut meta[..meta_len]).await?;
-
-                let session_id = u16::from_be_bytes([meta[0], meta[1]]);
-                let status = meta[2];
-                let option = meta[3];
-
-                let mut pkt_addr = None;
-                if (status == XUDP_STATUS_NEW || status == XUDP_STATUS_KEEP) && meta_len > 4 {
-                    let net = meta[4];
-                    if net == XUDP_NET_UDP || net == XUDP_NET_TCP {
-                        let (addr, _consumed) = TargetAddr::decode_v2ray_slice(&meta[5..meta_len])
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        pkt_addr = Some(addr);
-                    }
-                }
-
-                let payload_opt = if (option & XUDP_OPT_DATA) != 0 {
-                    let data_len = guard.reader.read_u16().await? as usize;
-                    let mut payload = PooledBuf::acquire_zeroed(data_len);
-                    if data_len > 0 {
-                        guard.reader.read_exact(&mut payload[..data_len]).await?;
-                    }
-                    Some(payload.freeze_prefix(data_len))
-                } else {
-                    None
-                };
-
-                match status {
-                    XUDP_STATUS_KEEPALIVE => continue,
-                    XUDP_STATUS_END => {
-                        if session_id == XUDP_SESSION_ID {
-                            guard.ended = true;
-                            if let Some(payload) = payload_opt
-                                && !payload.is_empty()
-                            {
-                                let addr = pkt_addr
-                                    .or_else(|| self.default_target.lock().clone())
-                                    .unwrap_or_else(|| TargetAddr::new("0.0.0.0", 0));
-                                return Ok((payload, addr));
-                            }
+                match try_parse_xudp_frame(&mut guard.rx_buf)? {
+                    ParsedXudpFrame::NeedMore => {
+                        let XudpReaderState { reader, rx_buf, .. } = &mut *guard;
+                        rx_buf.reserve(4096);
+                        let n = reader.read_buf(rx_buf).await?;
+                        if n == 0 {
                             return Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
-                                "vless xudp session ended",
+                                "vless xudp stream EOF",
                             ));
                         }
                     }
-                    XUDP_STATUS_NEW | XUDP_STATUS_KEEP => {
-                        if session_id == XUDP_SESSION_ID {
-                            if let Some(ref addr) = pkt_addr {
-                                let mut def = self.default_target.lock();
-                                if def.is_none() {
-                                    *def = Some(addr.clone());
+                    ParsedXudpFrame::Frame {
+                        session_id,
+                        status,
+                        pkt_addr,
+                        payload: payload_opt,
+                    } => match status {
+                        XUDP_STATUS_KEEPALIVE => continue,
+                        XUDP_STATUS_END => {
+                            if session_id == XUDP_SESSION_ID {
+                                guard.ended = true;
+                                if let Some(payload) = payload_opt
+                                    && !payload.is_empty()
+                                {
+                                    let addr = pkt_addr
+                                        .or_else(|| self.default_target.lock().clone())
+                                        .unwrap_or_else(|| TargetAddr::new("0.0.0.0", 0));
+                                    return Ok((payload, addr));
                                 }
-                            }
-                            if let Some(payload) = payload_opt {
-                                let addr = pkt_addr
-                                    .or_else(|| self.default_target.lock().clone())
-                                    .unwrap_or_else(|| TargetAddr::new("0.0.0.0", 0));
-                                return Ok((payload, addr));
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "vless xudp session ended",
+                                ));
                             }
                         }
-                    }
-                    other => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unknown vless xudp frame status {other}"),
-                        ));
-                    }
+                        XUDP_STATUS_NEW | XUDP_STATUS_KEEP => {
+                            if session_id == XUDP_SESSION_ID {
+                                if let Some(ref addr) = pkt_addr {
+                                    let mut def = self.default_target.lock();
+                                    if def.is_none() {
+                                        *def = Some(addr.clone());
+                                    }
+                                }
+                                if let Some(payload) = payload_opt {
+                                    let addr = pkt_addr
+                                        .or_else(|| self.default_target.lock().clone())
+                                        .unwrap_or_else(|| TargetAddr::new("0.0.0.0", 0));
+                                    return Ok((payload, addr));
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("unknown vless xudp frame status {other}"),
+                            ));
+                        }
+                    },
                 }
             }
         })

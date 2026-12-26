@@ -284,16 +284,6 @@ impl SspanelWebapiPanel {
                         &carrier.passwd,
                     );
                 }
-                if node.server_names.is_empty() {
-                    node.server_names = raw_users
-                        .iter()
-                        .filter(|u| u.is_multi_user == 0 && !u.passwd.is_empty())
-                        .filter_map(|u| {
-                            let uid = u.id?;
-                            Some(expand_mu_obfs_host(regex_tpl, suffix, uid, &u.passwd))
-                        })
-                        .collect();
-                }
             }
         }
 

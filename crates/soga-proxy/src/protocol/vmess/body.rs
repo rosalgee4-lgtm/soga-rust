@@ -10,7 +10,7 @@ use super::{
     VmessSecurity, fnv1a_32, vmess_kdf_16,
 };
 
-pub const VMESS_MAX_CHUNK_PAYLOAD: usize = 0x2000;
+pub const VMESS_MAX_CHUNK_PAYLOAD: usize = 0x3f80;
 /// VMess AuthenticatedLength KDF label (, `STR_auth_len_F84EE0` -> = `"auth_len"`).
 pub const KDF_SALT_CONST_AUTH_LEN: &[u8] = b"auth_len";
 
@@ -181,6 +181,11 @@ impl VmessBodyCodec {
                 self.security,
                 VmessSecurity::Aes128Gcm | VmessSecurity::ChaCha20Poly1305
             )
+    }
+
+    #[inline]
+    pub const fn has_pending_frame(&self) -> bool {
+        self.pending_frame.is_some()
     }
 
     #[inline]

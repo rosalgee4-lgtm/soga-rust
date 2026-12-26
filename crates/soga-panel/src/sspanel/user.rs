@@ -43,7 +43,7 @@ pub struct RawSspanelUser {
 pub fn derive_sspanel_uuid_v3(user_id: u32, passwd: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(DNS_NAMESPACE_BYTES);
-    hasher.update(format!("{user_id}-{passwd}").as_bytes());
+    hasher.update(format!("{user_id}|{passwd}").as_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest);

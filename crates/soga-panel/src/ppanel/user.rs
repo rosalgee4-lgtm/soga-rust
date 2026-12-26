@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use soga_config::ServerType;
@@ -10,11 +12,11 @@ use tracing::warn;
 use crate::serde_util::{
     RawUniProxyUser, assemble_vless_pq_decryption, de_bool, de_dns_env, de_f64, de_i64,
     de_lines_vec, de_str, de_string_vec, normalize_detect_list_rule, parse_comma_list,
-    parse_mieru_transport, parse_sip003_obfs, parse_xhttp_extra_value,
+    parse_mieru_transport, parse_sip003_obfs_value, parse_xhttp_extra_value,
 };
 use crate::{
-    MieruTransport, PanelAuditRule, PanelData, PanelDnsRoute, PanelNodeConfig, SimpleObfsMode,
-    clamp_u32_f64, mbps_to_bps, uuid_to_credential,
+    AliveIpRecord, MieruTransport, PanelAuditRule, PanelData, PanelDnsRoute, PanelNodeConfig,
+    SimpleObfsMode, clamp_u32_f64, mbps_to_bps, uuid_to_credential,
 };
 
 #[derive(Debug, Deserialize)]
@@ -126,7 +128,9 @@ fn format_ppanel_dns_server(proto: &str, address: &str) -> Option<String> {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct PpanelItem {
-    #[serde(alias = "type", deserialize_with = "de_str")]
+    #[serde(default, rename = "type", deserialize_with = "de_str")]
+    pub r#type: String,
+    #[serde(default, deserialize_with = "de_str")]
     pub protocol: String,
     #[serde(deserialize_with = "de_bool")]
     pub enable: bool,
@@ -183,15 +187,14 @@ pub struct PpanelItem {
     pub server_key: String,
     #[serde(deserialize_with = "de_str")]
     pub plugin: String,
-    #[serde(deserialize_with = "de_str")]
-    pub plugin_opts: String,
+    pub plugin_opts: Option<Value>,
     #[serde(deserialize_with = "de_str")]
     pub obfs: String,
     #[serde(deserialize_with = "de_str")]
     pub obfs_host: String,
     #[serde(deserialize_with = "de_str")]
     pub obfs_path: String,
-    #[serde(deserialize_with = "de_str")]
+    #[serde(alias = "obfs-password", deserialize_with = "de_str")]
     pub obfs_password: String,
     #[serde(deserialize_with = "de_f64")]
     pub up_mbps: f64,
@@ -215,15 +218,31 @@ pub struct PpanelPushPayload {
     pub traffic: Vec<PpanelTrafficItem>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct PpanelOnlineItem<'a> {
     pub uid: u32,
-    pub ip: &'a [String],
+    pub ip: &'a str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct PpanelOnlinePayload<'a> {
     pub users: Vec<PpanelOnlineItem<'a>>,
+}
+
+pub fn build_ppanel_online_payload(alive_ips: &[AliveIpRecord]) -> PpanelOnlinePayload<'_> {
+    let mut users = Vec::new();
+    for rec in alive_ips {
+        for ip in &rec.ips {
+            let trimmed = ip.trim();
+            if !trimmed.is_empty() {
+                users.push(PpanelOnlineItem {
+                    uid: rec.user_id,
+                    ip: trimmed,
+                });
+            }
+        }
+    }
+    PpanelOnlinePayload { users }
 }
 
 #[derive(Debug, Serialize)]
@@ -240,19 +259,77 @@ fn item_matches_server_type(proto_name: &str, server_type: ServerType) -> bool {
         .unwrap_or(false)
 }
 
+fn ss2022_cipher_key_len(cipher: &str) -> Option<usize> {
+    let lower = cipher.trim().to_ascii_lowercase();
+    if !lower.starts_with("2022-blake3-") {
+        return None;
+    }
+    if lower.contains("128") {
+        Some(16)
+    } else {
+        Some(32)
+    }
+}
+
+/// Normalize PPanel Shadowsocks `server_key`: when `cipher` is `2022-blake3-*` and `server_key`
+/// is plaintext (not already Base64-decoding directly to `key_len` bytes), Base64-encodes the
+/// raw UTF-8 bytes (truncated to `key_len` when `>= key_len`).
+pub fn normalize_ppanel_ss_server_key(cipher: &str, raw_server_key: &str) -> String {
+    let trimmed = raw_server_key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some(key_len) = ss2022_cipher_key_len(cipher) else {
+        return trimmed.to_owned();
+    };
+    if let Ok(decoded) = STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed.trim_end_matches('=')))
+        && decoded.len() == key_len
+    {
+        return trimmed.to_owned();
+    }
+    let key_bytes = if trimmed.len() >= key_len {
+        &trimmed.as_bytes()[..key_len]
+    } else {
+        trimmed.as_bytes()
+    };
+    STANDARD.encode(key_bytes)
+}
+
 fn find_protocol_item(
     data_obj: &serde_json::Map<String, Value>,
     server_type: ServerType,
     proto_param: &str,
 ) -> Result<PpanelItem> {
-    // Layout 1: `"protocols": [ { "protocol": "vless", "enable": true,... },... ]`
+    // Layout 1: `"protocols": [ { "type": "vless", "enable": true,... },... ]`
     // Layout 2: `"protocols": { "vless": { "enable": true,... },... }`
     if let Some(protocols_val) = data_obj.get("protocols") {
         match protocols_val {
             Value::Array(arr) => {
                 for entry in arr {
-                    let item: PpanelItem = serde_json::from_value(entry.clone())?;
-                    if item_matches_server_type(&item.protocol, server_type) {
+                    let Some(obj) = entry.as_object() else {
+                        continue;
+                    };
+                    let type_str = obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let matched = if !type_str.is_empty() {
+                        item_matches_server_type(type_str, server_type)
+                    } else if let Some(proto_str) =
+                        obj.get("protocol").and_then(Value::as_str).map(str::trim)
+                    {
+                        item_matches_server_type(proto_str, server_type)
+                    } else {
+                        false
+                    };
+                    if matched {
+                        let mut item: PpanelItem = serde_json::from_value(entry.clone())?;
+                        if item.r#type.is_empty() && server_type != ServerType::Ssr {
+                            item.r#type = item.protocol.clone();
+                        }
                         return Ok(item);
                     }
                 }
@@ -262,8 +339,8 @@ fn find_protocol_item(
                 for (k, v) in map {
                     if item_matches_server_type(k, server_type) {
                         let mut item: PpanelItem = serde_json::from_value(v.clone())?;
-                        if item.protocol.is_empty() {
-                            item.protocol = k.clone();
+                        if item.r#type.is_empty() {
+                            item.r#type = k.clone();
                         }
                         return Ok(item);
                     }
@@ -278,8 +355,8 @@ fn find_protocol_item(
     for (k, v) in data_obj {
         if item_matches_server_type(k, server_type) && v.is_object() {
             let mut item: PpanelItem = serde_json::from_value(v.clone())?;
-            if item.protocol.is_empty() {
-                item.protocol = k.clone();
+            if item.r#type.is_empty() {
+                item.r#type = k.clone();
             }
             return Ok(item);
         }
@@ -287,8 +364,30 @@ fn find_protocol_item(
 
     // Layout 4: `data` itself is a single flat `Item`
     if data_obj.contains_key("port") || data_obj.contains_key("enable") {
-        let item: PpanelItem = serde_json::from_value(Value::Object(data_obj.clone()))?;
-        if item.protocol.is_empty() || item_matches_server_type(&item.protocol, server_type) {
+        let type_str = data_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let proto_str = data_obj
+            .get("protocol")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let matched = if !type_str.is_empty() {
+            item_matches_server_type(type_str, server_type)
+        } else if !proto_str.is_empty() {
+            if server_type == ServerType::Ssr {
+                item_matches_server_type(proto_str, ServerType::Ssr)
+                    || ServerType::from_loose_str(proto_str).is_err()
+            } else {
+                item_matches_server_type(proto_str, server_type)
+            }
+        } else {
+            true
+        };
+        if matched {
+            let item: PpanelItem = serde_json::from_value(Value::Object(data_obj.clone()))?;
             return Ok(item);
         }
     }
@@ -511,14 +610,18 @@ pub fn parse_v2_server_config(
             }
             node.cipher = item.cipher.trim().to_owned();
             node.method = node.cipher.clone();
-            if node.cipher.starts_with("2022-") || !item.server_key.trim().is_empty() {
-                node.password = item.server_key.trim().to_owned();
+            if node.cipher.to_ascii_lowercase().starts_with("2022-")
+                || !item.server_key.trim().is_empty()
+            {
+                node.password = normalize_ppanel_ss_server_key(&node.cipher, &item.server_key);
             }
             node.single_port_mode = true;
 
-            if !item.plugin.trim().is_empty() {
-                let (mode, host, path) = parse_sip003_obfs(&item.plugin, &item.plugin_opts)
-                    .map_err(|_| anyhow!("unsupported ss plugin '{}'", item.plugin.trim()))?;
+            let plugin_trimmed = item.plugin.trim();
+            if !plugin_trimmed.is_empty() && !plugin_trimmed.eq_ignore_ascii_case("none") {
+                let (mode, host, path) =
+                    parse_sip003_obfs_value(plugin_trimmed, item.plugin_opts.as_ref())
+                        .map_err(|_| anyhow!("unsupported ss plugin '{}'", plugin_trimmed))?;
                 node.ss_simple_obfs = mode;
                 node.host = host;
                 node.path = path;

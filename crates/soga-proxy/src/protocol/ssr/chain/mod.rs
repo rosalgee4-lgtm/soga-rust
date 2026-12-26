@@ -51,8 +51,16 @@ impl AuthChainCodec {
         chain_f_interval_secs: u64,
     ) -> Result<Self> {
         let shaper = ChainPaddingShaper::new(variant, node_key, overhead, chain_f_interval_secs);
-        let read_rc4 = derive_ssr_chain_rc4(user_key, &read_init_hash)?;
-        let write_rc4 = derive_ssr_chain_rc4(user_key, &write_init_hash)?;
+        // Standard SSR `auth_chain_a`..`f`: both uplink and downlink RC4 stream ciphers are
+        // derived from `Base64(user_key) + Base64(last_client_hash)` (`second_mac`), while
+        // per-chunk length masking and padding PRNGs chain from `read_init_hash` / `write_init_hash`.
+        let client_init_hash = if is_server {
+            &read_init_hash
+        } else {
+            &write_init_hash
+        };
+        let read_rc4 = derive_ssr_chain_rc4(user_key, client_init_hash)?;
+        let write_rc4 = derive_ssr_chain_rc4(user_key, client_init_hash)?;
         let max_chunk_payload = usize::from(tcp_mss.max(512))
             .saturating_sub(usize::from(overhead))
             .max(256)
@@ -314,7 +322,8 @@ pub fn encode_chain_client_handshake(
     let second_mac = SsrMacKind::Md5.compute_16(user_key, &[&out[12..32]]);
     out.extend_from_slice(&second_mac[0..4]);
 
-    // Client reads server stream seeded with `first_mac`, writes client stream seeded with `second_mac`
+    // Client reads server hash chain seeded with `first_mac`, writes client hash chain seeded
+    // with `second_mac`; both RC4 directions derive from `second_mac` (`last_client_hash`).
     let mut codec = AuthChainCodec::new(
         false,
         variant,
@@ -435,7 +444,8 @@ pub fn try_decode_chain_server_handshake_with_fallback(
         bail!("invalid ssr auth overhead");
     }
 
-    // Server reads client stream seeded with `second_mac`, writes server stream seeded with `first_mac`
+    // Server reads client hash chain seeded with `second_mac`, writes server hash chain seeded
+    // with `first_mac`; both RC4 directions derive from `second_mac` (`last_client_hash`).
     let codec = AuthChainCodec::new(
         true,
         variant,

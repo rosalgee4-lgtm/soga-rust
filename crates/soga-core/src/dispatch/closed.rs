@@ -20,6 +20,7 @@ pub struct ClosedGuard {
     user_id: Option<u32>,
     peer_ip: IpAddr,
     real_ip: IpAddr,
+    ssr_cid: Option<u32>,
     skip_traffic_accounting: bool,
     pending_up: AtomicU64,
     pending_down: AtomicU64,
@@ -45,10 +46,19 @@ impl ClosedGuard {
             user_id,
             peer_ip,
             real_ip,
+            ssr_cid: None,
             skip_traffic_accounting: false,
             pending_up: AtomicU64::new(0),
             pending_down: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches the SSR OBFS `client_id` (`ssr_cid_limit`) so traffic flushes refresh
+    /// `DeviceKey::Cid(cid)` instead of inserting a second `DeviceKey::Ip(ip)` slot.
+    #[inline]
+    pub fn with_ssr_cid(mut self, ssr_cid: Option<u32>) -> Self {
+        self.ssr_cid = ssr_cid;
+        self
     }
 
     /// Marks this session as exempt from `CoreUserStore` panel upload/download traffic billing
@@ -96,8 +106,13 @@ impl ClosedGuard {
             }
             let total = up.saturating_add(down);
             if total > 0 {
-                self.limiters
-                    .record_user_traffic(uid, self.peer_ip, self.real_ip, total);
+                self.limiters.record_user_traffic_with_cid(
+                    uid,
+                    self.peer_ip,
+                    self.real_ip,
+                    total,
+                    self.ssr_cid,
+                );
             }
         }
     }

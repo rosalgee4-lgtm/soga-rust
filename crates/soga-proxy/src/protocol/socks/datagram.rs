@@ -262,6 +262,8 @@ impl AsyncDatagram for Socks5OutboundDatagram {
     fn recv_from<'a>(&'a self) -> BoxFuture<'a, io::Result<(Bytes, TargetAddr)>> {
         Box::pin(async move {
             let mut buf = crate::buffer::PooledBuf::acquire_zeroed(65_536);
+            let expected_relay_ip = canonical_ip(self.relay_addr.ip());
+            let expected_relay_port = self.relay_addr.port();
             loop {
                 if self.closed.load(Ordering::Acquire) {
                     return Err(io::Error::new(
@@ -270,7 +272,7 @@ impl AsyncDatagram for Socks5OutboundDatagram {
                     ));
                 }
                 let notified = self.close_notify.notified();
-                let (n, _src) = tokio::select! {
+                let (n, src) = tokio::select! {
                     biased;
                     _ = notified => {
                         return Err(io::Error::new(
@@ -280,6 +282,14 @@ impl AsyncDatagram for Socks5OutboundDatagram {
                     }
                     res = self.udp.recv_from(&mut buf) => res?,
                 };
+
+                if canonical_ip(src.ip()) != expected_relay_ip
+                    || src.port() != expected_relay_port
+                {
+                    // RFC 1928 §7: Ignore datagrams arriving from any source other than the
+                    // negotiated SOCKS5 UDP relay server endpoint.
+                    continue;
+                }
 
                 let Ok((hdr, data)) = Socks5UdpHeader::decode(&buf[..n]) else {
                     continue;

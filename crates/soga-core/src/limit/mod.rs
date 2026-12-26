@@ -9,7 +9,9 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use soga_config::{Conf, NodeSpec};
+use soga_config::{
+    Conf, NodeSpec, RedisIpLimitConf, RedisSpeedLimitConf, RedisTcpLimitConf,
+};
 use soga_panel::AliveIpRecord;
 use soga_proxy::{BoxDatagram, BoxStream, ProxyUser};
 use tokio::task::JoinHandle;
@@ -108,59 +110,124 @@ pub struct ConnPermit {
     _online: OnlinePermit,
 }
 
-struct DistributedRuntime {
+struct LimiterTaskGroup<T> {
+    limiter: Arc<T>,
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
-    redis_ip: Option<Arc<RedisIpLimiter>>,
-    redis_tcp: Option<Arc<RedisTcpLimiter>>,
-    redis_speed: Option<Arc<RedisSpeedLimiter>>,
 }
 
-impl DistributedRuntime {
-    fn build_and_spawn(conf: &Conf) -> Result<Self> {
-        let cancel = CancellationToken::new();
-        let mut tasks = Vec::new();
-
-        let v4_prefix = conf.limit.user_ip_limit_cidr_prefix_v4;
-        let v6_prefix = conf.limit.user_ip_limit_cidr_prefix_v6;
-
-        let redis_ip = if conf.redis_ip_limit.enable {
-            let lim = RedisIpLimiter::new(&conf.redis_ip_limit, v4_prefix, v6_prefix)?;
-            tasks.extend(lim.spawn_background_loops(cancel.clone()));
-            Some(lim)
-        } else {
-            None
-        };
-
-        let redis_tcp = if conf.redis_tcp_limit.enable {
-            let lim = RedisTcpLimiter::new(&conf.redis_tcp_limit)?;
-            tasks.extend(lim.spawn_background_loops(cancel.clone()));
-            Some(lim)
-        } else {
-            None
-        };
-
-        let redis_speed = if conf.redis_speed_limit.enable {
-            let lim = RedisSpeedLimiter::new(&conf.redis_speed_limit)?;
-            tasks.extend(lim.spawn_background_loops(cancel.clone()));
-            Some(lim)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            cancel,
-            tasks,
-            redis_ip,
-            redis_tcp,
-            redis_speed,
-        })
-    }
-
+impl<T> LimiterTaskGroup<T> {
     fn stop(&mut self) {
         self.cancel.cancel();
         for h in self.tasks.drain(..) {
             h.abort();
+        }
+    }
+}
+
+#[inline]
+fn redis_ip_conn_same(a: &RedisIpLimitConf, b: &RedisIpLimitConf) -> bool {
+    a.enable == b.enable
+        && (!a.enable
+            || (a.addr == b.addr && a.password == b.password && a.db == b.db && a.tls == b.tls))
+}
+
+#[inline]
+fn redis_tcp_conn_same(a: &RedisTcpLimitConf, b: &RedisTcpLimitConf) -> bool {
+    a.enable == b.enable
+        && (!a.enable
+            || (a.addr == b.addr && a.password == b.password && a.db == b.db && a.tls == b.tls))
+}
+
+#[inline]
+fn redis_speed_conn_same(a: &RedisSpeedLimitConf, b: &RedisSpeedLimitConf) -> bool {
+    a.enable == b.enable
+        && (!a.enable
+            || (a.addr == b.addr
+                && a.password == b.password
+                && a.db == b.db
+                && a.tls == b.tls
+                && a.sync_interval == b.sync_interval))
+}
+
+#[derive(Default)]
+struct DistributedRuntime {
+    redis_ip: Option<LimiterTaskGroup<RedisIpLimiter>>,
+    redis_tcp: Option<LimiterTaskGroup<RedisTcpLimiter>>,
+    redis_speed: Option<LimiterTaskGroup<RedisSpeedLimiter>>,
+}
+
+impl DistributedRuntime {
+    fn build_ip_group(conf: &Conf) -> Result<Option<LimiterTaskGroup<RedisIpLimiter>>> {
+        if !conf.redis_ip_limit.enable {
+            return Ok(None);
+        }
+        let lim = RedisIpLimiter::new(
+            &conf.redis_ip_limit,
+            conf.limit.user_ip_limit_cidr_prefix_v4,
+            conf.limit.user_ip_limit_cidr_prefix_v6,
+        )?;
+        let cancel = CancellationToken::new();
+        let tasks = lim.spawn_background_loops(cancel.clone());
+        Ok(Some(LimiterTaskGroup {
+            limiter: lim,
+            cancel,
+            tasks,
+        }))
+    }
+
+    fn build_tcp_group(
+        conf: &Conf,
+        live_nodes: &[Arc<NodeLimiters>],
+    ) -> Result<Option<LimiterTaskGroup<RedisTcpLimiter>>> {
+        if !conf.redis_tcp_limit.enable {
+            return Ok(None);
+        }
+        let lim = RedisTcpLimiter::new(&conf.redis_tcp_limit)?;
+        for node in live_nodes {
+            node.conn_limiter
+                .register_redis_tcp_carryover(lim.instance_id(), &lim);
+        }
+        let cancel = CancellationToken::new();
+        let tasks = lim.spawn_background_loops(cancel.clone());
+        Ok(Some(LimiterTaskGroup {
+            limiter: lim,
+            cancel,
+            tasks,
+        }))
+    }
+
+    fn build_speed_group(conf: &Conf) -> Result<Option<LimiterTaskGroup<RedisSpeedLimiter>>> {
+        if !conf.redis_speed_limit.enable {
+            return Ok(None);
+        }
+        let lim = RedisSpeedLimiter::new(&conf.redis_speed_limit)?;
+        let cancel = CancellationToken::new();
+        let tasks = lim.spawn_background_loops(cancel.clone());
+        Ok(Some(LimiterTaskGroup {
+            limiter: lim,
+            cancel,
+            tasks,
+        }))
+    }
+
+    fn build_and_spawn(conf: &Conf) -> Result<Self> {
+        Ok(Self {
+            redis_ip: Self::build_ip_group(conf)?,
+            redis_tcp: Self::build_tcp_group(conf, &[])?,
+            redis_speed: Self::build_speed_group(conf)?,
+        })
+    }
+
+    fn stop(&mut self) {
+        if let Some(ref mut g) = self.redis_ip {
+            g.stop();
+        }
+        if let Some(ref mut g) = self.redis_tcp {
+            g.stop();
+        }
+        if let Some(ref mut g) = self.redis_speed {
+            g.stop();
         }
     }
 }
@@ -185,11 +252,42 @@ impl LimiterHub {
         }))
     }
 
+    /// Pre-validates Redis connection configurations before committing a hot reload.
+    pub fn validate_conf(conf: &Conf) -> Result<()> {
+        if conf.redis_ip_limit.enable {
+            let _ = redis::RedisClient::new(
+                &conf.redis_ip_limit.addr,
+                &conf.redis_ip_limit.password,
+                conf.redis_ip_limit.db,
+                conf.redis_ip_limit.tls,
+            )?;
+        }
+        if conf.redis_tcp_limit.enable {
+            let _ = redis::RedisClient::new(
+                &conf.redis_tcp_limit.addr,
+                &conf.redis_tcp_limit.password,
+                conf.redis_tcp_limit.db,
+                conf.redis_tcp_limit.tls,
+            )?;
+        }
+        if conf.redis_speed_limit.enable {
+            let _ = redis::RedisClient::new(
+                &conf.redis_speed_limit.addr,
+                &conf.redis_speed_limit.password,
+                conf.redis_speed_limit.db,
+                conf.redis_speed_limit.tls,
+            )?;
+        }
+        Ok(())
+    }
+
     pub async fn update_conf(&self, conf: Arc<Conf>) -> Result<()> {
+        Self::validate_conf(&conf)?;
         let prev = self.conf.load_full();
-        let redis_topology_changed = prev.redis_ip_limit != conf.redis_ip_limit
-            || prev.redis_tcp_limit != conf.redis_tcp_limit
-            || prev.redis_speed_limit != conf.redis_speed_limit;
+        let ip_changed = !redis_ip_conn_same(&prev.redis_ip_limit, &conf.redis_ip_limit);
+        let tcp_changed = !redis_tcp_conn_same(&prev.redis_tcp_limit, &conf.redis_tcp_limit);
+        let speed_changed =
+            !redis_speed_conn_same(&prev.redis_speed_limit, &conf.redis_speed_limit);
 
         let live_nodes: Vec<Arc<NodeLimiters>> = {
             let mut guard = self.nodes.lock();
@@ -205,27 +303,69 @@ impl LimiterHub {
             active
         };
 
-        if redis_topology_changed {
-            let new_runtime = DistributedRuntime::build_and_spawn(&conf)?;
-            let new_ip = new_runtime.redis_ip.clone();
-            let new_tcp = new_runtime.redis_tcp.clone();
-            let new_speed = new_runtime.redis_speed.clone();
+        if ip_changed || tcp_changed || speed_changed {
+            let mut next_ip = if ip_changed {
+                Some(DistributedRuntime::build_ip_group(&conf)?)
+            } else {
+                None
+            };
+            let mut next_tcp = if tcp_changed {
+                Some(DistributedRuntime::build_tcp_group(&conf, &live_nodes)?)
+            } else {
+                None
+            };
+            let mut next_speed = if speed_changed {
+                Some(DistributedRuntime::build_speed_group(&conf)?)
+            } else {
+                None
+            };
 
-            {
+            let (eff_ip, eff_tcp, eff_speed) = {
                 let mut guard = self.distributed.lock();
-                guard.stop();
-                *guard = new_runtime;
-            }
+                if let Some(ip_group) = next_ip.take() {
+                    if let Some(mut old) = guard.redis_ip.take() {
+                        old.stop();
+                    }
+                    guard.redis_ip = ip_group;
+                } else if let Some(ref g) = guard.redis_ip {
+                    g.limiter.update_cidr_and_expiry(
+                        conf.limit.user_ip_limit_cidr_prefix_v4,
+                        conf.limit.user_ip_limit_cidr_prefix_v6,
+                        conf.redis_ip_limit.expiry.max(2) as u64,
+                    );
+                }
+
+                if let Some(tcp_group) = next_tcp.take() {
+                    if let Some(mut old) = guard.redis_tcp.take() {
+                        old.stop();
+                    }
+                    guard.redis_tcp = tcp_group;
+                }
+
+                if let Some(speed_group) = next_speed.take() {
+                    if let Some(mut old) = guard.redis_speed.take() {
+                        old.stop();
+                    }
+                    guard.redis_speed = speed_group;
+                }
+
+                (
+                    guard.redis_ip.as_ref().map(|g| Arc::clone(&g.limiter)),
+                    guard.redis_tcp.as_ref().map(|g| Arc::clone(&g.limiter)),
+                    guard.redis_speed.as_ref().map(|g| Arc::clone(&g.limiter)),
+                )
+            };
 
             for node in &live_nodes {
-                node.rebind_distributed(
-                    new_ip.clone(),
-                    new_tcp.clone(),
-                    new_speed.as_ref().map(|s| s.register_scope()),
-                );
+                let next_scope = if speed_changed {
+                    eff_speed.as_ref().map(|s| s.register_scope())
+                } else {
+                    node.distributed.load().speed_scope.clone()
+                };
+                node.rebind_distributed(eff_ip.clone(), eff_tcp.clone(), next_scope);
             }
-        } else if let Some(ref ip_lim) = self.distributed.lock().redis_ip {
-            ip_lim.update_cidr_and_expiry(
+        } else if let Some(ref g) = self.distributed.lock().redis_ip {
+            g.limiter.update_cidr_and_expiry(
                 conf.limit.user_ip_limit_cidr_prefix_v4,
                 conf.limit.user_ip_limit_cidr_prefix_v6,
                 conf.redis_ip_limit.expiry.max(2) as u64,
@@ -249,9 +389,11 @@ impl LimiterHub {
         let (redis_ip, redis_tcp, speed_scope) = {
             let dist = self.distributed.lock();
             (
-                dist.redis_ip.clone(),
-                dist.redis_tcp.clone(),
-                dist.redis_speed.as_ref().map(|s| s.register_scope()),
+                dist.redis_ip.as_ref().map(|g| Arc::clone(&g.limiter)),
+                dist.redis_tcp.as_ref().map(|g| Arc::clone(&g.limiter)),
+                dist.redis_speed
+                    .as_ref()
+                    .map(|g| g.limiter.register_scope()),
             )
         };
 
@@ -522,18 +664,19 @@ impl NodeLimiters {
                 .as_ref()
                 .is_some_and(|rt| !rt.is_paused());
 
-        let redis_tcp_permit = if use_global_tcp {
+        let (redis_tcp_permit, rt_instance_id) = if use_global_tcp {
             let rt = dist.redis_tcp.as_ref().unwrap();
-            Some(rt.try_acquire(uid, tcp_limit)?)
+            (Some(rt.try_acquire(uid, tcp_limit)?), rt.instance_id())
         } else {
-            None
+            (None, 0)
         };
 
-        let local_conn = self.conn_limiter.try_acquire(
+        let local_conn = self.conn_limiter.try_acquire_with_redis_id(
             uid,
             tcp_limit,
             is_tcp,
             !use_global_tcp,
+            rt_instance_id,
         )?;
 
         // 2. Online device limit check (enforced locally unless RedisIpLimiter is active & healthy across TCP and UDP)
@@ -570,9 +713,6 @@ impl NodeLimiters {
         }
         if let Some(ref scope) = dist.speed_scope {
             return Some(scope.bucket_for_protocol(user_id, user_speed_bps, is_tcp));
-        }
-        if user_speed_bps == 0 {
-            return None;
         }
         let entry = self
             .local_user_buckets
@@ -621,6 +761,22 @@ impl NodeLimiters {
         bytes: usize,
         is_tcp: bool,
     ) -> Duration {
+        self.acquire_protocol_bytes_with_cid(
+            user_id, peer_ip, real_ip, host, bytes, is_tcp, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_protocol_bytes_with_cid(
+        &self,
+        user_id: u32,
+        peer_ip: IpAddr,
+        real_ip: IpAddr,
+        host: Option<&str>,
+        bytes: usize,
+        is_tcp: bool,
+        ssr_cid: Option<u32>,
+    ) -> Duration {
         if bytes == 0 {
             return Duration::ZERO;
         }
@@ -645,7 +801,8 @@ impl NodeLimiters {
             dyn_bucket,
         );
         if user_id != 0 {
-            self.online_tracker.touch_real_ip(user_id, real_ip, None);
+            self.online_tracker
+                .touch_real_ip(user_id, real_ip, ssr_cid);
         }
         consume_stream_cascade(&cascade, bytes)
     }
@@ -686,6 +843,18 @@ impl NodeLimiters {
         host: Option<&str>,
         bytes: usize,
     ) -> bool {
+        self.acquire_udp_bytes_with_cid(user_id, peer_ip, real_ip, host, bytes, None)
+    }
+
+    pub fn acquire_udp_bytes_with_cid(
+        &self,
+        user_id: u32,
+        peer_ip: IpAddr,
+        real_ip: IpAddr,
+        host: Option<&str>,
+        bytes: usize,
+        ssr_cid: Option<u32>,
+    ) -> bool {
         if bytes == 0 {
             return true;
         }
@@ -711,7 +880,8 @@ impl NodeLimiters {
         );
         let admitted = try_consume_datagram_cascade(&cascade, bytes);
         if admitted && user_id != 0 {
-            self.online_tracker.touch_real_ip(user_id, real_ip, None);
+            self.online_tracker
+                .touch_real_ip(user_id, real_ip, ssr_cid);
         }
         admitted
     }
@@ -859,10 +1029,22 @@ impl NodeLimiters {
         real_ip: IpAddr,
         bytes: u64,
     ) {
+        self.record_user_traffic_with_cid(user_id, peer_ip, real_ip, bytes, None);
+    }
+
+    pub fn record_user_traffic_with_cid(
+        &self,
+        user_id: u32,
+        peer_ip: IpAddr,
+        real_ip: IpAddr,
+        bytes: u64,
+        ssr_cid: Option<u32>,
+    ) {
         if user_id == 0 || bytes == 0 {
             return;
         }
-        self.online_tracker.touch_activity(user_id, peer_ip, real_ip);
+        self.online_tracker
+            .touch_activity_with_cid(user_id, peer_ip, real_ip, ssr_cid);
     }
 
     pub fn drain_alive_ips(&self, submit_real_ip: bool) -> Vec<AliveIpRecord> {
@@ -1144,5 +1326,228 @@ mod tests {
 
         drop((c1, c2));
         hub.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_zero_to_nonzero_user_speed_limit_throttles_existing_wrapped_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let conf = Arc::new(
+            load_with_env(&CliArgs::default(), Some("node_id=1"), &[]).unwrap(),
+        );
+        let hub = LimiterHub::new(conf).await.unwrap();
+        let node = hub.for_node(NodeSpec::new(1, ServerType::Vless), 0, 0);
+
+        // User starts with speed_limit_bps = 0 (unlimited) when connection is opened
+        node.update_users(&[ProxyUser {
+            id: 77,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("pw".to_owned()),
+        }]);
+
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let real: IpAddr = "203.0.113.50".parse().unwrap();
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut wrapped = node.wrap_stream(Box::new(client), 77, peer, real, None);
+
+        // Hot-update user speed limit from 0 -> 20,000 B/s while `wrapped` is already open!
+        node.update_users(&[ProxyUser {
+            id: 77,
+            speed_limit_bps: 20_000,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("pw".to_owned()),
+        }]);
+
+        let drain_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            let mut total = 0usize;
+            while total < 24_000 {
+                let n = server.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+
+        let start = tokio::time::Instant::now();
+        wrapped.write_all(&vec![0x5A; 24_000]).await.unwrap();
+        wrapped.flush().await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(160),
+            "existing stream must throttle immediately after speed limit changes 0 -> 20KB/s, got {elapsed:?}"
+        );
+        assert_eq!(drain_task.await.unwrap(), 24_000);
+        hub.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_sigusr1_redis_hot_reload_preserves_unchanged_runtime_and_syncs_carryover_conns() {
+        // Use a local closed port (RedisTcpLimiter fails open only if paused; before probe fails or
+        // when we pause/inspect `distributed`, we can bind a minimal mock Redis 8 server so it stays healthy).
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_cancel = CancellationToken::new();
+        let srv_cancel_c = srv_cancel.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let sock = tokio::select! {
+                    _ = srv_cancel_c.cancelled() => break,
+                    res = listener.accept() => match res {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    },
+                };
+                tokio::spawn(async move {
+                    let (rh, mut wh) = sock.into_split();
+                    let mut reader = BufReader::new(rh);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Some(argc) = line.trim().strip_prefix('*').and_then(|s| s.parse::<usize>().ok()) else {
+                            break;
+                        };
+                        let mut cmd = Vec::with_capacity(argc);
+                        let mut ok = true;
+                        for _ in 0..argc {
+                            line.clear();
+                            if reader.read_line(&mut line).await.is_err() {
+                                ok = false;
+                                break;
+                            }
+                            let Some(blen) = line.trim().strip_prefix('$').and_then(|s| s.parse::<usize>().ok()) else {
+                                ok = false;
+                                break;
+                            };
+                            let mut raw = vec![0u8; blen + 2];
+                            if reader.read_exact(&mut raw).await.is_err() {
+                                ok = false;
+                                break;
+                            }
+                            cmd.push(String::from_utf8_lossy(&raw[..blen]).into_owned());
+                        }
+                        if !ok || cmd.is_empty() {
+                            break;
+                        }
+                        let reply: &[u8] = match cmd[0].to_ascii_uppercase().as_str() {
+                            "PING" => b"+PONG\r\n",
+                            "HSETEX" => b":1\r\n",
+                            "HDEL" => b":0\r\n",
+                            "HGETALL" => b"*0\r\n",
+                            _ => b"+OK\r\n",
+                        };
+                        if wh.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let conf1 = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "node_id=1\nredis_tcp_limit_enable=true\nredis_tcp_limit_addr={addr}\nredis_tcp_limit_db=0"
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        let hub = LimiterHub::new(Arc::clone(&conf1)).await.unwrap();
+        let node = hub.for_node(NodeSpec::new(1, ServerType::Vless), 0, 0);
+        node.update_users(&[ProxyUser {
+            id: 88,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 2,
+            credential: PanelCredential::Password("pw".to_owned()),
+        }]);
+
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let real: IpAddr = "198.51.100.88".parse().unwrap();
+        let p1 = node.try_acquire_connection(88, peer, real, true).unwrap();
+        let p2 = node.try_acquire_connection(88, peer, real, true).unwrap();
+
+        let rt1 = node.distributed.load().redis_tcp.clone().unwrap();
+        assert_eq!(rt1.cached_global_tcp_count(88), 2);
+        assert_eq!(
+            node.try_acquire_connection(88, peer, real, true).unwrap_err(),
+            LimitRejectReason::GlobalTcpLimit
+        );
+
+        // 1. SIGUSR1 reload with UNCHANGED Redis settings -> MUST keep exact same `RedisTcpLimiter`!
+        let conf2 = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "node_id=1\nnode_speed_limit=100\nredis_tcp_limit_enable=true\nredis_tcp_limit_addr={addr}\nredis_tcp_limit_db=0"
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        hub.update_conf(conf2).await.unwrap();
+        let rt_after_noop = node.distributed.load().redis_tcp.clone().unwrap();
+        assert!(
+            Arc::ptr_eq(&rt1, &rt_after_noop),
+            "unchanged Redis config must preserve existing RedisTcpLimiter without rebuilding"
+        );
+        assert_eq!(rt_after_noop.cached_global_tcp_count(88), 2);
+
+        // 2. SIGUSR1 reload CHANGING `redis_tcp_limit_db=1` -> rebuilds `RedisTcpLimiter` AND seeds
+        //    the 2 pre-existing active local TCP connections from `conn_limiter`!
+        let conf3 = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "node_id=1\nredis_tcp_limit_enable=true\nredis_tcp_limit_addr={addr}\nredis_tcp_limit_db=1"
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        hub.update_conf(conf3).await.unwrap();
+        let rt2 = node.distributed.load().redis_tcp.clone().unwrap();
+        assert!(!Arc::ptr_eq(&rt1, &rt2));
+        assert_eq!(
+            rt2.cached_global_tcp_count(88),
+            2,
+            "newly built RedisTcpLimiter must inherit active local TCP baseline from conn_limiter"
+        );
+        assert_eq!(
+            node.try_acquire_connection(88, peer, real, true).unwrap_err(),
+            LimitRejectReason::GlobalTcpLimit
+        );
+
+        // Dropping pre-existing permits p1 and p2 must decay `rt2`'s count cleanly back to 0!
+        drop(p1);
+        assert_eq!(rt2.cached_global_tcp_count(88), 1);
+        drop(p2);
+        assert_eq!(rt2.cached_global_tcp_count(88), 0);
+
+        let p3 = node
+            .try_acquire_connection(88, peer, real, true)
+            .expect("admitted again after pre-existing connections closed");
+        drop(p3);
+        assert_eq!(rt2.cached_global_tcp_count(88), 0);
+
+        hub.shutdown();
+        srv_cancel.cancel();
+        let _ = srv_task.await;
     }
 }

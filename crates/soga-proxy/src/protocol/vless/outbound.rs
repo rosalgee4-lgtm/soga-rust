@@ -119,16 +119,26 @@ impl VlessOutbound {
         target: &TargetAddr,
         direct_ctrl: Option<Arc<VisionDirectControl>>,
     ) -> Result<BoxStream> {
-        let has_native_encryption = self.encryption.is_some();
-        if let Some(enc) = &self.encryption {
-            transport = enc.connect(transport).await?;
-        }
-
         let is_vision = self
             .config
             .flow
             .as_deref()
             .is_some_and(|f| f == VLESS_FLOW_VISION);
+        let effective_direct_ctrl = if is_vision {
+            if self.encryption.is_some() {
+                Some(direct_ctrl.unwrap_or_else(VisionDirectControl::new))
+            } else {
+                direct_ctrl
+            }
+        } else {
+            None
+        };
+        if let Some(enc) = &self.encryption {
+            transport = enc
+                .connect_with_direct_control(transport, effective_direct_ctrl.clone())
+                .await?;
+        }
+
         let addons = VlessAddons {
             flow: if is_vision {
                 VLESS_FLOW_VISION.to_string()
@@ -151,11 +161,6 @@ impl VlessOutbound {
 
         let vless_stream = VlessStream::new_client(transport);
         if is_vision {
-            let effective_direct_ctrl = if has_native_encryption {
-                None
-            } else {
-                direct_ctrl
-            };
             Ok(Box::new(VisionStream::with_direct_control(
                 vless_stream,
                 self.config.uuid,
@@ -180,16 +185,26 @@ impl VlessOutbound {
         direct_ctrl: Option<Arc<VisionDirectControl>>,
         initial_target: Option<TargetAddr>,
     ) -> Result<BoxDatagram> {
-        let has_native_encryption = self.encryption.is_some();
-        if let Some(enc) = &self.encryption {
-            transport = enc.connect(transport).await?;
-        }
-
         let is_vision = self
             .config
             .flow
             .as_deref()
             .is_some_and(|f| f == VLESS_FLOW_VISION);
+        let effective_direct_ctrl = if is_vision {
+            if self.encryption.is_some() {
+                Some(direct_ctrl.unwrap_or_else(VisionDirectControl::new))
+            } else {
+                direct_ctrl
+            }
+        } else {
+            None
+        };
+        if let Some(enc) = &self.encryption {
+            transport = enc
+                .connect_with_direct_control(transport, effective_direct_ctrl.clone())
+                .await?;
+        }
+
         let addons = VlessAddons {
             flow: if is_vision {
                 VLESS_FLOW_VISION.to_string()
@@ -212,11 +227,6 @@ impl VlessOutbound {
 
         let vless_stream = VlessStream::new_client(transport);
         let mux_stream: BoxStream = if is_vision {
-            let effective_direct_ctrl = if has_native_encryption {
-                None
-            } else {
-                direct_ctrl
-            };
             Box::new(VisionStream::with_direct_control(
                 vless_stream,
                 self.config.uuid,
@@ -268,12 +278,7 @@ impl OutboundConnector for VlessOutbound {
     ) -> BoxFuture<'a, Result<BoxStream>> {
         Box::pin(async move {
             let (transport, outbound_ctrl) = self.dial_transport_with_vision(meta).await?;
-            let direct_ctrl = if self.encryption.is_none() {
-                outbound_ctrl
-            } else {
-                None
-            };
-            self.handshake_stream_with_direct_control(transport, target, direct_ctrl)
+            self.handshake_stream_with_direct_control(transport, target, outbound_ctrl)
                 .await
         })
     }
@@ -285,14 +290,9 @@ impl OutboundConnector for VlessOutbound {
         Box::pin(async move {
             if self.xudp || self.config.flow.as_deref() == Some(VLESS_FLOW_VISION) {
                 let (transport, outbound_ctrl) = self.dial_transport_with_vision(meta).await?;
-                let direct_ctrl = if self.encryption.is_none() {
-                    outbound_ctrl
-                } else {
-                    None
-                };
                 self.handshake_xudp_datagram_with_direct_control(
                     transport,
-                    direct_ctrl,
+                    outbound_ctrl,
                     meta.target.clone(),
                 )
                 .await

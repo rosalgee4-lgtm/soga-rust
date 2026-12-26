@@ -9,14 +9,14 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use dashmap::DashMap;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use parking_lot::Mutex as SyncMutex;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 
-use self::upload::{PacketReorderQueue, XhttpUploadStream};
+use self::upload::{PacketReorderQueue, XhttpDownlinkMonitor, XhttpUploadStream};
 use super::range::{
     DEFAULT_MAX_BUFFERED_POSTS, DEFAULT_MAX_EACH_POST_BYTES, DEFAULT_SC_STREAM_UP_SERVER_SECS,
     DEFAULT_X_PADDING_RANGE, apply_xhttp_downlink_headers, extract_xhttp_request_meta,
@@ -33,6 +33,10 @@ use crate::{
 
 /// Maximum idle pairing lifetime for unattached XHTTP `session_id` upload buffers (`30s`).
 const ORPHAN_SESSION_TTL: Duration = Duration::from_secs(30);
+/// Maximum concurrent unpaired (`attached == false`) sessions buffered per hub before oldest eviction.
+pub const MAX_PENDING_ORPHAN_SESSIONS: usize = 1024;
+/// Background janitor interval purging expired orphan sessions.
+const SESSION_JANITOR_INTERVAL: Duration = Duration::from_secs(5);
 
 struct SessionEntry {
     queue: Arc<PacketReorderQueue>,
@@ -123,6 +127,454 @@ enum ChunkedReadError {
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
+}
+
+fn parse_chunk_size_line(line_bytes: &[u8]) -> io::Result<u64> {
+    let line = std::str::from_utf8(line_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "non-UTF8 HTTP/1.1 chunk size header",
+        )
+    })?;
+    let hex_part = line.split(';').next().unwrap_or("").trim();
+    if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed HTTP/1.1 chunk size hex",
+        ));
+    }
+    u64::from_str_radix(hex_part, 16).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP/1.1 chunk size integer overflow",
+        )
+    })
+}
+
+fn is_valid_xhttp_uplink_method(method: &str, cfg: &XhttpConfig) -> bool {
+    let configured = cfg.extra.uplink_http_method.trim();
+    if !configured.is_empty() && method.eq_ignore_ascii_case(configured) {
+        return true;
+    }
+    method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PUT")
+}
+
+enum ChunkedDecodeState {
+    ReadSizeLine,
+    ReadData { remaining: u64 },
+    ReadDataCrlf,
+    ReadTrailers,
+    Done,
+}
+
+/// Streaming HTTP/1.1 `Transfer-Encoding: chunked` body decoder for `stream-one`,
+/// stripping `<hex>\r\n...\r\n` framing while forwarding `AsyncWrite` directly to the socket.
+struct H1ChunkedStream {
+    rbuf: BytesMut,
+    state: ChunkedDecodeState,
+    inner: BoxStream,
+}
+
+impl H1ChunkedStream {
+    fn new(prefix: Bytes, inner: BoxStream) -> Self {
+        let mut rbuf = BytesMut::with_capacity(prefix.len().max(2048));
+        if !prefix.is_empty() {
+            rbuf.extend_from_slice(&prefix);
+        }
+        Self {
+            rbuf,
+            state: ChunkedDecodeState::ReadSizeLine,
+            inner,
+        }
+    }
+}
+
+impl AsyncRead for H1ChunkedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            match this.state {
+                ChunkedDecodeState::Done => return Poll::Ready(Ok(())),
+                ChunkedDecodeState::ReadSizeLine => {
+                    if let Some(line_end) = find_crlf(&this.rbuf) {
+                        let chunk_size = parse_chunk_size_line(&this.rbuf[..line_end])?;
+                        this.rbuf.advance(line_end + 2);
+                        this.state = if chunk_size == 0 {
+                            ChunkedDecodeState::ReadTrailers
+                        } else {
+                            ChunkedDecodeState::ReadData {
+                                remaining: chunk_size,
+                            }
+                        };
+                    } else {
+                        if this.rbuf.len() > 256 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "HTTP/1.1 chunk size line too long",
+                            )));
+                        }
+                        let mut tmp = [0u8; 2048];
+                        let mut sub = ReadBuf::new(&mut tmp);
+                        std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut sub))?;
+                        let filled = sub.filled();
+                        if filled.is_empty() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF before HTTP/1.1 terminating 0 chunk",
+                            )));
+                        }
+                        this.rbuf.extend_from_slice(filled);
+                    }
+                }
+                ChunkedDecodeState::ReadData { remaining } => {
+                    if !this.rbuf.is_empty() {
+                        let take = this
+                            .rbuf
+                            .len()
+                            .min(remaining.min(usize::MAX as u64) as usize)
+                            .min(buf.remaining());
+                        buf.put_slice(&this.rbuf[..take]);
+                        this.rbuf.advance(take);
+                        let left = remaining - take as u64;
+                        this.state = if left == 0 {
+                            ChunkedDecodeState::ReadDataCrlf
+                        } else {
+                            ChunkedDecodeState::ReadData { remaining: left }
+                        };
+                        return Poll::Ready(Ok(()));
+                    }
+
+                    let max_read = buf
+                        .remaining()
+                        .min(remaining.min(usize::MAX as u64) as usize);
+                    let dst = &mut buf.initialize_unfilled()[..max_read];
+                    let mut sub = ReadBuf::new(dst);
+                    std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut sub))?;
+                    let n = sub.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF inside HTTP/1.1 chunk payload",
+                        )));
+                    }
+                    buf.advance(n);
+                    let left = remaining - n as u64;
+                    this.state = if left == 0 {
+                        ChunkedDecodeState::ReadDataCrlf
+                    } else {
+                        ChunkedDecodeState::ReadData { remaining: left }
+                    };
+                    return Poll::Ready(Ok(()));
+                }
+                ChunkedDecodeState::ReadDataCrlf => {
+                    if this.rbuf.len() >= 2 {
+                        if &this.rbuf[..2] != b"\r\n" {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "missing CRLF after HTTP/1.1 chunk payload",
+                            )));
+                        }
+                        this.rbuf.advance(2);
+                        this.state = ChunkedDecodeState::ReadSizeLine;
+                    } else {
+                        let mut tmp = [0u8; 512];
+                        let mut sub = ReadBuf::new(&mut tmp);
+                        std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut sub))?;
+                        let filled = sub.filled();
+                        if filled.is_empty() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF before HTTP/1.1 chunk trailing CRLF",
+                            )));
+                        }
+                        this.rbuf.extend_from_slice(filled);
+                    }
+                }
+                ChunkedDecodeState::ReadTrailers => {
+                    if this.rbuf.len() >= 2 && &this.rbuf[..2] == b"\r\n" {
+                        this.rbuf.advance(2);
+                        this.state = ChunkedDecodeState::Done;
+                        return Poll::Ready(Ok(()));
+                    }
+                    if let Some(end) = crate::transport::http::find_http_header_end(&this.rbuf) {
+                        this.rbuf.advance(end);
+                        this.state = ChunkedDecodeState::Done;
+                        return Poll::Ready(Ok(()));
+                    }
+                    if this.rbuf.len() > 4096 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "HTTP/1.1 chunk trailers exceed 4 KiB",
+                        )));
+                    }
+                    let mut tmp = [0u8; 512];
+                    let mut sub = ReadBuf::new(&mut tmp);
+                    std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut sub))?;
+                    let filled = sub.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF in HTTP/1.1 chunk trailers",
+                        )));
+                    }
+                    this.rbuf.extend_from_slice(filled);
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for H1ChunkedStream {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Exact `Content-Length` HTTP/1.1 `stream-one` wrapper returning `UnexpectedEof` if the peer
+/// disconnects before sending all declared bytes.
+struct H1ExactBodyStream {
+    prefix: Bytes,
+    remaining: u64,
+    inner: BoxStream,
+}
+
+impl H1ExactBodyStream {
+    fn new(prefix: Bytes, remaining: u64, inner: BoxStream) -> Self {
+        Self {
+            prefix,
+            remaining,
+            inner,
+        }
+    }
+}
+
+impl AsyncRead for H1ExactBodyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 || this.remaining == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if !this.prefix.is_empty() {
+            let take = this
+                .prefix
+                .len()
+                .min(this.remaining.min(usize::MAX as u64) as usize)
+                .min(buf.remaining());
+            buf.put_slice(&this.prefix[..take]);
+            this.prefix.advance(take);
+            this.remaining -= take as u64;
+            return Poll::Ready(Ok(()));
+        }
+        let max_read = buf
+            .remaining()
+            .min(this.remaining.min(usize::MAX as u64) as usize);
+        let dst = &mut buf.initialize_unfilled()[..max_read];
+        let mut sub = ReadBuf::new(dst);
+        std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut sub))?;
+        let n = sub.filled().len();
+        if n == 0 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "early EOF in XHTTP HTTP/1.1 fixed-length stream-one body",
+            )));
+        }
+        buf.advance(n);
+        this.remaining -= n as u64;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for H1ExactBodyStream {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+async fn pump_h1_chunked_stream_up<R: AsyncRead + Unpin>(
+    rbuf: &mut SlidingReadBuf,
+    reader: &mut R,
+    queue: &PacketReorderQueue,
+) -> Result<()> {
+    loop {
+        let line_end = loop {
+            if let Some(pos) = find_crlf(rbuf.as_slice()) {
+                break pos;
+            }
+            if rbuf.len() > 256 {
+                bail!("XHTTP stream-up chunk header line too long");
+            }
+            if rbuf.read_more(reader, 256).await? == 0 {
+                bail!("unexpected EOF before XHTTP stream-up terminating 0 chunk");
+            }
+        };
+
+        let chunk_size = parse_chunk_size_line(&rbuf.as_slice()[..line_end])?;
+        rbuf.consume(line_end + 2);
+
+        if chunk_size == 0 {
+            loop {
+                if rbuf.len() >= 2 && &rbuf.as_slice()[..2] == b"\r\n" {
+                    rbuf.consume(2);
+                    return Ok(());
+                }
+                if let Some(end) = crate::transport::http::find_http_header_end(rbuf.as_slice()) {
+                    rbuf.consume(end);
+                    return Ok(());
+                }
+                if rbuf.len() > 4096 {
+                    bail!("XHTTP stream-up chunk trailers too large");
+                }
+                if rbuf.read_more(reader, 256).await? == 0 {
+                    bail!("unexpected EOF in XHTTP stream-up chunk trailers");
+                }
+            }
+        }
+
+        let mut rem = chunk_size;
+        while rem > 0 {
+            let want = (rem.min(16 * 1024)) as usize;
+            if rbuf.is_empty() && rbuf.read_more(reader, want).await? == 0 {
+                bail!("unexpected EOF inside XHTTP stream-up chunk payload");
+            }
+            let take = rbuf.len().min(want);
+            let chunk = Bytes::copy_from_slice(&rbuf.as_slice()[..take]);
+            rbuf.consume(take);
+            rem -= take as u64;
+            queue.push_sequential(chunk).await?;
+        }
+
+        rbuf.fill_exact(reader, 2).await?;
+        if &rbuf.as_slice()[..2] != b"\r\n" {
+            bail!("missing CRLF after XHTTP stream-up chunk payload");
+        }
+        rbuf.consume(2);
+    }
+}
+
+/// HTTP/1.1 `GET` downlink writer that monitors the client socket's read half in the background
+/// and immediately aborts the paired [`PacketReorderQueue`] when the client disconnects.
+struct H1GetDownlinkWriter {
+    writer: tokio::io::WriteHalf<BoxStream>,
+    queue: Arc<PacketReorderQueue>,
+    peer_closed: Arc<AtomicBool>,
+    _cancel_tx: oneshot::Sender<()>,
+}
+
+fn spawn_h1_get_downlink(stream: BoxStream, queue: Arc<PacketReorderQueue>) -> H1GetDownlinkWriter {
+    let (mut get_rd, get_wr) = tokio::io::split(stream);
+    let peer_closed = Arc::new(AtomicBool::new(false));
+    let peer_closed_w = Arc::clone(&peer_closed);
+    let queue_w = Arc::clone(&queue);
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let mut probe = [0u8; 64];
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx => break,
+                res = get_rd.read(&mut probe) => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            peer_closed_w.store(true, Ordering::Release);
+                            queue_w.abort();
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+    });
+
+    H1GetDownlinkWriter {
+        writer: get_wr,
+        queue,
+        peer_closed,
+        _cancel_tx: cancel_tx,
+    }
+}
+
+impl XhttpDownlinkMonitor for H1GetDownlinkWriter {
+    fn poll_downlink_closed(&mut self, _cx: &mut Context<'_>) -> Poll<bool> {
+        if self.peer_closed.load(Ordering::Acquire) {
+            Poll::Ready(true)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl AsyncWrite for H1GetDownlinkWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.writer).poll_write(cx, buf);
+        if let Poll::Ready(Err(_)) = &res {
+            this.peer_closed.store(true, Ordering::Release);
+            this.queue.abort();
+        }
+        res
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.writer).poll_flush(cx);
+        if let Poll::Ready(Err(_)) = &res {
+            this.peer_closed.store(true, Ordering::Release);
+            this.queue.abort();
+        }
+        res
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.writer).poll_shutdown(cx)
+    }
 }
 
 async fn read_h1_chunked_packet(
@@ -242,24 +694,73 @@ async fn read_h1_exact_bounded(
 /// Shared session coordinator pairing XHTTP `GET` downlinks with `POST` uplinks (`stream-up` & `packet-up`)
 /// across multiple concurrent HTTP/1.1 or HTTP/2 connections, while delivering accepted
 /// full-duplex business streams to each connection's own dedicated `mpsc::Sender`.
-#[derive(Default)]
 pub struct XhttpSessionHub {
     pending_sessions: DashMap<String, SessionEntry>,
+    max_orphan_sessions: usize,
+    janitor_started: AtomicBool,
+}
+
+impl Default for XhttpSessionHub {
+    fn default() -> Self {
+        Self {
+            pending_sessions: DashMap::new(),
+            max_orphan_sessions: MAX_PENDING_ORPHAN_SESSIONS,
+            janitor_started: AtomicBool::new(false),
+        }
+    }
 }
 
 impl std::fmt::Debug for XhttpSessionHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("XhttpSessionHub")
             .field("pending_sessions", &self.pending_sessions.len())
+            .field("max_orphan_sessions", &self.max_orphan_sessions)
             .finish()
     }
 }
 
 impl XhttpSessionHub {
     pub fn new(_config: XhttpConfig) -> Arc<Self> {
-        Arc::new(Self {
+        let hub = Arc::new(Self::default());
+        hub.ensure_janitor();
+        hub
+    }
+
+    #[cfg(test)]
+    fn with_max_orphan_sessions(max_orphan_sessions: usize) -> Arc<Self> {
+        let hub = Arc::new(Self {
             pending_sessions: DashMap::new(),
-        })
+            max_orphan_sessions: max_orphan_sessions.max(1),
+            janitor_started: AtomicBool::new(false),
+        });
+        hub.ensure_janitor();
+        hub
+    }
+
+    fn ensure_janitor(self: &Arc<Self>) {
+        if self.janitor_started.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .janitor_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let weak = Arc::downgrade(self);
+            handle.spawn(async move {
+                let mut ticker = tokio::time::interval(SESSION_JANITOR_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                while let Some(hub) = weak.upgrade() {
+                    hub.purge_stale_sessions();
+                    drop(hub);
+                    ticker.tick().await;
+                }
+            });
+        }
     }
 
     fn max_buf_for(config: &XhttpConfig) -> usize {
@@ -279,8 +780,44 @@ impl XhttpSessionHub {
             .unwrap_or(DEFAULT_MAX_EACH_POST_BYTES as usize)
     }
 
+    fn evict_excess_orphans_for_new_entry(&self) {
+        if self.pending_sessions.len() < self.max_orphan_sessions {
+            return;
+        }
+        loop {
+            let mut orphan_count = 0usize;
+            let mut oldest: Option<(String, Instant)> = None;
+            for item in self.pending_sessions.iter() {
+                if !item.value().attached.load(Ordering::Acquire) {
+                    orphan_count += 1;
+                    let ts = *item.value().last_active.lock();
+                    if oldest.as_ref().is_none_or(|(_, best_ts)| ts < *best_ts) {
+                        oldest = Some((item.key().clone(), ts));
+                    }
+                }
+            }
+            if orphan_count < self.max_orphan_sessions {
+                break;
+            }
+            let Some((victim_key, _)) = oldest else {
+                break;
+            };
+            if let Some((_, evicted)) = self
+                .pending_sessions
+                .remove_if(&victim_key, |_, v| !v.attached.load(Ordering::Acquire))
+            {
+                evicted.queue.abort();
+            } else {
+                break;
+            }
+        }
+    }
+
     fn get_or_create_queue(&self, session_id: &str, max_buf: usize) -> Arc<PacketReorderQueue> {
         self.purge_stale_sessions();
+        if !self.pending_sessions.contains_key(session_id) {
+            self.evict_excess_orphans_for_new_entry();
+        }
         let now = Instant::now();
         let mut entry = self
             .pending_sessions
@@ -342,7 +879,11 @@ impl XhttpSessionHub {
             if v.attached.load(Ordering::Acquire) {
                 return true;
             }
-            now.saturating_duration_since(*v.last_active.lock()) <= ORPHAN_SESSION_TTL
+            let alive = now.saturating_duration_since(*v.last_active.lock()) <= ORPHAN_SESSION_TTL;
+            if !alive {
+                v.queue.abort();
+            }
+            alive
         });
     }
 
@@ -355,6 +896,7 @@ impl XhttpSessionHub {
         mut base_meta: ConnectionMeta,
         config: XhttpConfig,
     ) -> Result<mpsc::Receiver<(BoxStream, ConnectionMeta)>> {
+        self.ensure_janitor();
         base_meta.clear_vision_direct();
 
         let mut rbuf = SlidingReadBuf::with_capacity(2048);
@@ -469,11 +1011,22 @@ impl XhttpSessionHub {
                             apply_xhttp_downlink_headers(&cfg.extra, resp.headers_mut());
 
                             if let Ok(send_stream) = respond.send_response(resp, false) {
-                                let writer = H2SendOnlyWriter::new(send_stream);
+                                let writer =
+                                    H2SendOnlyWriter::with_queue(send_stream, Arc::clone(&queue));
                                 let composite =
                                     XhttpUploadStream::with_drop_guard(queue, writer, drop_guard);
                                 let _ = tx.send((Box::new(composite), req_meta)).await;
                             }
+                            return;
+                        }
+
+                        if !is_valid_xhttp_uplink_method(req.method().as_str(), &cfg) {
+                            let not_allowed = Response::builder()
+                                .status(StatusCode::METHOD_NOT_ALLOWED)
+                                .header("access-control-allow-origin", "*")
+                                .body(())
+                                .unwrap();
+                            let _ = respond.send_response(not_allowed, true);
                             return;
                         }
 
@@ -492,9 +1045,13 @@ impl XhttpSessionHub {
                         // 4. `packet-up` (`session_id` + `seq`) or `stream-up` (`session_id`, no `seq`)
                         let sid = parsed.session_id.unwrap();
                         if let Some(seq) = parsed.seq {
+                            let mut expected_clen: Option<usize> = None;
                             // Check Content-Length upfront before allocating/buffering!
                             if let Some(cl_val) = req.headers().get(http::header::CONTENT_LENGTH) {
                                 let Ok(cl_str) = cl_val.to_str() else {
+                                    if let Some(entry) = hub.pending_sessions.get(&sid) {
+                                        entry.queue.abort();
+                                    }
                                     let resp = Response::builder()
                                         .status(StatusCode::BAD_REQUEST)
                                         .header("access-control-allow-origin", "*")
@@ -505,6 +1062,9 @@ impl XhttpSessionHub {
                                 };
                                 match parse_content_length_value(cl_str) {
                                     H1BodyLen::Invalid => {
+                                        if let Some(entry) = hub.pending_sessions.get(&sid) {
+                                            entry.queue.abort();
+                                        }
                                         let resp = Response::builder()
                                             .status(StatusCode::BAD_REQUEST)
                                             .header("access-control-allow-origin", "*")
@@ -531,6 +1091,9 @@ impl XhttpSessionHub {
                                         let _ = respond.send_response(resp, true);
                                         return;
                                     }
+                                    H1BodyLen::Exact(n) => {
+                                        expected_clen = Some(n as usize);
+                                    }
                                     _ => {}
                                 }
                             }
@@ -538,18 +1101,38 @@ impl XhttpSessionHub {
                             let queue = hub.get_or_create_queue(&sid, max_buf);
                             let mut body = req.into_body();
                             let mut acc = BytesMut::new();
-                            while let Some(Ok(chunk)) = body.data().await {
-                                if acc.len().saturating_add(chunk.len()) > max_post_bytes {
-                                    let resp = Response::builder()
-                                        .status(StatusCode::PAYLOAD_TOO_LARGE)
-                                        .header("access-control-allow-origin", "*")
-                                        .body(())
-                                        .unwrap();
-                                    let _ = respond.send_response(resp, true);
-                                    return;
+                            let mut body_err = false;
+                            while let Some(res) = body.data().await {
+                                match res {
+                                    Ok(chunk) => {
+                                        if acc.len().saturating_add(chunk.len()) > max_post_bytes {
+                                            queue.abort();
+                                            let resp = Response::builder()
+                                                .status(StatusCode::PAYLOAD_TOO_LARGE)
+                                                .header("access-control-allow-origin", "*")
+                                                .body(())
+                                                .unwrap();
+                                            let _ = respond.send_response(resp, true);
+                                            return;
+                                        }
+                                        let _ = body.flow_control().release_capacity(chunk.len());
+                                        acc.extend_from_slice(&chunk);
+                                    }
+                                    Err(_) => {
+                                        body_err = true;
+                                        break;
+                                    }
                                 }
-                                let _ = body.flow_control().release_capacity(chunk.len());
-                                acc.extend_from_slice(&chunk);
+                            }
+                            if body_err || expected_clen.is_some_and(|exp| acc.len() != exp) {
+                                queue.abort();
+                                let resp = Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .header("access-control-allow-origin", "*")
+                                    .body(())
+                                    .unwrap();
+                                let _ = respond.send_response(resp, true);
+                                return;
                             }
                             let ok = queue.push_packet(seq, acc.freeze()).await.is_ok();
                             let status = if ok {
@@ -564,9 +1147,33 @@ impl XhttpSessionHub {
                                 .unwrap();
                             let _ = respond.send_response(resp, true);
                         } else {
-                            // `stream-up` ( +): immediately send `200 OK`
+                            // `stream-up`: validate optional `Content-Length`, immediately send `200 OK`
                             // headers and stream periodic `'X'` padding chunks every
-                            // `scStreamUpServerSecs` until the uplink closes.
+                            // `scStreamUpServerSecs` until the uplink closes cleanly.
+                            let mut expected_clen: Option<u64> = None;
+                            if let Some(cl_val) = req.headers().get(http::header::CONTENT_LENGTH) {
+                                let valid = cl_val
+                                    .to_str()
+                                    .ok()
+                                    .and_then(|s| match parse_content_length_value(s) {
+                                        H1BodyLen::Exact(n) => u64::try_from(n).ok(),
+                                        _ => None,
+                                    });
+                                let Some(n) = valid else {
+                                    if let Some(entry) = hub.pending_sessions.get(&sid) {
+                                        entry.queue.abort();
+                                    }
+                                    let resp = Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header("access-control-allow-origin", "*")
+                                        .body(())
+                                        .unwrap();
+                                    let _ = respond.send_response(resp, true);
+                                    return;
+                                };
+                                expected_clen = Some(n);
+                            }
+
                             let keepalive_enabled =
                                 should_send_stream_up_padding(&cfg, req.headers());
                             let secs_opt = resolve_stream_up_server_secs(&cfg);
@@ -591,13 +1198,36 @@ impl XhttpSessionHub {
 
                             let queue = hub.get_or_create_queue(&sid, max_buf);
                             let mut body = req.into_body();
-                            while let Some(Ok(chunk)) = body.data().await {
-                                let _ = body.flow_control().release_capacity(chunk.len());
-                                if queue.push_sequential(chunk).await.is_err() {
-                                    break;
+                            let mut total_received: u64 = 0;
+                            let mut stream_ok = true;
+                            while let Some(res) = body.data().await {
+                                match res {
+                                    Ok(chunk) => {
+                                        total_received =
+                                            total_received.saturating_add(chunk.len() as u64);
+                                        if expected_clen.is_some_and(|exp| total_received > exp) {
+                                            stream_ok = false;
+                                            break;
+                                        }
+                                        let _ = body.flow_control().release_capacity(chunk.len());
+                                        if queue.push_sequential(chunk).await.is_err() {
+                                            stream_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        stream_ok = false;
+                                        break;
+                                    }
                                 }
                             }
-                            queue.finish();
+                            if stream_ok
+                                && expected_clen.is_none_or(|exp| total_received == exp)
+                            {
+                                queue.finish();
+                            } else {
+                                queue.abort();
+                            }
                             let _ = close_tx.send(());
                         }
                     });
@@ -686,11 +1316,12 @@ impl XhttpSessionHub {
             }
 
             if method_str == "OPTIONS" {
-                let cors = "HTTP/1.1 204 No Content\r\n\
+                let cors = "HTTP/1.1 200 OK\r\n\
                             Access-Control-Allow-Origin: *\r\n\
                             Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n\
                             Access-Control-Allow-Headers: *\r\n\
-                            Content-Length: 0\r\n\r\n";
+                            Content-Length: 0\r\n\
+                            Connection: keep-alive\r\n\r\n";
                 stream.write_all(cors.as_bytes()).await?;
                 stream.flush().await?;
                 continue;
@@ -702,13 +1333,17 @@ impl XhttpSessionHub {
             if method_str == "GET" {
                 let Some(sid) = parsed.session_id else {
                     let _ = stream
-                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
                         .await;
                     bail!("XHTTP HTTP/1.1 GET missing session_id");
                 };
                 let Some((queue, drop_guard)) = self.attach_downlink(&sid, max_buf) else {
                     let _ = stream
-                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
                         .await;
                     bail!("XHTTP HTTP/1.1 GET session already attached");
                 };
@@ -716,25 +1351,89 @@ impl XhttpSessionHub {
                 stream.write_all(resp_str.as_bytes()).await?;
                 stream.flush().await?;
 
-                let composite = XhttpUploadStream::with_drop_guard(queue, stream, drop_guard);
+                let writer = spawn_h1_get_downlink(stream, Arc::clone(&queue));
+                let composite = XhttpUploadStream::with_drop_guard(queue, writer, drop_guard);
                 let _ = conn_tx.send((Box::new(composite), req_meta)).await;
+                return Ok(conn_rx);
+            }
+
+            if !is_valid_xhttp_uplink_method(&method_str, &config) {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 405 Method Not Allowed\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+                drop(conn_tx);
                 return Ok(conn_rx);
             }
 
             if parsed.session_id.is_none() {
                 // HTTP/1.1 `stream-one`
-                let resp_str = format_http11_downlink_response(&config);
-                let leftover = rbuf.take_remaining();
-                stream.write_all(resp_str.as_bytes()).await?;
-                stream.flush().await?;
-
-                let out = PrefixedStream::boxed(leftover, stream);
+                let out: BoxStream = match body_len_kind {
+                    H1BodyLen::Invalid => {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                        drop(conn_tx);
+                        return Ok(conn_rx);
+                    }
+                    H1BodyLen::Overflow => {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 413 Payload Too Large\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                        drop(conn_tx);
+                        return Ok(conn_rx);
+                    }
+                    H1BodyLen::Exact(n) => {
+                        let Ok(len_u64) = u64::try_from(n) else {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 413 Payload Too Large\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                            drop(conn_tx);
+                            return Ok(conn_rx);
+                        };
+                        let resp_str = format_http11_downlink_response(&config);
+                        let leftover = rbuf.take_remaining();
+                        stream.write_all(resp_str.as_bytes()).await?;
+                        stream.flush().await?;
+                        Box::new(H1ExactBodyStream::new(leftover, len_u64, stream))
+                    }
+                    H1BodyLen::Chunked => {
+                        let resp_str = format_http11_downlink_response(&config);
+                        let leftover = rbuf.take_remaining();
+                        stream.write_all(resp_str.as_bytes()).await?;
+                        stream.flush().await?;
+                        Box::new(H1ChunkedStream::new(leftover, stream))
+                    }
+                    H1BodyLen::None => {
+                        let resp_str = format_http11_downlink_response(&config);
+                        let leftover = rbuf.take_remaining();
+                        stream.write_all(resp_str.as_bytes()).await?;
+                        stream.flush().await?;
+                        PrefixedStream::boxed(leftover, stream)
+                    }
+                };
                 let _ = conn_tx.send((out, req_meta)).await;
                 return Ok(conn_rx);
             }
 
-            // Enforce `max_post_bytes` upfront on the initial HTTP/1.1 `packet-up` request BEFORE spawning!
+            // Enforce `max_post_bytes` and framing validity upfront on initial HTTP/1.1 `packet-up` request!
             if parsed.seq.is_some() {
+                let first_sid_ref = parsed.session_id.as_deref().unwrap_or("");
                 match body_len_kind {
                     H1BodyLen::Overflow => {
                         let _ = stream
@@ -758,7 +1457,10 @@ impl XhttpSessionHub {
                         drop(conn_tx);
                         return Ok(conn_rx);
                     }
-                    H1BodyLen::Invalid => {
+                    H1BodyLen::Invalid | H1BodyLen::None => {
+                        if let Some(entry) = self.pending_sessions.get(first_sid_ref) {
+                            entry.queue.abort();
+                        }
                         let _ = stream
                             .write_all(
                                 b"HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -774,7 +1476,7 @@ impl XhttpSessionHub {
             }
 
             // HTTP/1.1 Split-HTTP `POST`/`PUT` uplink (`packet-up` or `stream-up`):
-            // drive the current & any subsequent keep-alive uplink requests in a background task!
+            // drive the current & any subsequent keep-alive HTTP/1.1 requests in a background task!
             let hub = Arc::clone(self);
             let cfg = config.clone();
             let first_sid = parsed.session_id.unwrap();
@@ -783,7 +1485,6 @@ impl XhttpSessionHub {
             let first_hdrs = hdr_map;
 
             tokio::spawn(async move {
-                let _keep_tx_alive = conn_tx;
                 let mut cur_sid = first_sid;
                 let mut cur_seq = first_seq;
                 let mut cur_blen = first_blen;
@@ -791,8 +1492,10 @@ impl XhttpSessionHub {
 
                 loop {
                     if let Some(seq) = cur_seq {
+                        let queue = hub.get_or_create_queue(&cur_sid, max_buf);
                         let payload = match cur_blen {
                             H1BodyLen::Overflow => {
+                                queue.abort();
                                 let _ = stream
                                     .write_all(
                                         b"HTTP/1.1 413 Payload Too Large\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -803,6 +1506,7 @@ impl XhttpSessionHub {
                                 break;
                             }
                             H1BodyLen::Exact(n) if n > max_post_bytes as u128 => {
+                                queue.abort();
                                 let _ = stream
                                     .write_all(
                                         b"HTTP/1.1 413 Payload Too Large\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -812,7 +1516,8 @@ impl XhttpSessionHub {
                                 let _ = stream.shutdown().await;
                                 break;
                             }
-                            H1BodyLen::Invalid => {
+                            H1BodyLen::Invalid | H1BodyLen::None => {
+                                queue.abort();
                                 let _ = stream
                                     .write_all(
                                         b"HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -822,13 +1527,16 @@ impl XhttpSessionHub {
                                 let _ = stream.shutdown().await;
                                 break;
                             }
-                            H1BodyLen::None => Bytes::new(),
                             H1BodyLen::Exact(n) => {
                                 match read_h1_exact_bounded(&mut rbuf, &mut stream, n as usize)
                                     .await
                                 {
                                     Ok(b) => b,
-                                    Err(_) => break,
+                                    Err(_) => {
+                                        queue.abort();
+                                        let _ = stream.shutdown().await;
+                                        break;
+                                    }
                                 }
                             }
                             H1BodyLen::Chunked => {
@@ -837,6 +1545,7 @@ impl XhttpSessionHub {
                                 {
                                     Ok(b) => b,
                                     Err(ChunkedReadError::TooLarge) => {
+                                        queue.abort();
                                         let _ = stream
                                             .write_all(
                                                 b"HTTP/1.1 413 Payload Too Large\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -847,6 +1556,7 @@ impl XhttpSessionHub {
                                         break;
                                     }
                                     Err(ChunkedReadError::Malformed) => {
+                                        queue.abort();
                                         let _ = stream
                                             .write_all(
                                                 b"HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -856,12 +1566,15 @@ impl XhttpSessionHub {
                                         let _ = stream.shutdown().await;
                                         break;
                                     }
-                                    Err(ChunkedReadError::Io) => break,
+                                    Err(ChunkedReadError::Io) => {
+                                        queue.abort();
+                                        let _ = stream.shutdown().await;
+                                        break;
+                                    }
                                 }
                             }
                         };
 
-                        let queue = hub.get_or_create_queue(&cur_sid, max_buf);
                         let ok = queue.push_packet(seq, payload).await.is_ok();
                         let reply: &[u8] = if ok {
                             b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
@@ -874,6 +1587,32 @@ impl XhttpSessionHub {
                         }
                     } else {
                         let queue = hub.get_or_create_queue(&cur_sid, max_buf);
+                        match cur_blen {
+                            H1BodyLen::Invalid | H1BodyLen::None => {
+                                queue.abort();
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.flush().await;
+                                let _ = stream.shutdown().await;
+                                break;
+                            }
+                            H1BodyLen::Overflow => {
+                                queue.abort();
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 413 Payload Too Large\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.flush().await;
+                                let _ = stream.shutdown().await;
+                                break;
+                            }
+                            H1BodyLen::Exact(_) | H1BodyLen::Chunked => {}
+                        }
+
                         let keepalive_enabled =
                             should_send_stream_up_padding(&cfg, &cur_hdrs);
                         let secs_opt = resolve_stream_up_server_secs(&cfg);
@@ -881,7 +1620,7 @@ impl XhttpSessionHub {
                         if stream.write_all(resp_hdr.as_bytes()).await.is_err()
                             || stream.flush().await.is_err()
                         {
-                            queue.finish();
+                            queue.abort();
                             break;
                         }
 
@@ -889,52 +1628,51 @@ impl XhttpSessionHub {
                         let (close_tx, close_rx) = oneshot::channel::<()>();
                         let cfg_for_pad = cfg.clone();
 
-                        // `stream-up`: drain buffered + remaining bytes until `Content-Length` or EOF
-                        // while concurrently streaming periodic chunked `'X'` keepalives ( +).
+                        // `stream-up`: decode chunked or exact-length body while concurrently
+                        // streaming periodic chunked `'X'` keepalives.
                         let uplink_fut = async {
-                            match cur_blen {
+                            let clean_eof = match cur_blen {
                                 H1BodyLen::Exact(n) => {
-                                    let mut remaining = u64::try_from(n).unwrap_or(u64::MAX);
-                                    while remaining > 0 {
-                                        let want = (remaining.min(8192)) as usize;
-                                        if rbuf.is_empty()
-                                            && rbuf
-                                                .read_more(&mut h1_r, want)
-                                                .await
-                                                .unwrap_or(0)
-                                                == 0
-                                        {
-                                            break;
-                                        }
-                                        let take = rbuf.len().min(want);
-                                        let chunk =
-                                            Bytes::copy_from_slice(&rbuf.as_slice()[..take]);
-                                        rbuf.consume(take);
-                                        remaining -= take as u64;
-                                        if queue.push_sequential(chunk).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    let init = rbuf.take_remaining();
-                                    if !init.is_empty() {
-                                        let _ = queue.push_sequential(init).await;
-                                    }
-                                    loop {
-                                        match rbuf.read_more(&mut h1_r, 4096).await {
-                                            Ok(0) | Err(_) => break,
-                                            Ok(_) => {
-                                                let chunk = rbuf.take_remaining();
-                                                if queue.push_sequential(chunk).await.is_err() {
-                                                    break;
+                                    if let Ok(mut remaining) = u64::try_from(n) {
+                                        let mut ok = true;
+                                        while remaining > 0 {
+                                            let want = (remaining.min(8192)) as usize;
+                                            if rbuf.is_empty() {
+                                                match rbuf.read_more(&mut h1_r, want).await {
+                                                    Ok(0) | Err(_) => {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                    Ok(_) => {}
                                                 }
                                             }
+                                            let take = rbuf.len().min(want);
+                                            let chunk =
+                                                Bytes::copy_from_slice(&rbuf.as_slice()[..take]);
+                                            rbuf.consume(take);
+                                            remaining -= take as u64;
+                                            if queue.push_sequential(chunk).await.is_err() {
+                                                ok = false;
+                                                break;
+                                            }
                                         }
+                                        ok && remaining == 0
+                                    } else {
+                                        false
                                     }
                                 }
+                                H1BodyLen::Chunked => {
+                                    pump_h1_chunked_stream_up(&mut rbuf, &mut h1_r, &queue)
+                                        .await
+                                        .is_ok()
+                                }
+                                _ => false,
+                            };
+                            if clean_eof {
+                                queue.finish();
+                            } else {
+                                queue.abort();
                             }
-                            queue.finish();
                             let _ = close_tx.send(());
                         };
 
@@ -949,53 +1687,152 @@ impl XhttpSessionHub {
                         break;
                     }
 
-                    // Attempt to read next keep-alive HTTP/1.1 `packet-up` POST on the same socket
-                    let next_hdr_end = loop {
-                        if let Some(pos) =
-                            crate::transport::http::find_http_header_end(rbuf.as_slice())
+                    // Read subsequent keep-alive HTTP/1.1 requests on the same TCP connection,
+                    // strictly dispatching by `req.method` (`OPTIONS` -> 200 CORS, `GET` -> downlink,
+                    // `POST`/`PUT` -> uplink).
+                    let next_req_parsed = loop {
+                        let next_hdr_end = loop {
+                            if let Some(pos) =
+                                crate::transport::http::find_http_header_end(rbuf.as_slice())
+                            {
+                                break Some(pos);
+                            }
+                            if rbuf.len() >= 16 * 1024 {
+                                break None;
+                            }
+                            match rbuf.read_more(&mut stream, 1024).await {
+                                Ok(0) | Err(_) => break None,
+                                Ok(_) => {}
+                            }
+                        };
+                        let Some(hdr_end) = next_hdr_end else {
+                            break None;
+                        };
+
+                        let parsed_hdr = {
+                            let mut raw_headers = [httparse::EMPTY_HEADER; 64];
+                            let mut req = httparse::Request::new(&mut raw_headers);
+                            if req.parse(&rbuf.as_slice()[..hdr_end]).is_err() {
+                                None
+                            } else if let (Some(m), Some(u)) = (req.method, req.path) {
+                                let method = m.to_ascii_uppercase();
+                                let uri = u.to_owned();
+                                let mut map = HeaderMap::new();
+                                for h in req.headers.iter() {
+                                    if let (Ok(hn), Ok(hv)) = (
+                                        HeaderName::from_bytes(h.name.as_bytes()),
+                                        HeaderValue::from_bytes(h.value),
+                                    ) {
+                                        map.append(hn, hv);
+                                    }
+                                }
+                                let blen = parse_h1_body_len(
+                                    req.headers.iter().map(|h| (h.name, h.value)),
+                                );
+                                let f_ip = if cfg.accept_proxy_headers {
+                                    extract_forwarded_ip(
+                                        req.headers.iter().map(|h| (h.name, h.value)),
+                                    )
+                                } else {
+                                    None
+                                };
+                                Some((method, uri, map, blen, f_ip))
+                            } else {
+                                None
+                            }
+                        };
+                        let Some((next_method, uri, map, blen, f_ip)) = parsed_hdr else {
+                            break None;
+                        };
+                        rbuf.consume(hdr_end);
+
+                        let next_host =
+                            map.get(http::header::HOST).and_then(|v| v.to_str().ok());
+                        let next_path = extract_xhttp_uri_path(&uri);
+                        if !validate_xhttp_host(&cfg.host, next_host)
+                            || match_xhttp_base_path(&cfg.path, next_path).is_none()
                         {
-                            break Some(pos);
-                        }
-                        if rbuf.len() >= 16 * 1024 {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
                             break None;
                         }
-                        match rbuf.read_more(&mut stream, 1024).await {
-                            Ok(0) | Err(_) => break None,
-                            Ok(_) => {}
+
+                        if next_method == "OPTIONS" {
+                            let cors = b"HTTP/1.1 200 OK\r\n\
+                                         Access-Control-Allow-Origin: *\r\n\
+                                         Access-Control-Allow-Methods: GET, POST, PUT, OPTIONS\r\n\
+                                         Access-Control-Allow-Headers: *\r\n\
+                                         Content-Length: 0\r\n\
+                                         Connection: keep-alive\r\n\r\n";
+                            if stream.write_all(cors).await.is_err()
+                                || stream.flush().await.is_err()
+                            {
+                                break None;
+                            }
+                            continue;
                         }
+
+                        break Some((next_method, uri, map, blen, f_ip));
                     };
-                    let Some(hdr_end) = next_hdr_end else {
+
+                    let Some((next_method, uri, map, blen, f_ip)) = next_req_parsed else {
                         break;
                     };
 
-                    let mut raw_headers = [httparse::EMPTY_HEADER; 64];
-                    let mut req = httparse::Request::new(&mut raw_headers);
-                    if req.parse(&rbuf.as_slice()[..hdr_end]).is_err() {
-                        break;
+                    let mut next_conn_meta = base_meta.clone();
+                    next_conn_meta.network = "xhttp";
+                    next_conn_meta.clear_vision_direct();
+                    if let Some(real_ip) = f_ip {
+                        next_conn_meta.real_peer_addr =
+                            SocketAddr::new(real_ip, next_conn_meta.real_peer_addr.port());
                     }
-                    let Some(uri) = req.path.map(ToOwned::to_owned) else {
-                        break;
-                    };
-                    let mut map = HeaderMap::new();
-                    for h in req.headers.iter() {
-                        if let (Ok(hn), Ok(hv)) = (
-                            HeaderName::from_bytes(h.name.as_bytes()),
-                            HeaderValue::from_bytes(h.value),
-                        ) {
-                            map.append(hn, hv);
-                        }
-                    }
-                    let blen = parse_h1_body_len(req.headers.iter().map(|h| (h.name, h.value)));
-                    rbuf.consume(hdr_end);
 
-                    let next_host = map.get(http::header::HOST).and_then(|v| v.to_str().ok());
-                    let next_path = extract_xhttp_uri_path(&uri);
-                    if !validate_xhttp_host(&cfg.host, next_host)
-                        || match_xhttp_base_path(&cfg.path, next_path).is_none()
-                    {
+                    let next_meta =
+                        extract_xhttp_request_meta(&cfg.path, &uri, &map, &cfg.extra);
+
+                    if next_method == "GET" {
+                        let Some(gsid) = next_meta.session_id else {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                            break;
+                        };
+                        let Some((gqueue, drop_guard)) = hub.attach_downlink(&gsid, max_buf)
+                        else {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                            break;
+                        };
+                        let resp_str = format_http11_downlink_response(&cfg);
+                        if stream.write_all(resp_str.as_bytes()).await.is_ok()
+                            && stream.flush().await.is_ok()
+                        {
+                            let writer = spawn_h1_get_downlink(stream, Arc::clone(&gqueue));
+                            let composite =
+                                XhttpUploadStream::with_drop_guard(gqueue, writer, drop_guard);
+                            let _ = conn_tx.send((Box::new(composite), next_conn_meta)).await;
+                        }
+                        break;
+                    }
+
+                    if !is_valid_xhttp_uplink_method(&next_method, &cfg) {
                         let _ = stream
                             .write_all(
-                                b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                b"HTTP/1.1 405 Method Not Allowed\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             )
                             .await;
                         let _ = stream.flush().await;
@@ -1003,15 +1840,78 @@ impl XhttpSessionHub {
                         break;
                     }
 
-                    let next_meta =
-                        extract_xhttp_request_meta(&cfg.path, &uri, &map, &cfg.extra);
-                    let Some(nsid) = next_meta.session_id else {
+                    if let Some(nsid) = next_meta.session_id {
+                        cur_sid = nsid;
+                        cur_seq = next_meta.seq;
+                        cur_blen = blen;
+                        cur_hdrs = map;
+                    } else {
+                        // Keep-alive HTTP/1.1 `stream-one` request
+                        let out: BoxStream = match blen {
+                            H1BodyLen::Invalid => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.flush().await;
+                                let _ = stream.shutdown().await;
+                                break;
+                            }
+                            H1BodyLen::Overflow => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 413 Payload Too Large\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.flush().await;
+                                let _ = stream.shutdown().await;
+                                break;
+                            }
+                            H1BodyLen::Exact(n) => {
+                                let Ok(len_u64) = u64::try_from(n) else {
+                                    let _ = stream
+                                        .write_all(
+                                            b"HTTP/1.1 413 Payload Too Large\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                    let _ = stream.flush().await;
+                                    let _ = stream.shutdown().await;
+                                    break;
+                                };
+                                let resp_str = format_http11_downlink_response(&cfg);
+                                let leftover = rbuf.take_remaining();
+                                if stream.write_all(resp_str.as_bytes()).await.is_err()
+                                    || stream.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                                Box::new(H1ExactBodyStream::new(leftover, len_u64, stream))
+                            }
+                            H1BodyLen::Chunked => {
+                                let resp_str = format_http11_downlink_response(&cfg);
+                                let leftover = rbuf.take_remaining();
+                                if stream.write_all(resp_str.as_bytes()).await.is_err()
+                                    || stream.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                                Box::new(H1ChunkedStream::new(leftover, stream))
+                            }
+                            H1BodyLen::None => {
+                                let resp_str = format_http11_downlink_response(&cfg);
+                                let leftover = rbuf.take_remaining();
+                                if stream.write_all(resp_str.as_bytes()).await.is_err()
+                                    || stream.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                                PrefixedStream::boxed(leftover, stream)
+                            }
+                        };
+                        let _ = conn_tx.send((out, next_conn_meta)).await;
                         break;
-                    };
-                    cur_sid = nsid;
-                    cur_seq = next_meta.seq;
-                    cur_blen = blen;
-                    cur_hdrs = map;
+                    }
                 }
             });
 
@@ -1183,6 +2083,7 @@ pub async fn accept_xhttp_multiplexed(
 /// Write-only adapter over `h2::SendStream<Bytes>` for `GET` downlink channels.
 struct H2SendOnlyWriter {
     send: h2::SendStream<Bytes>,
+    queue: Option<Arc<PacketReorderQueue>>,
     closed: bool,
 }
 
@@ -1190,7 +2091,38 @@ impl H2SendOnlyWriter {
     fn new(send: h2::SendStream<Bytes>) -> Self {
         Self {
             send,
+            queue: None,
             closed: false,
+        }
+    }
+
+    fn with_queue(send: h2::SendStream<Bytes>, queue: Arc<PacketReorderQueue>) -> Self {
+        Self {
+            send,
+            queue: Some(queue),
+            closed: false,
+        }
+    }
+
+    fn abort_queue(&self) {
+        if let Some(q) = &self.queue {
+            q.abort();
+        }
+    }
+}
+
+impl XhttpDownlinkMonitor for H2SendOnlyWriter {
+    fn poll_downlink_closed(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        if self.closed {
+            return Poll::Ready(true);
+        }
+        match self.send.poll_reset(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(_) => {
+                self.closed = true;
+                self.abort_queue();
+                Poll::Ready(true)
+            }
         }
     }
 }
@@ -1224,11 +2156,17 @@ impl AsyncWrite for H2SendOnlyWriter {
         this.send.reserve_capacity(desired);
         match this.send.poll_capacity(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "XHTTP H2 downlink reset",
-            ))),
+            Poll::Ready(None) => {
+                this.closed = true;
+                this.abort_queue();
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "XHTTP H2 downlink reset",
+                )))
+            }
             Poll::Ready(Some(Err(e))) => {
+                this.closed = true;
+                this.abort_queue();
                 Poll::Ready(Err(io::Error::other(format!("XHTTP H2 write error: {e}"))))
             }
             Poll::Ready(Some(Ok(cap))) => {
@@ -1237,9 +2175,16 @@ impl AsyncWrite for H2SendOnlyWriter {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                this.send
+                if let Err(e) = this
+                    .send
                     .send_data(Bytes::copy_from_slice(&buf[..n]), false)
-                    .map_err(|e| io::Error::other(format!("XHTTP H2 send_data failed: {e}")))?;
+                {
+                    this.closed = true;
+                    this.abort_queue();
+                    return Poll::Ready(Err(io::Error::other(format!(
+                        "XHTTP H2 send_data failed: {e}"
+                    ))));
+                }
                 Poll::Ready(Ok(n))
             }
         }
@@ -1869,5 +2814,445 @@ mod tests {
             "GET downlink must carry ONLY clean proxy bytes with zero 'X' padding contamination"
         );
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_h1_chunked_stream_one_and_stream_up_decode_cleanly() {
+        // 1. HTTP/1.1 `stream-one` with `Transfer-Encoding: chunked` (including chunk extensions)
+        let cfg_one = XhttpConfig {
+            host: "chunked.xhttp.test".to_string(),
+            path: "/v1/one".to_string(),
+            mode: "stream-one".to_string(),
+            ..XhttpConfig::default()
+        };
+        let hub_one = XhttpSessionHub::new(cfg_one.clone());
+        let (mut cli_one, srv_one) = tokio::io::duplex(64 * 1024);
+        let hub_one_s = Arc::clone(&hub_one);
+        let cfg_one_s = cfg_one.clone();
+
+        let srv_one_task = tokio::spawn(async move {
+            let mut rx = hub_one_s
+                .accept_connection(
+                    Box::new(srv_one),
+                    ConnectionMeta::new("127.0.0.1:31100".parse().unwrap(), "tcp"),
+                    cfg_one_s,
+                )
+                .await
+                .unwrap();
+            let (mut s, _) = rx.recv().await.unwrap();
+            let mut up = Vec::new();
+            s.read_to_end(&mut up).await.unwrap();
+            assert_eq!(up, b"hello-chunked-stream-one");
+            s.write_all(b"reply-one").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        cli_one
+            .write_all(
+                b"POST /v1/one HTTP/1.1\r\n\
+                  Host: chunked.xhttp.test\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n\
+                  6;ext=foo\r\nhello-\r\n\
+                  12\r\nchunked-stream-one\r\n\
+                  0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut raw_resp = Vec::new();
+        cli_one.read_to_end(&mut raw_resp).await.unwrap();
+        assert!(raw_resp.ends_with(b"\r\n\r\nreply-one"));
+        srv_one_task.await.unwrap();
+
+        // 2. HTTP/1.1 `stream-up` with `Transfer-Encoding: chunked` paired with HTTP/1.1 `GET`
+        let cfg_up = XhttpConfig {
+            host: "chunked.xhttp.test".to_string(),
+            path: "/v1/up".to_string(),
+            mode: "stream-up".to_string(),
+            ..XhttpConfig::default()
+        };
+        let hub_up = XhttpSessionHub::new(cfg_up.clone());
+        let (mut cli_get, srv_get) = tokio::io::duplex(64 * 1024);
+        let (mut cli_post, srv_post) = tokio::io::duplex(64 * 1024);
+
+        let hub_g = Arc::clone(&hub_up);
+        let cfg_g = cfg_up.clone();
+        let srv_get_task = tokio::spawn(async move {
+            let mut rx = hub_g
+                .accept_connection(
+                    Box::new(srv_get),
+                    ConnectionMeta::new("127.0.0.1:31101".parse().unwrap(), "tcp"),
+                    cfg_g,
+                )
+                .await
+                .unwrap();
+            let (mut s, _) = rx.recv().await.unwrap();
+            let mut up = Vec::new();
+            s.read_to_end(&mut up).await.unwrap();
+            assert_eq!(up, b"stream-up-chunk-A|stream-up-chunk-B");
+            s.write_all(b"stream-up-ack").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let hub_p = Arc::clone(&hub_up);
+        let cfg_p = cfg_up.clone();
+        let srv_post_task = tokio::spawn(async move {
+            let _rx = hub_p
+                .accept_connection(
+                    Box::new(srv_post),
+                    ConnectionMeta::new("127.0.0.1:31102".parse().unwrap(), "tcp"),
+                    cfg_p,
+                )
+                .await
+                .unwrap();
+        });
+
+        cli_get
+            .write_all(
+                b"GET /v1/up/sid-chunked-up HTTP/1.1\r\n\
+                  Host: chunked.xhttp.test\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        cli_post
+            .write_all(
+                b"POST /v1/up/sid-chunked-up HTTP/1.1\r\n\
+                  Host: chunked.xhttp.test\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n\
+                  11\r\nstream-up-chunk-A\r\n\
+                  12\r\n|stream-up-chunk-B\r\n\
+                  0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut get_resp = Vec::new();
+        cli_get.read_to_end(&mut get_resp).await.unwrap();
+        assert!(get_resp.ends_with(b"\r\n\r\nstream-up-ack"));
+        srv_get_task.await.unwrap();
+        srv_post_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_pending_sessions_cap_eviction_and_purge_abort_waiters() {
+        let hub = XhttpSessionHub::with_max_orphan_sessions(2);
+
+        // Fill `orphan-1`'s out-of-order buffer (`max_buf = 2`) and park a coroutine on `space_notify`.
+        let q1 = hub.get_or_create_queue("orphan-1", 2);
+        q1.push_packet(2, Bytes::from_static(b"a")).await.unwrap();
+        q1.push_packet(3, Bytes::from_static(b"b")).await.unwrap();
+        let q1_wait = Arc::clone(&q1);
+        let waiter1 = tokio::spawn(async move { q1_wait.push_packet(4, Bytes::from_static(b"c")).await });
+        tokio::task::yield_now().await;
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let q2 = hub.get_or_create_queue("orphan-2", 2);
+        q2.push_packet(2, Bytes::from_static(b"x")).await.unwrap();
+        q2.push_packet(3, Bytes::from_static(b"y")).await.unwrap();
+        let q2_wait = Arc::clone(&q2);
+        let waiter2 = tokio::spawn(async move { q2_wait.push_packet(4, Bytes::from_static(b"z")).await });
+        tokio::task::yield_now().await;
+
+        // Inserting `orphan-3` exceeds cap (2) -> evicts oldest `orphan-1` AND calls `q1.abort()`!
+        let _q3 = hub.get_or_create_queue("orphan-3", 2);
+        assert!(q1.is_aborted());
+        let res1 = tokio::time::timeout(Duration::from_secs(2), waiter1)
+            .await
+            .expect("evicted session waiter must be woken immediately by queue.abort()")
+            .unwrap();
+        assert!(res1.is_err());
+
+        // Age `orphan-2` past `ORPHAN_SESSION_TTL` -> `purge_stale_sessions` must abort `q2` and wake `waiter2`!
+        *hub.pending_sessions
+            .get("orphan-2")
+            .unwrap()
+            .last_active
+            .lock() = Instant::now() - Duration::from_secs(120);
+        hub.purge_stale_sessions();
+        assert!(q2.is_aborted());
+        let res2 = tokio::time::timeout(Duration::from_secs(2), waiter2)
+            .await
+            .expect("expired session waiter must be woken immediately by queue.abort()")
+            .unwrap();
+        assert!(res2.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_packet_up_downlink_disconnect_aborts_upload_stream_h1_and_h2() {
+        let cfg = XhttpConfig {
+            host: "abort.xhttp.test".to_string(),
+            path: "/v1/pkt".to_string(),
+            mode: "packet-up".to_string(),
+            ..XhttpConfig::default()
+        };
+        let hub = XhttpSessionHub::new(cfg.clone());
+
+        // 1. HTTP/1.1 `GET` socket closed by client -> `XhttpUploadStream::read` immediately errors!
+        {
+            let (mut cli_get, srv_get) = tokio::io::duplex(16 * 1024);
+            let hub_s = Arc::clone(&hub);
+            let cfg_s = cfg.clone();
+            let srv_task = tokio::spawn(async move {
+                let mut rx = hub_s
+                    .accept_connection(
+                        Box::new(srv_get),
+                        ConnectionMeta::new("127.0.0.1:31110".parse().unwrap(), "tcp"),
+                        cfg_s,
+                    )
+                    .await
+                    .unwrap();
+                let (mut s, _) = rx.recv().await.unwrap();
+                let mut buf = [0u8; 32];
+                s.read(&mut buf).await
+            });
+
+            cli_get
+                .write_all(b"GET /v1/pkt/sid-h1-drop HTTP/1.1\r\nHost: abort.xhttp.test\r\n\r\n")
+                .await
+                .unwrap();
+            let mut hdr_probe = [0u8; 16];
+            cli_get.read_exact(&mut hdr_probe).await.unwrap();
+            drop(cli_get);
+
+            let read_res = tokio::time::timeout(Duration::from_secs(2), srv_task)
+                .await
+                .expect("HTTP/1.1 GET close must immediately abort XhttpUploadStream")
+                .unwrap();
+            assert!(read_res.is_err());
+        }
+
+        // 2. HTTP/2 `GET` stream reset by client -> `XhttpUploadStream::read` immediately errors!
+        {
+            let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+            let hub_s = Arc::clone(&hub);
+            let cfg_s = cfg.clone();
+            let srv_task = tokio::spawn(async move {
+                let mut rx = hub_s
+                    .accept_connection(
+                        Box::new(srv_io),
+                        ConnectionMeta::new("127.0.0.1:31111".parse().unwrap(), "tcp"),
+                        cfg_s,
+                    )
+                    .await
+                    .unwrap();
+                let (mut s, _) = rx.recv().await.unwrap();
+                let mut buf = [0u8; 32];
+                s.read(&mut buf).await
+            });
+
+            let (mut h2_cli, h2_conn) = h2::client::handshake(cli_io).await.unwrap();
+            tokio::spawn(async move {
+                let _ = h2_conn.await;
+            });
+            let get_req = Request::builder()
+                .method(Method::GET)
+                .uri("https://abort.xhttp.test/v1/pkt/sid-h2-drop")
+                .body(())
+                .unwrap();
+            let (resp_fut, mut send_h2) = h2_cli.send_request(get_req, false).unwrap();
+            let resp = resp_fut.await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            send_h2.send_reset(h2::Reason::CANCEL);
+            drop(resp);
+
+            let read_res = tokio::time::timeout(Duration::from_secs(2), srv_task)
+                .await
+                .expect("HTTP/2 GET reset must immediately abort XhttpUploadStream")
+                .unwrap();
+            assert!(read_res.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_h1_keepalive_post_options_then_get_method_dispatch() {
+        let cfg = XhttpConfig {
+            host: "ka.xhttp.test".to_string(),
+            path: "/v1/ka".to_string(),
+            mode: "packet-up".to_string(),
+            ..XhttpConfig::default()
+        };
+        let hub = XhttpSessionHub::new(cfg.clone());
+        let (mut cli, srv) = tokio::io::duplex(64 * 1024);
+
+        let hub_s = Arc::clone(&hub);
+        let cfg_s = cfg.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut rx = hub_s
+                .accept_connection(
+                    Box::new(srv),
+                    ConnectionMeta::new("127.0.0.1:31120".parse().unwrap(), "tcp"),
+                    cfg_s,
+                )
+                .await
+                .unwrap();
+            let (mut paired, _) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("GET after keep-alive POST must dispatch to downlink pairing")
+                .unwrap();
+            let mut up = [0u8; 10];
+            paired.read_exact(&mut up).await.unwrap();
+            assert_eq!(&up, b"alpha-beta");
+            paired.write_all(b"ka-downlink-ok").await.unwrap();
+            paired.shutdown().await.unwrap();
+        });
+
+        async fn read_one_h1_empty_response<R: AsyncRead + Unpin>(r: &mut R) -> String {
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                r.read_exact(&mut b).await.unwrap();
+                buf.push(b[0]);
+            }
+            String::from_utf8(buf).unwrap()
+        }
+
+        // 1. First request on socket: POST seq=0
+        cli.write_all(
+            b"POST /v1/ka/sid-ka-99/0 HTTP/1.1\r\n\
+              Host: ka.xhttp.test\r\n\
+              Content-Length: 5\r\n\r\n\
+              alpha",
+        )
+        .await
+        .unwrap();
+        let r0 = read_one_h1_empty_response(&mut cli).await;
+        assert!(r0.starts_with("HTTP/1.1 200 OK"), "got {r0}");
+
+        // 2. Second request on same socket: OPTIONS preflight -> 200 OK CORS
+        cli.write_all(
+            b"OPTIONS /v1/ka/sid-ka-99 HTTP/1.1\r\n\
+              Host: ka.xhttp.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let r_opt = read_one_h1_empty_response(&mut cli).await;
+        assert!(r_opt.starts_with("HTTP/1.1 200 OK"), "got {r_opt}");
+        assert!(
+            r_opt
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin: *")
+        );
+
+        // 3. Third request on same socket: POST seq=1
+        cli.write_all(
+            b"POST /v1/ka/sid-ka-99/1 HTTP/1.1\r\n\
+              Host: ka.xhttp.test\r\n\
+              Content-Length: 5\r\n\r\n\
+              -beta",
+        )
+        .await
+        .unwrap();
+        let r1 = read_one_h1_empty_response(&mut cli).await;
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "got {r1}");
+
+        // 4. Fourth request on same socket: GET downlink!
+        cli.write_all(
+            b"GET /v1/ka/sid-ka-99 HTTP/1.1\r\n\
+              Host: ka.xhttp.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let r_get = read_one_h1_empty_response(&mut cli).await;
+        assert!(r_get.starts_with("HTTP/1.1 200 OK"), "got {r_get}");
+
+        let mut down_body = Vec::new();
+        cli.read_to_end(&mut down_body).await.unwrap();
+        assert_eq!(down_body, b"ka-downlink-ok");
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_truncated_uploads_abort_queue_instead_of_spoofing_eof() {
+        let cfg = XhttpConfig {
+            host: "trunc.xhttp.test".to_string(),
+            path: "/v1/trunc".to_string(),
+            mode: "packet-up".to_string(),
+            ..XhttpConfig::default()
+        };
+        let hub = XhttpSessionHub::new(cfg.clone());
+
+        // 1. HTTP/1.1 truncated `Content-Length: 50` (disconnects after 6 bytes) -> aborts queue!
+        {
+            let (q, _guard) = hub.attach_downlink("sid-trunc-h1", 8).unwrap();
+            let (mut cli_post, srv_post) = tokio::io::duplex(16 * 1024);
+            let hub_p = Arc::clone(&hub);
+            let cfg_p = cfg.clone();
+            tokio::spawn(async move {
+                let _ = hub_p
+                    .accept_connection(
+                        Box::new(srv_post),
+                        ConnectionMeta::new("127.0.0.1:31130".parse().unwrap(), "tcp"),
+                        cfg_p,
+                    )
+                    .await;
+            });
+
+            cli_post
+                .write_all(
+                    b"POST /v1/trunc/sid-trunc-h1/0 HTTP/1.1\r\n\
+                      Host: trunc.xhttp.test\r\n\
+                      Content-Length: 50\r\n\r\n\
+                      short!",
+                )
+                .await
+                .unwrap();
+            drop(cli_post);
+
+            let (_r, w) = tokio::io::duplex(64);
+            let mut reader = XhttpUploadStream::new(Arc::clone(&q), w);
+            let mut out = Vec::new();
+            let err = tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut out))
+                .await
+                .expect("truncated HTTP/1.1 POST must abort queue promptly")
+                .expect_err("truncated HTTP/1.1 POST must NOT yield clean EOF");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+            assert!(out.is_empty());
+        }
+
+        // 2. HTTP/2 `Content-Length: 30` mismatch (only 4 bytes sent with END_STREAM) -> aborts queue!
+        {
+            let (q, _guard) = hub.attach_downlink("sid-trunc-h2", 8).unwrap();
+            let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+            let hub_p = Arc::clone(&hub);
+            let cfg_p = cfg.clone();
+            tokio::spawn(async move {
+                let _ = hub_p
+                    .accept_connection(
+                        Box::new(srv_io),
+                        ConnectionMeta::new("127.0.0.1:31131".parse().unwrap(), "tcp"),
+                        cfg_p,
+                    )
+                    .await;
+            });
+
+            let (mut h2_cli, h2_conn) = h2::client::handshake(cli_io).await.unwrap();
+            tokio::spawn(async move {
+                let _ = h2_conn.await;
+            });
+
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("https://trunc.xhttp.test/v1/trunc/sid-trunc-h2/0")
+                .header(http::header::CONTENT_LENGTH, "30")
+                .body(())
+                .unwrap();
+            let (rf, mut sb) = h2_cli.send_request(req, false).unwrap();
+            sb.send_data(Bytes::from_static(b"1234"), true).unwrap();
+            match rf.await {
+                Ok(resp) => assert_eq!(resp.status(), StatusCode::BAD_REQUEST),
+                Err(e) => assert!(
+                    e.is_reset(),
+                    "expected H2 RST_STREAM or 400 on truncated Content-Length, got: {e}"
+                ),
+            }
+            let (_r2, w2) = tokio::io::duplex(64);
+            let mut reader2 = XhttpUploadStream::new(Arc::clone(&q), w2);
+            let mut out2 = Vec::new();
+            let err2 = tokio::time::timeout(Duration::from_secs(2), reader2.read_to_end(&mut out2))
+                .await
+                .expect("truncated HTTP/2 POST must abort queue promptly")
+                .expect_err("truncated HTTP/2 POST must NOT yield clean EOF");
+            assert_eq!(err2.kind(), io::ErrorKind::ConnectionReset);
+            assert!(q.is_aborted());
+        }
     }
 }

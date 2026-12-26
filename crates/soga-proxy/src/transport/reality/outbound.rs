@@ -8,7 +8,7 @@ use super::fingerprint::{BrowserFingerprint, build_reality_client_hello};
 use super::hello::parse_reality_server_hello;
 use super::stream::RealityStream;
 use super::tls13::{
-    Tls13HandshakeSchedule, Tls13RecordCipher, build_finished_hs, sha256_digest,
+    Tls13HandshakeSchedule, Tls13RecordCipher, build_finished_hs, tls13_transcript_hash,
     verify_server_certificate_verify_hs,
 };
 use super::{
@@ -213,7 +213,7 @@ impl RealityOutbound {
                         let ed_pub = verified_temp_ed25519_pub.ok_or_else(|| {
                             anyhow!("tls handshake is not verified: CertificateVerify arrived before Certificate")
                         })?;
-                        let thash = sha256_digest(&transcript);
+                        let thash = tls13_transcript_hash(parsed_sh.cipher_suite, &transcript)?;
                         verify_server_certificate_verify_hs(body, &ed_pub, &thash)?;
                         cert_verified = true;
                         transcript.extend_from_slice(&msg_bytes);
@@ -223,17 +223,19 @@ impl RealityOutbound {
                         if !cert_verified {
                             bail!("tls handshake is not verified: missing server CertificateVerify");
                         }
-                        if body.len() != 32 {
-                            bail!("invalid TLS 1.3 Server Finished length");
-                        }
-                        let pre_fin_hash = sha256_digest(&transcript);
+                        let pre_fin_hash =
+                            tls13_transcript_hash(parsed_sh.cipher_suite, &transcript)?;
                         let expected_fin =
-                            Tls13HandshakeSchedule::compute_finished_verify_data(
+                            Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+                                parsed_sh.cipher_suite,
                                 &schedule.server_hs_traffic,
                                 &pre_fin_hash,
                             )?;
+                        if body.len() != expected_fin.len() {
+                            bail!("invalid TLS 1.3 Server Finished length");
+                        }
                         let mut diff = 0u8;
-                        for i in 0..32 {
+                        for i in 0..expected_fin.len() {
                             diff |= body[i] ^ expected_fin[i];
                         }
                         if diff != 0 {
@@ -250,8 +252,9 @@ impl RealityOutbound {
         }
 
         // 4. Send Client ChangeCipherSpec + Encrypted Client Finished
-        let through_srv_fin_hash = sha256_digest(&transcript);
-        let cli_fin_verify = Tls13HandshakeSchedule::compute_finished_verify_data(
+        let through_srv_fin_hash = tls13_transcript_hash(parsed_sh.cipher_suite, &transcript)?;
+        let cli_fin_verify = Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+            parsed_sh.cipher_suite,
             &schedule.client_hs_traffic,
             &through_srv_fin_hash,
         )?;
@@ -460,5 +463,315 @@ mod tests {
         }
 
         mirror_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_reality_outbound_tls_aes_256_gcm_sha384_0x1302_roundtrip() {
+        use rand::RngCore;
+        use crate::transport::reality::auth::generate_reality_hmac_ed25519_cert;
+        use crate::transport::reality::hello::parse_reality_client_hello;
+        use crate::transport::reality::inbound::target::verify_five_fold_reality_auth;
+        use crate::transport::reality::tls13::{
+            TLS13_AES_256_GCM_SHA384, build_certificate_hs, build_encrypted_extensions_hs,
+            build_server_certificate_verify_hs, build_tls13_server_hello_hs,
+        };
+
+        let server_kp = X25519KeyPair::generate();
+        let short_id = parse_short_id_hex("deadbeefcafebabe").unwrap();
+        let cfg = RealityInboundConfig {
+            dest: TargetAddr::new("127.0.0.1", 443),
+            server_names: vec!["sha384.reality.example".to_string()],
+            private_key: *server_kp.secret_bytes(),
+            short_ids: vec![short_id],
+            max_time_diff_secs: 120,
+        };
+
+        let outbound = RealityOutbound::new(RealityOutboundConfig {
+            public_key: server_kp.public_bytes(),
+            short_id,
+            server_name: "sha384.reality.example".to_string(),
+            fingerprint: BrowserFingerprint::Safari,
+            alpn: vec!["h2".to_string()],
+        });
+
+        let (c_raw, mut s_raw) = tokio::io::duplex(64 * 1024);
+
+        // Mock server that specifically negotiates `0x1302` (`TLS_AES_256_GCM_SHA384`)!
+        let srv_task = tokio::spawn(async move {
+            let replay = soga_crypto::TimedExactReplayFilter::new(120);
+            let mut rbuf = SlidingReadBuf::with_capacity(4096);
+            let hdr = rbuf.fill_exact(&mut s_raw, 5).await.unwrap();
+            let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let full = rbuf.fill_exact(&mut s_raw, 5 + rlen).await.unwrap();
+            let ch = parse_reality_client_hello(&full[..5 + rlen]).unwrap();
+            assert!(ch.cipher_suites.contains(&TLS13_AES_256_GCM_SHA384));
+            let (auth_key, sni) = verify_five_fold_reality_auth(&ch, &cfg, &replay).unwrap();
+            rbuf.consume(5 + rlen);
+
+            let srv_eph = X25519KeyPair::generate();
+            let ss = srv_eph.diffie_hellman(&ch.x25519_keyshare.unwrap()).unwrap();
+            let mut srv_rand = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut srv_rand);
+            let sh_hs = build_tls13_server_hello_hs(
+                &srv_rand,
+                ch.session_id.as_ref().unwrap(),
+                TLS13_AES_256_GCM_SHA384,
+                TLS_GROUP_X25519,
+                &srv_eph.public_bytes(),
+            );
+
+            let mut transcript = Vec::new();
+            transcript.extend_from_slice(&ch.handshake_msg);
+            transcript.extend_from_slice(&sh_hs);
+
+            let schedule =
+                Tls13HandshakeSchedule::new(TLS13_AES_256_GCM_SHA384, &ss, &transcript).unwrap();
+            let mut srv_hs = Tls13RecordCipher::from_traffic_secret(
+                TLS13_AES_256_GCM_SHA384,
+                &schedule.server_hs_traffic,
+            )
+            .unwrap();
+            let mut cli_hs = Tls13RecordCipher::from_traffic_secret(
+                TLS13_AES_256_GCM_SHA384,
+                &schedule.client_hs_traffic,
+            )
+            .unwrap();
+
+            let ee = build_encrypted_extensions_hs(Some("h2"));
+            transcript.extend_from_slice(&ee);
+            let (ed_seed, cert_der) = generate_reality_hmac_ed25519_cert(&auth_key, &sni);
+            let cert = build_certificate_hs(&cert_der);
+            transcript.extend_from_slice(&cert);
+            let cert_th = tls13_transcript_hash(TLS13_AES_256_GCM_SHA384, &transcript).unwrap();
+            let cv = build_server_certificate_verify_hs(&ed_seed, &cert_th);
+            transcript.extend_from_slice(&cv);
+            let pre_fin_th = tls13_transcript_hash(TLS13_AES_256_GCM_SHA384, &transcript).unwrap();
+            let fin_vd = Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+                TLS13_AES_256_GCM_SHA384,
+                &schedule.server_hs_traffic,
+                &pre_fin_th,
+            )
+            .unwrap();
+            assert_eq!(fin_vd.len(), 48);
+            let fin = build_finished_hs(&fin_vd);
+            transcript.extend_from_slice(&fin);
+            let through_fin_th =
+                tls13_transcript_hash(TLS13_AES_256_GCM_SHA384, &transcript).unwrap();
+
+            let mut flight = BytesMut::new();
+            flight.put_u8(0x16);
+            flight.put_u16(0x0303);
+            flight.put_u16(sh_hs.len() as u16);
+            flight.put_slice(&sh_hs);
+            flight.put_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+            srv_hs.encrypt_record(0x16, &ee, 0, &mut flight).unwrap();
+            srv_hs.encrypt_record(0x16, &cert, 0, &mut flight).unwrap();
+            srv_hs.encrypt_record(0x16, &cv, 0, &mut flight).unwrap();
+            srv_hs.encrypt_record(0x16, &fin, 0, &mut flight).unwrap();
+            s_raw.write_all(&flight).await.unwrap();
+            s_raw.flush().await.unwrap();
+
+            // Read client CCS + 48-byte SHA-384 Finished
+            loop {
+                let rh: [u8; 5] = rbuf.fill_exact(&mut s_raw, 5).await.unwrap().try_into().unwrap();
+                let rl = u16::from_be_bytes([rh[3], rh[4]]) as usize;
+                rbuf.fill_exact(&mut s_raw, 5 + rl).await.unwrap();
+                if rh[0] == 0x14 {
+                    rbuf.consume(5 + rl);
+                    continue;
+                }
+                let mut ct = rbuf.as_slice()[5..5 + rl].to_vec();
+                rbuf.consume(5 + rl);
+                let (it, pt) = cli_hs.decrypt_record(&rh, &mut ct).unwrap();
+                assert_eq!(it, 0x16);
+                assert_eq!(pt.len(), 52); // 4B header + 48B SHA-384 verify_data
+                break;
+            }
+
+            let (c_app, s_app) = schedule.derive_application_ciphers(&through_fin_th).unwrap();
+            let mut srv_stream = RealityStream::new(Box::new(s_raw), c_app, s_app, rbuf.take_remaining());
+            let mut msg = [0u8; 16];
+            srv_stream.read_exact(&mut msg).await.unwrap();
+            assert_eq!(&msg, b"aes256-sha384-ok");
+            srv_stream.write_all(b"sha384-reply-ack").await.unwrap();
+            srv_stream.flush().await.unwrap();
+        });
+
+        let target = TargetAddr::new("sha384.reality.example", 443);
+        let mut cli = outbound.connect_reality(Box::new(c_raw), &target).await.unwrap();
+        cli.write_all(b"aes256-sha384-ok").await.unwrap();
+        cli.flush().await.unwrap();
+        let mut reply = [0u8; 16];
+        cli.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"sha384-reply-ack");
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_reality_inbound_accepts_fragmented_client_hello_and_detaches_mirror_beyond_handshake_timeout() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use crate::chain::InboundChain;
+        use crate::{BoxFuture, InboundOutcome, InboundProtocolHandler, ProxyUser};
+
+        let mirror_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror_addr = mirror_listener.local_addr().unwrap();
+
+        let server_kp = X25519KeyPair::generate();
+        let short_id = parse_short_id_hex("11223344").unwrap();
+        let inbound = RealityInbound::new(RealityInboundConfig {
+            dest: TargetAddr::from(mirror_addr),
+            server_names: vec!["frag.example.com".to_string()],
+            private_key: *server_kp.secret_bytes(),
+            short_ids: vec![short_id],
+            max_time_diff_secs: 120,
+        });
+
+        // 1. Authenticated ClientHello fragmented across 4 `0x16` TLS records (including 2-byte first record splitting the 4B handshake header!)
+        let built = build_reality_client_hello(
+            BrowserFingerprint::Safari,
+            &server_kp.public_bytes(),
+            short_id,
+            "frag.example.com",
+            &["h2".to_string()],
+        )
+        .unwrap();
+
+        let hs = &built.handshake_msg;
+        let cuts = [0usize, 2, 19, 85, hs.len()];
+        let mut fragmented_wire = BytesMut::new();
+        for w in cuts.windows(2) {
+            let part = &hs[w[0]..w[1]];
+            fragmented_wire.put_u8(0x16);
+            fragmented_wire.put_u16(0x0301);
+            fragmented_wire.put_u16(part.len() as u16);
+            fragmented_wire.put_slice(part);
+        }
+
+        let (mut frag_cli, frag_srv) = tokio::io::duplex(32 * 1024);
+        let in_frag = inbound.clone();
+        let srv_auth_task = tokio::spawn(async move {
+            let meta = ConnectionMeta::new("198.51.100.12:40000".parse().unwrap(), "tcp");
+            in_frag.accept(Box::new(frag_srv), meta).await.unwrap()
+        });
+
+        frag_cli.write_all(&fragmented_wire).await.unwrap();
+        frag_cli.flush().await.unwrap();
+
+        // Read ServerHello (0x16) proving fragmented ClientHello authenticated as REALITY (not mirrored)!
+        let mut sh_hdr = [0u8; 5];
+        frag_cli.read_exact(&mut sh_hdr).await.unwrap();
+        assert_eq!(sh_hdr[0], 0x16);
+        let sh_len = u16::from_be_bytes([sh_hdr[3], sh_hdr[4]]) as usize;
+        let mut sh_body = vec![0u8; sh_len];
+        frag_cli.read_exact(&mut sh_body).await.unwrap();
+        let parsed_sh = parse_reality_server_hello(&sh_body).unwrap();
+        let peer_pk: [u8; 32] = parsed_sh.server_keyshare.as_slice().try_into().unwrap();
+        let ss = built.x25519_ephemeral.diffie_hellman(&peer_pk).unwrap();
+        let mut tr = Vec::new();
+        tr.extend_from_slice(&built.handshake_msg);
+        tr.extend_from_slice(&parsed_sh.handshake_msg);
+        let sched = Tls13HandshakeSchedule::new(parsed_sh.cipher_suite, &ss, &tr).unwrap();
+        let mut s_hs_c = Tls13RecordCipher::from_traffic_secret(
+            parsed_sh.cipher_suite,
+            &sched.server_hs_traffic,
+        )
+        .unwrap();
+        let mut c_hs_c = Tls13RecordCipher::from_traffic_secret(
+            parsed_sh.cipher_suite,
+            &sched.client_hs_traffic,
+        )
+        .unwrap();
+
+        // Drain server encrypted flight up to Finished
+        let mut hs_acc = BytesMut::new();
+        let mut fin_done = false;
+        while !fin_done {
+            let mut rh = [0u8; 5];
+            frag_cli.read_exact(&mut rh).await.unwrap();
+            let rl = u16::from_be_bytes([rh[3], rh[4]]) as usize;
+            let mut rb = vec![0u8; rl];
+            frag_cli.read_exact(&mut rb).await.unwrap();
+            if rh[0] == 0x14 {
+                continue;
+            }
+            let (_, pt) = s_hs_c.decrypt_record(&rh, &mut rb).unwrap();
+            hs_acc.extend_from_slice(&pt);
+            while hs_acc.len() >= 4 {
+                let mt = hs_acc[0];
+                let ml = ((hs_acc[1] as usize) << 16) | ((hs_acc[2] as usize) << 8) | (hs_acc[3] as usize);
+                if hs_acc.len() < 4 + ml {
+                    break;
+                }
+                let m = hs_acc.split_to(4 + ml);
+                tr.extend_from_slice(&m);
+                if mt == 0x14 {
+                    fin_done = true;
+                }
+            }
+        }
+        let th_fin = tls13_transcript_hash(parsed_sh.cipher_suite, &tr).unwrap();
+        let c_vd = Tls13HandshakeSchedule::compute_finished_verify_data_for_suite(
+            parsed_sh.cipher_suite,
+            &sched.client_hs_traffic,
+            &th_fin,
+        )
+        .unwrap();
+        let mut c_fl = BytesMut::new();
+        c_hs_c
+            .encrypt_record(0x16, &build_finished_hs(&c_vd), 0, &mut c_fl)
+            .unwrap();
+        frag_cli.write_all(&c_fl).await.unwrap();
+
+        let outcome = srv_auth_task.await.unwrap();
+        assert!(matches!(outcome, RealityAcceptOutcome::Authenticated { .. }));
+
+        // 2. Unauthenticated fallback under InboundChain with 80ms handshake_timeout:
+        // InboundChain::accept MUST return `Ok(InboundOutcome::Drained)` immediately and the detached
+        // mirror task MUST survive well beyond 80ms (e.g. 200ms)!
+        struct DummyProto;
+        impl InboundProtocolHandler for DummyProto {
+            fn protocol_name(&self) -> &'static str {
+                "dummy"
+            }
+            fn handle_stream<'a>(
+                &'a self,
+                _s: BoxStream,
+                _m: ConnectionMeta,
+            ) -> BoxFuture<'a, Result<InboundOutcome>> {
+                Box::pin(async { unreachable!("unauthenticated probe must not reach protocol") })
+            }
+            fn update_users(&self, _: &[ProxyUser]) {}
+        }
+
+        let mirror_srv = tokio::spawn(async move {
+            let (mut sock, _) = mirror_listener.accept().await.unwrap();
+            let mut req = [0u8; 10];
+            sock.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"PROBE-HEAD");
+            // Hold connection open for 200ms (> 2x InboundChain's 80ms handshake_timeout!)
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sock.write_all(b"STILL-ALIVE-AFTER-TIMEOUT").await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let chain = InboundChain::new(vec![Arc::new(inbound)], Arc::new(DummyProto))
+            .with_handshake_timeout(Duration::from_millis(80));
+        let (mut p_cli, p_srv) = tokio::io::duplex(4096);
+        p_cli.write_all(b"PROBE-HEAD").await.unwrap();
+
+        let chain_outcome = chain
+            .accept(
+                Box::new(p_srv),
+                ConnectionMeta::new("203.0.113.5:55000".parse().unwrap(), "tcp"),
+            )
+            .await
+            .expect("detached REALITY mirror must return Ok(InboundOutcome::Drained), not timeout");
+        assert!(matches!(chain_outcome, InboundOutcome::Drained));
+
+        let mut survived = Vec::new();
+        p_cli.read_to_end(&mut survived).await.unwrap();
+        assert_eq!(survived, b"STILL-ALIVE-AFTER-TIMEOUT");
+        mirror_srv.await.unwrap();
     }
 }
