@@ -1,0 +1,15 @@
+# soga-rust
+
+> `soga v3.1.0` 的 Rust 实现：高性能、低内存占用的多协议多面板代理服务端（7-Crate Cargo Workspace）。MIT 许可证，免费开源、非商业。
+
+## 文档
+
+- [README](https://github.com/rosalgee4-lgtm/soga-rust/blob/main/README.md)
+- [AGENTS.md](https://github.com/rosalgee4-lgtm/soga-rust/blob/main/AGENTS.md)
+- [LICENSE](https://github.com/rosalgee4-lgtm/soga-rust/blob/main/LICENSE)
+- [01 · bin / common / config](https://github.com/rosalgee4-lgtm/soga-rust/blob/main/docs/01-bin-common-config.md)
+- [02 · core 网络数据面](https://github.com/rosalgee4-lgtm/soga-rust/blob/main/docs/02-core-network-routing-cert.md)
+- [03 · core 限流 / Redis / crypto](https://github.com/rosalgee4-lgtm/soga-rust/blob/main/docs/03-core-limits-redis-crypto.md)
+- [04 · 面板对接](https://github.com/rosalgee4-lgtm/soga-rust/blob/main/docs/04-panel-integrations.md)
+- [05 · 代理协议与传输层](https://github.com/rosalgee4-lgtm/soga-rust/blob/main/docs/05-proxy-protocols-and-transports.md)
+- [06 · 依赖清单 / 项目索引](https://github.com/rosalgee4-lgtm/soga-rust/blob/main/docs/06-dependencies-and-index.md)

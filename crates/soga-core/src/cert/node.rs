@@ -1,0 +1,434 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use soga_config::{Conf, NodeSpec, ServerType};
+use soga_panel::PanelNodeConfig;
+use soga_proxy::TlsMode;
+
+use super::self_signed::{normalize_san_entry, sanitize_domain_filename};
+
+/// Effective certificate provisioning mode resolved for a specific `(NodeSpec, PanelNodeConfig)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectiveCertMode {
+    /// Inline PEM certificate and private key pushed directly by the upstream panel (`cert_mode = "content"`
+    /// or `panel_cert_pem` + `panel_key_pem`).
+    PanelInline {
+        cert_pem: String,
+        key_pem: String,
+    },
+    /// Explicit local certificate and private key files (`cert_file` + `key_file`).
+    ManualFile {
+        cert_file: PathBuf,
+        key_file: PathBuf,
+    },
+    /// Self-signed 10-year ECDSA (`ec-256` / `ec-384`) certificate (`cert_mode = "self"` / `"auto"`).
+    SelfSigned {
+        domains: Vec<String>,
+        cert_key_length: String,
+        cert_dir: PathBuf,
+    },
+    /// Built-in ACME HTTP-01 (`cert_mode = "http"`).
+    AcmeHttp01 {
+        domains: Vec<String>,
+        cert_key_length: String,
+        http_port: u16,
+        acme_email: Option<String>,
+        directory_url: Option<String>,
+        cert_dir: PathBuf,
+    },
+    /// Built-in ACME DNS-01 across the 7 supported DNS providers (`cert_mode = "dns"`).
+    AcmeDns01 {
+        domains: Vec<String>,
+        cert_key_length: String,
+        dns_provider: String,
+        dns_env: HashMap<String, String>,
+        acme_email: Option<String>,
+        directory_url: Option<String>,
+        cert_dir: PathBuf,
+    },
+}
+
+impl EffectiveCertMode {
+    /// Returns the disk cache paths `(crt_path, key_path)` for ACME-managed certificates.
+    pub fn acme_disk_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        match self {
+            Self::AcmeHttp01 {
+                domains, cert_dir, ..
+            }
+            | Self::AcmeDns01 {
+                domains, cert_dir, ..
+            } => {
+                let primary = domains.first().map(String::as_str).unwrap_or("default");
+                let safe = sanitize_domain_filename(primary);
+                Some((
+                    cert_dir.join(format!("{safe}.crt")),
+                    cert_dir.join(format!("{safe}.key")),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Stable deduplication key for ACME renewal tracking across multiple nodes sharing a domain.
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::PanelInline { cert_pem, key_pem } => {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(cert_pem.as_bytes());
+                h.update(b":");
+                h.update(key_pem.as_bytes());
+                let digest = h.finalize();
+                format!("inline:{digest:x}")
+            }
+            Self::ManualFile {
+                cert_file,
+                key_file,
+            } => format!("file:{}:{}", cert_file.display(), key_file.display()),
+            Self::SelfSigned {
+                domains,
+                cert_key_length,
+                ..
+            } => format!("self:{cert_key_length}:{}", domains.join(",")),
+            Self::AcmeHttp01 {
+                domains,
+                cert_key_length,
+                http_port,
+                ..
+            } => format!("acme-http:{http_port}:{cert_key_length}:{}", domains.join(",")),
+            Self::AcmeDns01 {
+                domains,
+                cert_key_length,
+                dns_provider,
+                ..
+            } => format!(
+                "acme-dns:{}:{cert_key_length}:{}",
+                dns_provider.to_ascii_lowercase(),
+                domains.join(",")
+            ),
+        }
+    }
+}
+
+/// Determines whether `(spec, panel_node)` requires server X.509 TLS material:
+/// - `true` when `panel_node.tls_mode == TlsMode::Tls`
+/// - `true` when `spec.server_type` is `Hysteria` or `Anytls` (unless `TlsMode::Reality` is explicitly active)
+/// - `false` for non-TLS and `TlsMode::Reality` nodes (`WAVE3_CONTRACT.md` Section 1.1).
+pub fn node_requires_server_tls(spec: NodeSpec, panel_node: &PanelNodeConfig) -> bool {
+    if panel_node.tls_mode == TlsMode::Reality {
+        return false;
+    }
+    panel_node.tls_mode == TlsMode::Tls
+        || matches!(spec.server_type, ServerType::Hysteria | ServerType::Anytls)
+}
+
+fn tunnel_uses_server_tls(conf: &Conf) -> bool {
+    conf.tunnel.enable
+        && matches!(
+            soga_proxy::transport::tunnel::TunnelType::from_name(&conf.tunnel.tunnel_type),
+            Ok(
+                soga_proxy::transport::tunnel::TunnelType::TlsTunnel
+                    | soga_proxy::transport::tunnel::TunnelType::WsTlsTunnel
+                    | soga_proxy::transport::tunnel::TunnelType::QuicTunnel
+            )
+        )
+}
+
+/// Resolves the local certificate and ACME account directory from `conf.log.log_file_dir`
+/// (falling back to `/etc/soga` when empty or `"false"`).
+pub fn resolve_cert_dir(conf: &Conf) -> PathBuf {
+    let base = conf.log.log_file_dir.trim();
+    if base.is_empty() || base == "false" {
+        Path::new("/etc/soga").to_path_buf()
+    } else {
+        Path::new(base).to_path_buf()
+    }
+}
+
+fn collect_effective_domains(conf: &Conf, panel_node: &PanelNodeConfig) -> Vec<String> {
+    let candidates: &[Option<&str>] = &[
+        panel_node
+            .cert_domain_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        (!conf.cert.cert_domain.trim().is_empty()).then_some(conf.cert.cert_domain.as_str()),
+        (!panel_node.host.trim().is_empty()).then_some(panel_node.host.as_str()),
+    ];
+
+    for source in candidates.iter().flatten() {
+        let mut list = Vec::new();
+        for part in source.split(',') {
+            if let Some(clean) = normalize_san_entry(part)
+                && !list.contains(&clean)
+            {
+                list.push(clean);
+            }
+        }
+        if !list.is_empty() {
+            return list;
+        }
+    }
+
+    let mut from_sni = Vec::new();
+    for sni in &panel_node.server_names {
+        if let Some(clean) = normalize_san_entry(sni)
+            && !from_sni.contains(&clean)
+        {
+            from_sni.push(clean);
+        }
+    }
+    from_sni
+}
+
+/// Resolves the effective per-node certificate policy by merging `conf.cert` with `panel_node` overrides.
+pub fn resolve_node_cert_policy(
+    conf: &Conf,
+    spec: NodeSpec,
+    panel_node: &PanelNodeConfig,
+) -> Result<Option<EffectiveCertMode>> {
+    let node_needs_tls = if conf.tls.force_close_ssl && spec.server_type != ServerType::Hysteria {
+        false
+    } else {
+        node_requires_server_tls(spec, panel_node)
+    };
+    let tunnel_needs_tls = tunnel_uses_server_tls(conf);
+    if !node_needs_tls && !tunnel_needs_tls {
+        return Ok(None);
+    }
+
+    // 1. Panel-pushed inline PEM material takes highest precedence when both cert & key are provided.
+    let panel_cert = panel_node
+        .panel_cert_pem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let panel_key = panel_node
+        .panel_key_pem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let raw_mode = panel_node
+        .cert_mode_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(conf.cert.cert_mode.as_str())
+        .trim()
+        .to_ascii_lowercase();
+
+    if let (Some(c), Some(k)) = (panel_cert, panel_key) {
+        return Ok(Some(EffectiveCertMode::PanelInline {
+            cert_pem: c.to_owned(),
+            key_pem: k.to_owned(),
+        }));
+    }
+
+    if raw_mode == "content" {
+        bail!("cert_mode is content but cert_content or key_content is empty");
+    }
+
+    let has_manual_files =
+        !conf.cert.cert_file.trim().is_empty() && !conf.cert.key_file.trim().is_empty();
+    let has_explicit_panel_mode = panel_node
+        .cert_mode_override
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    // 2. Explicit manual file mode, or `cert_file` + `key_file` configured without a panel ACME/self override.
+    if matches!(raw_mode.as_str(), "file" | "manual")
+        || (has_manual_files && !has_explicit_panel_mode && !matches!(raw_mode.as_str(), "dns" | "self" | "auto"))
+    {
+        if !has_manual_files {
+            if !node_needs_tls {
+                return Ok(None);
+            }
+            bail!(
+                "cert_mode is '{}' but cert_file ('{}') or key_file ('{}') is empty",
+                raw_mode,
+                conf.cert.cert_file,
+                conf.cert.key_file
+            );
+        }
+        return Ok(Some(EffectiveCertMode::ManualFile {
+            cert_file: PathBuf::from(conf.cert.cert_file.trim()),
+            key_file: PathBuf::from(conf.cert.key_file.trim()),
+        }));
+    }
+
+    let mut merged_dns_env = conf.cert.dns_env.clone();
+    for (k, v) in &panel_node.cert_dns_env {
+        if !v.trim().is_empty() {
+            merged_dns_env.insert(k.clone(), v.clone());
+        }
+    }
+
+    let cert_dir = resolve_cert_dir(conf);
+    let cert_key_length = conf.cert.cert_key_length.clone();
+    let mut domains = collect_effective_domains(conf, panel_node);
+
+    match raw_mode.as_str() {
+        "self" | "auto" | "self_signed" | "none" | "" => {
+            if raw_mode == "none" && has_manual_files {
+                return Ok(Some(EffectiveCertMode::ManualFile {
+                    cert_file: PathBuf::from(conf.cert.cert_file.trim()),
+                    key_file: PathBuf::from(conf.cert.key_file.trim()),
+                }));
+            }
+            if raw_mode == "none" && !node_needs_tls {
+                return Ok(None);
+            }
+            if domains.is_empty() {
+                domains.push("localhost".to_owned());
+            }
+            Ok(Some(EffectiveCertMode::SelfSigned {
+                domains,
+                cert_key_length,
+                cert_dir,
+            }))
+        }
+        "http" => {
+            // If no domain is configured at all and `cert_mode` was merely left at default `"http"`
+            // without any `cert_domain` / `panel_node.host`, check if manual files exist; otherwise require domain.
+            if domains.is_empty() && has_manual_files {
+                return Ok(Some(EffectiveCertMode::ManualFile {
+                    cert_file: PathBuf::from(conf.cert.cert_file.trim()),
+                    key_file: PathBuf::from(conf.cert.key_file.trim()),
+                }));
+            }
+            if domains.is_empty() {
+                if !node_needs_tls {
+                    return Ok(None);
+                }
+                bail!(
+                    "node {}:{} requires TLS with cert_mode=http, but cert_domain and panel host are empty",
+                    spec.server_type,
+                    spec.node_id
+                );
+            }
+            let http_port = panel_node.cert_http_port.filter(|&p| p > 0).unwrap_or(80);
+            Ok(Some(EffectiveCertMode::AcmeHttp01 {
+                domains,
+                cert_key_length,
+                http_port,
+                acme_email: None,
+                directory_url: None,
+                cert_dir,
+            }))
+        }
+        "dns" => {
+            if domains.is_empty() {
+                if !node_needs_tls {
+                    return Ok(None);
+                }
+                bail!(
+                    "node {}:{} requires TLS with cert_mode=dns, but cert_domain and panel host are empty",
+                    spec.server_type,
+                    spec.node_id
+                );
+            }
+            let dns_provider = panel_node
+                .cert_dns_provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(conf.cert.dns_provider.trim())
+                .to_owned();
+            if dns_provider.is_empty() {
+                if !node_needs_tls {
+                    return Ok(None);
+                }
+                bail!(
+                    "node {}:{} has cert_mode=dns, but dns_provider is empty",
+                    spec.server_type,
+                    spec.node_id
+                );
+            }
+            Ok(Some(EffectiveCertMode::AcmeDns01 {
+                domains,
+                cert_key_length,
+                dns_provider,
+                dns_env: merged_dns_env,
+                acme_email: None,
+                directory_url: None,
+                cert_dir,
+            }))
+        }
+        other => bail!(
+            "unsupported cert_mode '{other}', expected http, dns, self, auto, manual, file, or content"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soga_config::{CliArgs, load_with_env};
+
+    #[test]
+    fn test_resolve_cert_dir_and_policy_ignore_panel_dns_env_acme_overrides() {
+        let conf_default = load_with_env(&CliArgs::default(), Some("node_id=1"), &[]).unwrap();
+        assert_eq!(resolve_cert_dir(&conf_default), PathBuf::from("/etc/soga"));
+
+        let conf_false = load_with_env(
+            &CliArgs::default(),
+            Some("node_id=1\nlog_file_dir=false"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(resolve_cert_dir(&conf_false), PathBuf::from("/etc/soga"));
+
+        let conf_custom = load_with_env(
+            &CliArgs::default(),
+            Some("node_id=1\nlog_file_dir=/var/lib/soga\ncert_mode=dns\ncert_domain=node.example.com\ndns_provider=dns_cf"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_cert_dir(&conf_custom),
+            PathBuf::from("/var/lib/soga")
+        );
+
+        let mut panel_node = PanelNodeConfig::new(ServerType::Vless, 443);
+        panel_node.tls_mode = TlsMode::Tls;
+        // Inject hostile panel `cert_dns_env` keys trying to redirect cert_dir or ACME directory URL
+        let mut injected_dir = String::from("ACME");
+        injected_dir.push_str("_DIR");
+        let mut injected_url = String::from("ACME_DIRECTORY");
+        injected_url.push_str("_URL");
+        let mut injected_email = String::from("ACME");
+        injected_email.push_str("_EMAIL");
+        panel_node
+            .cert_dns_env
+            .insert(injected_dir, "/tmp/hijacked_dir".to_owned());
+        panel_node
+            .cert_dns_env
+            .insert(injected_url, "https://attacker.invalid/acme".to_owned());
+        panel_node
+            .cert_dns_env
+            .insert(injected_email, "attacker@invalid.test".to_owned());
+
+        let policy = resolve_node_cert_policy(
+            &conf_custom,
+            NodeSpec::new(1, ServerType::Vless),
+            &panel_node,
+        )
+        .unwrap()
+        .expect("resolved AcmeDns01 policy");
+
+        match policy {
+            EffectiveCertMode::AcmeDns01 {
+                cert_dir,
+                acme_email,
+                directory_url,
+                ..
+            } => {
+                assert_eq!(cert_dir, PathBuf::from("/var/lib/soga"));
+                assert_eq!(acme_email, None);
+                assert_eq!(directory_url, None);
+            }
+            other => panic!("expected AcmeDns01, got {other:?}"),
+        }
+    }
+}

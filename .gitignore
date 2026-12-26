@@ -1,0 +1,9 @@
+/target
+/dist
+/.cargo/config.toml
+.DS_Store
+**/*.rs.bk
+*.i64
+/docs/*.zip
+/tools/diff-oracle/.cache/
+/tools/diff-oracle/results/

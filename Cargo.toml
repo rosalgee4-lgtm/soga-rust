@@ -1,0 +1,127 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/soga-bin",
+    "crates/soga-common",
+    "crates/soga-config",
+    "crates/soga-core",
+    "crates/soga-crypto",
+    "crates/soga-panel",
+    "crates/soga-proxy",
+]
+
+[workspace.package]
+version = "3.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+soga-common = { path = "crates/soga-common" }
+soga-config = { path = "crates/soga-config" }
+soga-core = { path = "crates/soga-core" }
+soga-crypto = { path = "crates/soga-crypto" }
+soga-panel = { path = "crates/soga-panel" }
+soga-proxy = { path = "crates/soga-proxy" }
+
+aho-corasick = "1.1"
+anyhow = "1.0"
+arc-swap = "1.7"
+async-compression = { version = "0.4", features = ["tokio", "gzip"] }
+base64 = "0.22"
+blake2 = "0.10"
+blake3 = "1.5"
+bytes = "1.7"
+aes = "0.8"
+aes-gcm = "0.10"
+blowfish = "0.9"
+camellia = "0.1"
+cast5 = "0.11"
+cfb-mode = "0.8"
+chacha20 = "0.9"
+chacha20poly1305 = "0.10"
+cipher = "0.4"
+ctr = "0.9"
+des = "0.8"
+hkdf = "0.12"
+hmac = "0.12"
+idea = "0.5"
+md-5 = "0.10"
+ml-kem = "0.2"
+ofb = "0.6"
+poly1305 = "0.8"
+rc2 = "0.8"
+rc4 = "0.1"
+salsa20 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+curve25519-dalek = "4.1"
+crossbeam-channel = "0.5"
+dashmap = "6.1"
+data-encoding = "2.6"
+flate2 = "1.0"
+form_urlencoded = "1.2"
+futures-channel = "0.3"
+futures-core = "0.3"
+futures-util = "0.3"
+h2 = "0.4"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+hashbrown = "0.14"
+http = "1.1"
+http-body-util = "0.1"
+httparse = "1.9"
+httpdate = "1.0"
+hyper = { version = "1.5", features = ["full"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["full"] }
+idna = "1.1"
+indexmap = { version = "2.14", features = ["serde"] }
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
+ipnet = { version = "2.12", features = ["serde"] }
+libc = "0.2"
+lru-slab = "0.1"
+memchr = "2.8"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
+once_cell = "1.21"
+parking_lot = "0.12"
+pem = "4.0"
+percent-encoding = "2.3"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
+rand = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+redis = { version = "1.8", features = ["tokio-comp", "tokio-rustls-comp", "connection-manager"] }
+regex = "1.13"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "system-proxy", "json", "gzip", "form", "query"] }
+ring = "0.17"
+roxmltree = "0.21"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16"
+serde = { version = "1.0", features = ["derive"] }
+serde-saphyr = "3.0"
+serde_json = "1.0"
+smallvec = { version = "1.16", features = ["union", "const_generics"] }
+socket2 = { version = "0.6", features = ["all"] }
+sysinfo = "0.40"
+tikv-jemallocator = { version = "0.8", features = ["background_threads_runtime_support"] }
+time = { version = "0.3", features = ["formatting", "parsing", "local-offset", "macros"] }
+tokio = { version = "1.54", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi", "time"] }
+url = "2.5"
+uuid = { version = "1.10", features = ["v4", "v5"] }
+x509-parser = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

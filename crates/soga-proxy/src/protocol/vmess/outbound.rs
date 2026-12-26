@@ -1,0 +1,183 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use rand::RngCore;
+use tokio::net::TcpStream;
+
+use super::header::{VmessRequestHeader, encode_aead_request_header, unix_timestamp_secs};
+use super::stream::{VmessStream, VmessUdpDatagram};
+use super::{
+    OPT_AUTHENTICATED_LENGTH, OPT_CHUNK_MASKING, OPT_CHUNK_STREAM, OPT_GLOBAL_PADDING,
+    VMESS_VERSION, VmessCommand, VmessSecurity, cmd_key_from_uuid,
+};
+use crate::deferred::DeferredWriteStream;
+use crate::{
+    BoxDatagram, BoxFuture, BoxStream, ConnectionMeta, OutboundConnector, TargetAddr,
+};
+
+#[derive(Clone, Debug)]
+pub struct VmessOutboundConfig {
+    pub server_addr: TargetAddr,
+    pub uuid: [u8; 16],
+    pub security: VmessSecurity,
+    pub chunk_masking: bool,
+    pub global_padding: bool,
+    pub authenticated_length: bool,
+}
+
+impl VmessOutboundConfig {
+    pub fn options_byte(&self) -> u8 {
+        let mut opts = OPT_CHUNK_STREAM;
+        if self.chunk_masking {
+            opts |= OPT_CHUNK_MASKING;
+        }
+        if self.global_padding && self.chunk_masking {
+            opts |= OPT_GLOBAL_PADDING;
+        }
+        if self.authenticated_length
+            && matches!(
+                self.security.resolved(),
+                VmessSecurity::Aes128Gcm | VmessSecurity::ChaCha20Poly1305
+            )
+        {
+            opts |= OPT_AUTHENTICATED_LENGTH;
+        }
+        opts
+    }
+}
+
+/// Complete VMess AEAD outbound client ( TCP / UDP, `DeferredWriteStream`).
+pub struct VmessOutbound {
+    config: VmessOutboundConfig,
+    cmd_key: [u8; 16],
+    alter_id: u16,
+    lower: Option<Arc<dyn OutboundConnector>>,
+}
+
+impl VmessOutbound {
+    pub fn new(config: VmessOutboundConfig) -> Self {
+        let cmd_key = cmd_key_from_uuid(&config.uuid);
+        Self {
+            config,
+            cmd_key,
+            alter_id: 0,
+            lower: None,
+        }
+    }
+
+    pub fn with_lower(config: VmessOutboundConfig, lower: Arc<dyn OutboundConnector>) -> Self {
+        let cmd_key = cmd_key_from_uuid(&config.uuid);
+        Self {
+            config,
+            cmd_key,
+            alter_id: 0,
+            lower: Some(lower),
+        }
+    }
+
+    pub fn with_alter_id(mut self, alter_id: u16) -> Self {
+        self.alter_id = alter_id;
+        self
+    }
+
+    #[inline]
+    pub fn alter_id(&self) -> u16 {
+        self.alter_id
+    }
+
+    fn build_request_header(
+        &self,
+        command: VmessCommand,
+        target: &TargetAddr,
+    ) -> VmessRequestHeader {
+        let mut body_iv = [0u8; 16];
+        let mut body_key = [0u8; 16];
+        let mut auth_v = [0u8; 1];
+        rand::thread_rng().fill_bytes(&mut body_iv);
+        rand::thread_rng().fill_bytes(&mut body_key);
+        rand::thread_rng().fill_bytes(&mut auth_v);
+
+        VmessRequestHeader {
+            version: VMESS_VERSION,
+            body_iv,
+            body_key,
+            resp_auth_v: auth_v[0],
+            options: self.config.options_byte(),
+            security: self.config.security.resolved(),
+            command,
+            target: target.clone(),
+            is_aead: true,
+        }
+    }
+
+    async fn dial_transport(&self, meta: &ConnectionMeta) -> Result<BoxStream> {
+        if let Some(lower) = &self.lower {
+            lower.connect_stream(&self.config.server_addr, meta).await
+        } else {
+            let addr_str = self.config.server_addr.to_string();
+            let tcp = TcpStream::connect(addr_str).await?;
+            let _ = tcp.set_nodelay(true);
+            Ok(Box::new(tcp))
+        }
+    }
+
+    /// Performs a VMess AEAD TCP stream handshake over an already-connected transport `BoxStream`,
+    /// wrapping `transport` in a 100ms [`DeferredWriteStream`] so the AEAD request header
+    /// coalesces with the first encrypted body chunk into a single `write` syscall.
+    pub async fn handshake_stream(
+        &self,
+        transport: BoxStream,
+        target: &TargetAddr,
+    ) -> Result<BoxStream> {
+        let req = self.build_request_header(VmessCommand::Tcp, target);
+        let wire_hdr = encode_aead_request_header(&self.cmd_key, &req, unix_timestamp_secs())?;
+        let deferred_transport = DeferredWriteStream::new(transport, wire_hdr.freeze());
+        let stream = VmessStream::new_client_from_parts(deferred_transport, &req)?;
+        Ok(Box::new(stream))
+    }
+
+    /// Performs a VMess AEAD UDP datagram handshake over an already-connected transport `BoxStream`,
+    /// coalescing the AEAD request header with the first outbound encrypted UDP chunk via [`DeferredWriteStream`].
+    pub async fn handshake_datagram(
+        &self,
+        transport: BoxStream,
+        initial_target: &TargetAddr,
+    ) -> Result<BoxDatagram> {
+        let req = self.build_request_header(VmessCommand::Udp, initial_target);
+        let wire_hdr = encode_aead_request_header(&self.cmd_key, &req, unix_timestamp_secs())?;
+        let deferred_transport = DeferredWriteStream::new(transport, wire_hdr.freeze());
+        let dgram = VmessUdpDatagram::new_client(deferred_transport, &req)?;
+        Ok(Box::new(dgram))
+    }
+}
+
+impl OutboundConnector for VmessOutbound {
+    fn protocol_name(&self) -> &'static str {
+        "vmess"
+    }
+
+    fn connect_stream<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+        meta: &'a ConnectionMeta,
+    ) -> BoxFuture<'a, Result<BoxStream>> {
+        Box::pin(async move {
+            let transport = self.dial_transport(meta).await?;
+            self.handshake_stream(transport, target).await
+        })
+    }
+
+    fn connect_datagram<'a>(
+        &'a self,
+        meta: &'a ConnectionMeta,
+    ) -> BoxFuture<'a, Result<BoxDatagram>> {
+        Box::pin(async move {
+            let transport = self.dial_transport(meta).await?;
+            let target = meta
+                .target
+                .clone()
+                .unwrap_or_else(|| TargetAddr::new("0.0.0.0", 0));
+            self.handshake_datagram(transport, &target).await
+        })
+    }
+}

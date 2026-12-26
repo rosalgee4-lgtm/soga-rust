@@ -1,0 +1,42 @@
+[package]
+name = "soga-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+anyhow.workspace = true
+blake2.workspace = true
+blake3.workspace = true
+blowfish.workspace = true
+bytes.workspace = true
+camellia.workspace = true
+cast5.workspace = true
+cfb-mode.workspace = true
+chacha20.workspace = true
+chacha20poly1305.workspace = true
+cipher.workspace = true
+ctr.workspace = true
+curve25519-dalek.workspace = true
+des.workspace = true
+ed25519-dalek.workspace = true
+hashbrown.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+idea.workspace = true
+md-5.workspace = true
+ml-kem.workspace = true
+ofb.workspace = true
+parking_lot.workspace = true
+poly1305.workspace = true
+rand.workspace = true
+rc2.workspace = true
+rc4.workspace = true
+ring.workspace = true
+salsa20.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+x25519-dalek.workspace = true

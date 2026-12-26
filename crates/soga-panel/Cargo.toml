@@ -1,0 +1,37 @@
+[package]
+name = "soga-panel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+soga-common.workspace = true
+soga-config.workspace = true
+soga-proxy.workspace = true
+
+anyhow.workspace = true
+arc-swap.workspace = true
+base64.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+form_urlencoded.workspace = true
+futures-util.workspace = true
+hashbrown.workspace = true
+http.workspace = true
+indexmap.workspace = true
+md-5.workspace = true
+mysql_async.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sysinfo.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
