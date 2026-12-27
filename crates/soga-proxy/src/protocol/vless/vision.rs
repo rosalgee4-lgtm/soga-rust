@@ -1,7 +1,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 use bytes::{BufMut, BytesMut};
 use rand::{Rng, RngCore};
@@ -368,7 +368,6 @@ pub struct VisionStream<S> {
     read_wire_buf: PooledBuf,
     write_wire_buf: BytesMut,
     write_offset: usize,
-    write_waker: Option<Waker>,
 }
 
 impl<S> VisionStream<S> {
@@ -392,14 +391,6 @@ impl<S> VisionStream<S> {
             read_wire_buf: PooledBuf::acquire(16 * 1024),
             write_wire_buf: BytesMut::with_capacity(16 * 1024),
             write_offset: 0,
-            write_waker: None,
-        }
-    }
-
-    #[inline]
-    fn set_write_waker(&mut self, waker: &Waker) {
-        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
-            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -546,11 +537,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if (!this.write_wire_buf.is_empty() || this.pending_enable_write_direct)
-            && let Some(waker) = &this.write_waker
-        {
-            waker.wake_by_ref();
-        }
 
         loop {
             match this.read_phase {
@@ -713,33 +699,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         if !this.write_wire_buf.is_empty() || this.pending_enable_write_direct {
             match this.poll_drain_and_complete_direct(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => {
-                    this.write_waker = None;
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    return Poll::Pending;
-                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
             }
         }
 
         if buf.is_empty() {
-            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
         match this.write_phase {
-            WritePhase::Passthrough { .. } => match Pin::new(&mut this.inner).poll_write(cx, buf) {
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    Poll::Pending
-                }
-                Poll::Ready(res) => {
-                    this.write_waker = None;
-                    Poll::Ready(res)
-                }
-            },
+            WritePhase::Passthrough { .. } => Pin::new(&mut this.inner).poll_write(cx, buf),
             WritePhase::Filtering { first_frame } => {
                 let (take, cmd) = this.sniffer.plan_outbound(buf);
                 this.encode_vision_chunks(first_frame, cmd, &buf[..take]);
@@ -748,7 +718,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
                     VISION_CMD_CONTINUE => {
                         this.write_phase = WritePhase::Filtering { first_frame: false };
                         if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx) {
-                            this.write_waker = None;
                             return Poll::Ready(Err(e));
                         }
                     }
@@ -757,7 +726,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
                             direct_splice: false,
                         };
                         if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx) {
-                            this.write_waker = None;
                             return Poll::Ready(Err(e));
                         }
                     }
@@ -767,14 +735,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
                         };
                         this.pending_enable_write_direct = true;
                         if let Poll::Ready(Err(e)) = this.poll_drain_and_complete_direct(cx) {
-                            this.write_waker = None;
                             return Poll::Ready(Err(e));
                         }
                     }
                     _ => unreachable!(),
                 }
 
-                this.write_waker = None;
                 Poll::Ready(Ok(take))
             }
         }
@@ -785,26 +751,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         if !this.write_wire_buf.is_empty() || this.pending_enable_write_direct {
             match this.poll_drain_and_complete_direct(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => {
-                    this.write_waker = None;
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    return Poll::Pending;
-                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
             }
         }
-        match Pin::new(&mut this.inner).poll_flush(cx) {
-            Poll::Pending => {
-                this.set_write_waker(cx.waker());
-                Poll::Pending
-            }
-            Poll::Ready(res) => {
-                this.write_waker = None;
-                Poll::Ready(res)
-            }
-        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -812,26 +763,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         if !this.write_wire_buf.is_empty() || this.pending_enable_write_direct {
             match this.poll_drain_and_complete_direct(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => {
-                    this.write_waker = None;
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    return Poll::Pending;
-                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
             }
         }
-        match Pin::new(&mut this.inner).poll_shutdown(cx) {
-            Poll::Pending => {
-                this.set_write_waker(cx.waker());
-                Poll::Pending
-            }
-            Poll::Ready(res) => {
-                this.write_waker = None;
-                Poll::Ready(res)
-            }
-        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 

@@ -315,17 +315,26 @@ impl DualSourceDialer {
         listen_ips.iter().copied().find(|ip| ip.is_ipv6() == is_ipv6)
     }
 
-    fn make_single_dialer(&self, bind_ip: Option<IpAddr>, strategy: DnsStrategy) -> Dialer {
+    fn make_single_dialer_with_tfo(
+        &self,
+        bind_ip: Option<IpAddr>,
+        strategy: DnsStrategy,
+        tfo: bool,
+    ) -> Dialer {
         let mut cfg = DialerConfig {
             dns_strategy: strategy,
             auto_out_ip: false,
             ..DialerConfig::default()
         };
-        cfg.tcp_opts.tfo = self.tfo;
+        cfg.tcp_opts.tfo = tfo;
         cfg.tcp_opts.mptcp = self.mptcp;
         cfg.tcp_opts.bind_ip = bind_ip;
         cfg.udp_opts.bind_ip = bind_ip;
         Dialer::new(cfg)
+    }
+
+    fn make_single_dialer(&self, bind_ip: Option<IpAddr>, strategy: DnsStrategy) -> Dialer {
+        self.make_single_dialer_with_tfo(bind_ip, strategy, self.tfo)
     }
 
     async fn resolve_target_for_meta(
@@ -377,6 +386,21 @@ impl DualSourceDialer {
             DnsStrategy::Ipv4Only
         };
         let dialer = self.make_single_dialer(bind_ip, strategy);
+        dialer.dial_tcp(&TargetAddr::from(addr), None).await
+    }
+
+    async fn dial_probe_candidate_no_tfo(
+        &self,
+        addr: SocketAddr,
+        listen_ips: &[IpAddr],
+    ) -> Result<TcpStream> {
+        let bind_ip = Self::pick_bind_ip_for_family(listen_ips, addr.is_ipv6());
+        let strategy = if addr.is_ipv6() {
+            DnsStrategy::Ipv6Only
+        } else {
+            DnsStrategy::Ipv4Only
+        };
+        let dialer = self.make_single_dialer_with_tfo(bind_ip, strategy, false);
         dialer.dial_tcp(&TargetAddr::from(addr), None).await
     }
 
@@ -1079,6 +1103,7 @@ struct RouteSocks5Outbound {
     server: TargetAddr,
     username: Option<String>,
     password: Option<String>,
+    send_udp_ppv2: bool,
     tcp_inner: Socks5Outbound,
     lower: Arc<dyn OutboundConnector>,
     dialer: Arc<DualSourceDialer>,
@@ -1210,11 +1235,18 @@ impl OutboundConnector for RouteSocks5Outbound {
                     .dialer
                     .bind_udp_socket_for_remote(relay_addr, Some(meta))
                     .await?;
-                Ok(Box::new(Socks5OutboundDatagram::new(
+                let dgram = Socks5OutboundDatagram::new(
                     Arc::new(udp),
                     relay_addr,
                     control_stream,
-                )) as BoxDatagram)
+                );
+                let dgram = if self.send_udp_ppv2 {
+                    let hdr = encode_outbound_pp_header(ProxyProtocolVersion::V2, true, None, meta)?;
+                    dgram.with_initial_wire_prefix(hdr)
+                } else {
+                    dgram
+                };
+                Ok(Box::new(dgram) as BoxDatagram)
             })
             .await
             .map_err(|_| anyhow!("socks5 udp associate handshake timed out"))?
@@ -1488,7 +1520,7 @@ impl CompiledOutbound {
                 skip_cert_verify: raw.skip_cert_verify,
                 sni: Some(sni_host),
                 send_tcp_pp,
-                send_udp_ppv2: raw.send_udp_proxy_protocol,
+                send_udp_ppv2: false,
                 probe_target: Some(server_addr),
                 probe_is_udp_only: true,
                 healthy: AtomicBool::new(true),
@@ -1529,7 +1561,7 @@ impl CompiledOutbound {
                 skip_cert_verify: false,
                 sni: None,
                 send_tcp_pp,
-                send_udp_ppv2: raw.send_udp_proxy_protocol,
+                send_udp_ppv2: false,
                 probe_target: Some(server_addr),
                 probe_is_udp_only: mieru_net == MieruTransport::Udp,
                 healthy: AtomicBool::new(true),
@@ -1541,12 +1573,13 @@ impl CompiledOutbound {
 
         // 5. Build lower stream transport pipeline (`TLS / REALITY -> WS / H2 / HTTP / gRPC / XHTTP / Obfs`)
         let dialer_for_probe = Some(Arc::clone(&base_dialer));
+        let wire_udp_ppv2 = raw.send_udp_proxy_protocol && kind != OutboundKind::Socks5;
         let wire_base: Arc<dyn OutboundConnector> =
-            if send_tcp_pp.is_some() || raw.send_udp_proxy_protocol {
+            if send_tcp_pp.is_some() || wire_udp_ppv2 {
                 Arc::new(ProxyProtocolBaseDialer {
                     inner: Arc::clone(&base_dialer) as Arc<dyn OutboundConnector>,
                     send_tcp_pp,
-                    send_udp_ppv2: raw.send_udp_proxy_protocol,
+                    send_udp_ppv2: wire_udp_ppv2,
                 })
             } else {
                 Arc::clone(&base_dialer) as Arc<dyn OutboundConnector>
@@ -1637,17 +1670,25 @@ impl CompiledOutbound {
                 };
                 let cipher = SsrCipher::from_name(cipher_name)?;
                 let protocol = SsrProtocol::from_name(&raw.protocol)?;
-                let (uid, user_pw) = parse_ssr_protocol_param(&raw.protocol_param)
-                    .map(|(id, pw)| (id, pw.to_string()))
-                    .unwrap_or_else(|| (0, raw.password.clone()));
-                let cfg = SsrOutboundConfig::new(
-                    server_addr.clone(),
-                    cipher,
-                    raw.password.clone(),
-                    protocol,
-                    uid,
-                    user_pw,
-                );
+                let cfg = if raw.protocol_param.trim().is_empty() {
+                    SsrOutboundConfig::new_without_protocol_param(
+                        server_addr.clone(),
+                        cipher,
+                        raw.password.clone(),
+                        protocol,
+                    )
+                } else {
+                    let (uid, user_pw) = parse_ssr_protocol_param(&raw.protocol_param)
+                        .ok_or_else(|| anyhow!("ssr protocol_param is not id:password"))?;
+                    SsrOutboundConfig::new(
+                        server_addr.clone(),
+                        cipher,
+                        raw.password.clone(),
+                        protocol,
+                        uid,
+                        user_pw.to_string(),
+                    )
+                };
                 Arc::new(SsrOutbound::with_lower(cfg, lower))
             }
             OutboundKind::Socks5 => {
@@ -1664,6 +1705,7 @@ impl CompiledOutbound {
                     server: server_addr.clone(),
                     username,
                     password,
+                    send_udp_ppv2: raw.send_udp_proxy_protocol,
                     tcp_inner,
                     lower,
                     dialer: base_dialer,
@@ -1818,11 +1860,12 @@ impl CompiledOutbound {
         })
     }
 
-    /// Dials a raw TCP probe connection to `addr` honoring this outbound's configured `listen*` bind IP.
+    /// Dials a raw TCP probe connection to `addr` honoring this outbound's configured `listen*` bind IP
+    /// (always disabling lazy TFO so the active health probe verifies a real 3-way TCP handshake).
     pub async fn probe_tcp_socket(&self, addr: SocketAddr) -> Result<()> {
         if let Some(ref dialer) = self.base_dialer {
             let listen_ips = dialer.effective_listen_ips(None);
-            let stream = dialer.dial_single_candidate(addr, &listen_ips).await?;
+            let stream = dialer.dial_probe_candidate_no_tfo(addr, &listen_ips).await?;
             drop(stream);
             Ok(())
         } else {

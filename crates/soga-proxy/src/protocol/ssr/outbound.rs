@@ -18,7 +18,7 @@ use super::aes128::{
 use super::auth::aes128_user_key;
 use super::chain::{
     SSR_CHAIN_DEFAULT_OVERHEAD, SSR_CHAIN_DEFAULT_TCP_MSS, decode_chain_udp_client,
-    encode_chain_client_handshake, encode_chain_udp_body,
+    encode_chain_client_handshake_with_key, encode_chain_udp_body,
 };
 use super::stream::{PendingAes128ClientFirst, SsrAeadChannel, SsrInnerCodec, SsrOuterWrite, SsrStream};
 use crate::buffer::PooledBuf;
@@ -36,6 +36,7 @@ pub struct SsrOutboundConfig {
     pub protocol: SsrProtocol,
     pub uid: u32,
     pub user_password: String,
+    pub has_protocol_param: bool,
     pub tcp_mss: u16,
     pub chain_f_interval_secs: u64,
 }
@@ -56,6 +57,29 @@ impl SsrOutboundConfig {
             protocol,
             uid,
             user_password: user_password.into(),
+            has_protocol_param: true,
+            tcp_mss: SSR_CHAIN_DEFAULT_TCP_MSS,
+            chain_f_interval_secs: 86_400,
+        }
+    }
+
+    /// Constructs an SSR outbound configuration when `protocol_param` is omitted (`""`):
+    /// uses a random 32-bit `uid` and derives `user_key` directly from `node_key`
+    /// (`EVP_BytesToKey_MD5(node_password, cipher_key_len)`).
+    pub fn new_without_protocol_param(
+        server_addr: TargetAddr,
+        cipher: impl Into<SsrCipher>,
+        node_password: impl Into<String>,
+        protocol: SsrProtocol,
+    ) -> Self {
+        Self {
+            server_addr,
+            cipher: cipher.into(),
+            node_password: node_password.into(),
+            protocol,
+            uid: rand::random::<u32>(),
+            user_password: String::new(),
+            has_protocol_param: false,
             tcp_mss: SSR_CHAIN_DEFAULT_TCP_MSS,
             chain_f_interval_secs: 86_400,
         }
@@ -176,7 +200,11 @@ impl SsrOutbound {
             SsrProtocol::AuthAes128Md5 | SsrProtocol::AuthAes128Sha1 => {
                 let mac_kind = cfg.protocol.aes128_mac_kind().unwrap();
                 let conn_id = self.state.next_connection_id();
-                let user_key = aes128_user_key(mac_kind, &cfg.user_password);
+                let user_key: SmallVec<[u8; 32]> = if cfg.has_protocol_param {
+                    SmallVec::from_slice(&aes128_user_key(mac_kind, &cfg.user_password))
+                } else {
+                    SmallVec::from_slice(&self.state.node_key)
+                };
                 let codec = AuthAes128Codec::new(
                     mac_kind,
                     &[],
@@ -190,14 +218,14 @@ impl SsrOutbound {
                     client_iv: inner_client_iv.to_vec(),
                     node_key: self.state.node_key.clone(),
                     uid: cfg.uid,
-                    user_password: cfg.user_password.clone(),
+                    user_key: user_key.clone(),
                     client_id: self.state.client_id,
                     conn_id,
                 };
                 (
                     SsrInnerCodec::AuthAes128 {
                         codec,
-                        user_key: SmallVec::from_slice(&user_key),
+                        user_key,
                         client_needs_read_iv: true,
                     },
                     None,
@@ -207,12 +235,17 @@ impl SsrOutbound {
             other => {
                 let variant = other.chain_variant().expect("auth_chain variant");
                 let conn_id = self.state.next_connection_id();
-                let (chain_hdr36, codec) = encode_chain_client_handshake(
+                let chain_user_key: &[u8] = if cfg.has_protocol_param {
+                    cfg.user_password.as_bytes()
+                } else {
+                    &self.state.node_key
+                };
+                let (chain_hdr36, codec) = encode_chain_client_handshake_with_key(
                     variant,
                     inner_client_iv,
                     &self.state.node_key,
                     cfg.uid,
-                    &cfg.user_password,
+                    chain_user_key,
                     self.state.client_id,
                     conn_id,
                     SSR_CHAIN_DEFAULT_OVERHEAD,
@@ -274,17 +307,28 @@ fn encode_ssr_outbound_udp(
         }
         SsrProtocol::AuthAes128Md5 | SsrProtocol::AuthAes128Sha1 => {
             let mac_kind = cfg.protocol.aes128_mac_kind().unwrap();
-            let user_key = aes128_user_key(mac_kind, &cfg.user_password);
+            let user_key: SmallVec<[u8; 32]> = if cfg.has_protocol_param {
+                SmallVec::from_slice(&aes128_user_key(mac_kind, &cfg.user_password))
+            } else {
+                SmallVec::from_slice(&state.node_key)
+            };
             encode_aes128_udp_client(mac_kind, cfg.uid, &user_key, target, payload)?
         }
-        _ => encode_chain_udp_body(
-            true,
-            &state.node_key,
-            cfg.uid,
-            cfg.user_password.as_bytes(),
-            target,
-            payload,
-        )?,
+        _ => {
+            let chain_user_key: &[u8] = if cfg.has_protocol_param {
+                cfg.user_password.as_bytes()
+            } else {
+                &state.node_key
+            };
+            encode_chain_udp_body(
+                true,
+                &state.node_key,
+                cfg.uid,
+                chain_user_key,
+                target,
+                payload,
+            )?
+        }
     };
 
     match cfg.cipher {
@@ -371,7 +415,14 @@ fn decode_ssr_outbound_udp(
             let mac_kind = cfg.protocol.aes128_mac_kind().unwrap();
             decode_aes128_udp_client(mac_kind, &state.node_key, &body)
         }
-        _ => decode_chain_udp_client(&state.node_key, cfg.user_password.as_bytes(), &body),
+        _ => {
+            let chain_user_key: &[u8] = if cfg.has_protocol_param {
+                cfg.user_password.as_bytes()
+            } else {
+                &state.node_key
+            };
+            decode_chain_udp_client(&state.node_key, chain_user_key, &body)
+        }
     }
 }
 
@@ -488,5 +539,77 @@ impl OutboundConnector for SsrOutbound {
                 state: Arc::clone(&self.state),
             }) as BoxDatagram)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::protocol::ssr::inbound::{SsrInbound, SsrInboundConfig};
+    use crate::{InboundOutcome, InboundProtocolHandler, PanelCredential, ProxyUser};
+
+    #[tokio::test]
+    async fn test_ssr_outbound_without_protocol_param_aes128_and_chain() {
+        let node_pw = "single-port-node-secret";
+        let cipher = SsrCipher::from_name("aes-128-cfb").unwrap();
+        let target = TargetAddr::new("ssr-single.example", 443);
+
+        for protocol in [SsrProtocol::AuthAes128Md5, SsrProtocol::AuthChainD] {
+            let mut in_cfg = SsrInboundConfig::new(cipher, node_pw, protocol);
+            in_cfg.single_port_mode = true;
+            in_cfg.mu_regex = "%id.%suffix".to_string();
+            in_cfg.mu_suffix = "microsoft.com".to_string();
+            let inbound = SsrInbound::new(
+                in_cfg,
+                &[ProxyUser {
+                    id: 7,
+                    speed_limit_bps: 0,
+                    device_limit: 0,
+                    tcp_limit: 0,
+                    credential: PanelCredential::Password("unused-in-single-key-mode".to_string()),
+                }],
+            )
+            .unwrap();
+
+            let out_cfg = SsrOutboundConfig::new_without_protocol_param(
+                TargetAddr::new("127.0.0.1", 8388),
+                cipher,
+                node_pw,
+                protocol,
+            );
+            let outbound = SsrOutbound::new(out_cfg);
+
+            let (cli_io, srv_io) = tokio::io::duplex(32 * 1024);
+            let srv_task = tokio::spawn(async move {
+                let mut meta = ConnectionMeta::new("127.0.0.1:41000".parse().unwrap(), "tcp");
+                meta.obfs_host = Some("7.microsoft.com".to_string());
+                let InboundOutcome::Stream {
+                    mut stream,
+                    meta: got_meta,
+                } = inbound.handle_stream(Box::new(srv_io), meta).await.unwrap()
+                else {
+                    panic!("expected stream outcome");
+                };
+                assert_eq!(got_meta.target.as_ref().unwrap().port, 443);
+                let mut buf = [0u8; 11];
+                stream.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"hello-ssr-1");
+                stream.write_all(b"reply-ssr-2").await.unwrap();
+                stream.flush().await.unwrap();
+            });
+
+            let mut cli_stream = outbound
+                .handshake_stream(Box::new(cli_io), &target)
+                .await
+                .unwrap();
+            cli_stream.write_all(b"hello-ssr-1").await.unwrap();
+            cli_stream.flush().await.unwrap();
+            let mut resp = [0u8; 11];
+            cli_stream.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"reply-ssr-2");
+            srv_task.await.unwrap();
+        }
     }
 }

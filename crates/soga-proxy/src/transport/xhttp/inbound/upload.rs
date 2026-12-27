@@ -11,9 +11,15 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
+/// Maximum pre-attach buffered uplink bytes per unattached XHTTP orphan session (`256 KiB`).
+const MAX_UNATTACHED_QUEUE_BYTES: usize = 256 * 1024;
+
 struct ReorderState {
     next_seq: u64,
     packets: BTreeMap<u64, Bytes>,
+    buffered_bytes: usize,
+    activity_epoch: u64,
+    attached: bool,
     eof_seq: Option<u64>,
     eof: bool,
     aborted: bool,
@@ -38,6 +44,9 @@ impl PacketReorderQueue {
             state: Mutex::new(ReorderState {
                 next_seq: 0,
                 packets: BTreeMap::new(),
+                buffered_bytes: 0,
+                activity_epoch: 0,
+                attached: false,
                 eof_seq: None,
                 eof: false,
                 aborted: false,
@@ -45,6 +54,21 @@ impl PacketReorderQueue {
             read_notify: Notify::new(),
             space_notify: Notify::new(),
         })
+    }
+
+    #[inline]
+    pub fn activity_epoch(&self) -> u64 {
+        self.state.lock().activity_epoch
+    }
+
+    /// Marks this queue as attached to a live `GET` downlink consumer, lifting the pre-attach orphan byte cap.
+    pub fn mark_attached(&self) {
+        let mut guard = self.state.lock();
+        if !guard.attached {
+            guard.attached = true;
+            drop(guard);
+            self.space_notify.notify_waiters();
+        }
     }
 
     /// Inserts packet `seq` into the reorder tree, waiting asynchronously if out-of-order buffer is full.
@@ -69,9 +93,20 @@ impl PacketReorderQueue {
                 if seq < guard.next_seq {
                     bail!("duplicate or stale XHTTP packet seq {seq} < {}", guard.next_seq);
                 }
-                // Always allow `seq == next_seq` immediately so head-of-line gap can close without deadlock!
-                if seq == guard.next_seq || guard.packets.len() < self.max_buffered_posts {
-                    guard.packets.insert(seq, payload);
+                let within_orphan_cap = guard.attached
+                    || guard.buffered_bytes == 0
+                    || guard.buffered_bytes.saturating_add(payload.len())
+                        <= MAX_UNATTACHED_QUEUE_BYTES;
+                // Always allow `seq == next_seq` once attached (or within pre-attach byte cap) so head-of-line gap can close without deadlock!
+                if within_orphan_cap
+                    && (seq == guard.next_seq || guard.packets.len() < self.max_buffered_posts)
+                {
+                    let added_len = payload.len();
+                    if let Some(prev) = guard.packets.insert(seq, payload) {
+                        guard.buffered_bytes = guard.buffered_bytes.saturating_sub(prev.len());
+                    }
+                    guard.buffered_bytes = guard.buffered_bytes.saturating_add(added_len);
+                    guard.activity_epoch = guard.activity_epoch.wrapping_add(1);
                     let wake_reader = guard.packets.contains_key(&guard.next_seq);
                     drop(guard);
                     if wake_reader {
@@ -99,7 +134,11 @@ impl PacketReorderQueue {
             bail!("XHTTP EOF seq {seq} exceeds existing EOF {prev}");
         }
         guard.eof_seq = Some(seq);
-        let _ = guard.packets.split_off(&seq);
+        guard.activity_epoch = guard.activity_epoch.wrapping_add(1);
+        let dropped = guard.packets.split_off(&seq);
+        for b in dropped.values() {
+            guard.buffered_bytes = guard.buffered_bytes.saturating_sub(b.len());
+        }
         if guard.next_seq >= seq {
             guard.eof = true;
         }
@@ -121,13 +160,22 @@ impl PacketReorderQueue {
                 if guard.eof || guard.aborted {
                     bail!("XHTTP upload session closed");
                 }
-                if guard.packets.len() < self.max_buffered_posts {
+                let within_orphan_cap = guard.attached
+                    || guard.buffered_bytes == 0
+                    || guard.buffered_bytes.saturating_add(payload.len())
+                        <= MAX_UNATTACHED_QUEUE_BYTES;
+                if within_orphan_cap && guard.packets.len() < self.max_buffered_posts {
                     let seq = guard
                         .packets
                         .last_key_value()
                         .map(|(&k, _)| k + 1)
                         .unwrap_or(guard.next_seq);
-                    guard.packets.insert(seq, payload);
+                    let added_len = payload.len();
+                    if let Some(prev) = guard.packets.insert(seq, payload) {
+                        guard.buffered_bytes = guard.buffered_bytes.saturating_sub(prev.len());
+                    }
+                    guard.buffered_bytes = guard.buffered_bytes.saturating_add(added_len);
+                    guard.activity_epoch = guard.activity_epoch.wrapping_add(1);
                     drop(guard);
                     self.read_notify.notify_one();
                     return Ok(());
@@ -150,6 +198,7 @@ impl PacketReorderQueue {
         let mut guard = self.state.lock();
         guard.aborted = true;
         guard.packets.clear();
+        guard.buffered_bytes = 0;
         drop(guard);
         self.read_notify.notify_waiters();
         self.space_notify.notify_waiters();
@@ -180,6 +229,7 @@ impl PacketReorderQueue {
             return Ok(Some(Bytes::new()));
         }
         if let Some(bytes) = guard.packets.remove(&target_seq) {
+            guard.buffered_bytes = guard.buffered_bytes.saturating_sub(bytes.len());
             guard.next_seq += 1;
             if guard.eof_seq.is_some_and(|eof_s| guard.next_seq >= eof_s) {
                 guard.eof = true;

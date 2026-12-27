@@ -2503,13 +2503,13 @@ pub async fn complete_native_ech_tls13_server_handshake(
             let msg_len = ((cli_hs_buf[1] as usize) << 16)
                 | ((cli_hs_buf[2] as usize) << 8)
                 | (cli_hs_buf[3] as usize);
+            if msg_type != 0x14 || msg_len != expected_cli_fin.len() {
+                bail!("unexpected handshake message 0x{msg_type:02x} (expected Client Finished)");
+            }
             if cli_hs_buf.len() < 4 + msg_len {
                 break;
             }
             let msg = cli_hs_buf.split_to(4 + msg_len);
-            if msg_type != 0x14 || msg_len != expected_cli_fin.len() {
-                bail!("unexpected handshake message 0x{msg_type:02x} (expected Client Finished)");
-            }
             let mut diff = 0u8;
             for i in 0..expected_cli_fin.len() {
                 diff |= msg[4 + i] ^ expected_cli_fin[i];

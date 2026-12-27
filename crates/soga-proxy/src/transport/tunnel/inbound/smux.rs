@@ -244,13 +244,10 @@ impl SmuxStreamState {
         if guard.local_closed || guard.tunnel_closed {
             return Ok(false);
         }
-        if guard.rx_buffered_bytes.saturating_add(len) > SMUX_MAX_STREAM_BUFFER
-            || self
-                .session_buffered
-                .load(Ordering::Acquire)
-                .saturating_add(len)
-                > SMUX_MAX_SESSION_BUFFER
-        {
+        // Smux v2 enforces strict per-stream flow control (`SMUX_DEFAULT_WINDOW = 256 KiB`,
+        // `SMUX_MAX_STREAM_BUFFER = 4 MiB`); do not kill new v2 streams on `SMUX_MAX_SESSION_BUFFER`
+        // (`16 MiB` = 64 * `256 KiB`) when sibling streams hold valid advertised window bytes.
+        if guard.rx_buffered_bytes.saturating_add(len) > SMUX_MAX_STREAM_BUFFER {
             drop(guard);
             self.fail_overflow("Smux v2 stream exceeded 4 MiB bounded receive buffer");
             return Err(());

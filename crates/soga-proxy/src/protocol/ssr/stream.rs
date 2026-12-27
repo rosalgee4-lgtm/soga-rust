@@ -12,7 +12,9 @@ use soga_crypto::stream::{StreamCipher, StreamCipherKind};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::SsrCipher;
-use super::aes128::{AuthAes128Codec, SSR_AES128_MAX_CHUNK_PAYLOAD, encode_client_first_frame};
+use super::aes128::{
+    AuthAes128Codec, SSR_AES128_MAX_CHUNK_PAYLOAD, encode_client_first_frame_with_key,
+};
 use super::auth::SsrMacKind;
 use super::chain::AuthChainCodec;
 use crate::buffer::{DEFAULT_BUFFER_SIZE, SlidingReadBuf};
@@ -92,7 +94,7 @@ pub(crate) struct PendingAes128ClientFirst {
     pub client_iv: Vec<u8>,
     pub node_key: Vec<u8>,
     pub uid: u32,
-    pub user_password: String,
+    pub user_key: SmallVec<[u8; 32]>,
     pub client_id: u32,
     pub conn_id: u32,
 }
@@ -455,12 +457,12 @@ impl<S> SsrStream<S> {
             .take()
             .expect("pending aes128 client first write");
         let first_take = plain.len().min(SSR_AES128_MAX_CHUNK_PAYLOAD);
-        let (first_frame, _) = encode_client_first_frame(
+        let (first_frame, _) = encode_client_first_frame_with_key(
             pending.mac_kind,
             &pending.client_iv,
             &pending.node_key,
             pending.uid,
-            &pending.user_password,
+            &pending.user_key,
             pending.client_id,
             pending.conn_id,
             &plain[..first_take],

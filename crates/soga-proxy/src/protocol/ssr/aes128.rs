@@ -243,6 +243,33 @@ pub fn encode_client_first_frame(
     initial_payload: &[u8],
 ) -> Result<(BytesMut, SmallVec<[u8; 20]>)> {
     let user_key = aes128_user_key(mac_kind, user_password);
+    let (out, _) = encode_client_first_frame_with_key(
+        mac_kind,
+        client_iv,
+        node_key,
+        uid,
+        &user_key,
+        client_id,
+        connection_id,
+        initial_payload,
+    )?;
+    Ok((out, user_key))
+}
+
+/// Encodes the client's first `auth_aes128_md5` / `auth_aes128_sha1` handshake frame using a
+/// pre-derived `user_key` (`MD5/SHA1(user_password)` when `protocol_param` is configured, or
+/// `node_key` directly when `protocol_param` is empty).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_client_first_frame_with_key(
+    mac_kind: SsrMacKind,
+    client_iv: &[u8],
+    node_key: &[u8],
+    uid: u32,
+    user_key: &[u8],
+    client_id: u32,
+    connection_id: u32,
+    initial_payload: &[u8],
+) -> Result<(BytesMut, SmallVec<[u8; 32]>)> {
     let rand_len: u16 = rand::thread_rng().gen_range(1..=32);
     let pack_len = 31 + usize::from(rand_len) + initial_payload.len() + 4;
     if pack_len > usize::from(u16::MAX) {
@@ -253,8 +280,8 @@ pub fn encode_client_first_frame(
     node_mac_key.extend_from_slice(client_iv);
     node_mac_key.extend_from_slice(node_key);
 
-    let mut pack0_mac_key: SmallVec<[u8; 24]> = SmallVec::with_capacity(user_key.len() + 4);
-    pack0_mac_key.extend_from_slice(&user_key);
+    let mut pack0_mac_key: SmallVec<[u8; 36]> = SmallVec::with_capacity(user_key.len() + 4);
+    pack0_mac_key.extend_from_slice(user_key);
     pack0_mac_key.extend_from_slice(&0u32.to_le_bytes());
 
     let check_head: u8 = rand::random();
@@ -268,7 +295,7 @@ pub fn encode_client_first_frame(
         pack_or_overhead: pack_len as u16,
         rand_or_reserve: rand_len,
     };
-    let enc_auth = auth_data.encrypt(&user_key, mac_kind.salt_str())?;
+    let enc_auth = auth_data.encrypt(user_key, mac_kind.salt_str())?;
 
     let mut out = BytesMut::with_capacity(pack_len);
     out.put_u8(check_head);
@@ -288,7 +315,7 @@ pub fn encode_client_first_frame(
     let full_mac = mac_kind.compute(&pack0_mac_key, &[&out[..]]);
     out.extend_from_slice(&full_mac[0..4]);
 
-    Ok((out, user_key))
+    Ok((out, SmallVec::from_slice(user_key)))
 }
 
 pub struct DecodedAes128Handshake {

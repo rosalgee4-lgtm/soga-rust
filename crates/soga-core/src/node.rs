@@ -513,6 +513,7 @@ impl NodeRuntime {
             dispatcher,
             retired_handlers,
             conn_cancel,
+            deferred_prev_for_disjoint_rebind,
         ) = if let Some(prev) = existing {
             if let Err(err) = prevalidate_node_inbound_config(
                 spec,
@@ -527,7 +528,20 @@ impl NodeRuntime {
                 }
                 return Err(err);
             }
-            prev.shutdown_listeners_only().await;
+            let target_ports = crate::inbound::expand_target_ports(&panel_data.node).unwrap_or_default();
+            let old_ports = prev
+                .inbound
+                .lock()
+                .await
+                .as_ref()
+                .map_or_else(Vec::new, |r| r.claimed_ports());
+            let ports_disjoint =
+                !old_ports.is_empty() && !target_ports.iter().any(|p| old_ports.contains(p));
+            if !ports_disjoint {
+                prev.shutdown_listeners_only().await;
+            } else if let Some(ref running) = *prev.inbound.lock().await {
+                running.update_users(&users);
+            }
             prev.apply_hot_policy_and_users(&conf, panel_data, &users, compiled_panel_dns);
 
             let (reused_conn_cancel, reused_dispatcher) = if prev.conn_cancel.is_cancelled() {
@@ -557,6 +571,7 @@ impl NodeRuntime {
                 reused_dispatcher,
                 Arc::clone(&prev.retired_handlers),
                 reused_conn_cancel,
+                ports_disjoint.then_some(prev),
             )
         } else {
             let fresh_conn_cancel = services.cancel.child_token();
@@ -621,11 +636,12 @@ impl NodeRuntime {
                 disp,
                 Arc::new(Mutex::new(Vec::new())),
                 fresh_conn_cancel,
+                None,
             )
         };
 
         let listener_cancel = conn_cancel.child_token();
-        let running_inbound = start_node_inbound(
+        let running_inbound = match start_node_inbound(
             spec,
             &conf,
             &panel_data.node,
@@ -636,7 +652,23 @@ impl NodeRuntime {
             Arc::clone(&dispatcher),
             listener_cancel.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(inbound) => {
+                if let Some(prev) = deferred_prev_for_disjoint_rebind {
+                    prev.shutdown_listeners_only().await;
+                }
+                inbound
+            }
+            Err(err) => {
+                if let Some(prev) = deferred_prev_for_disjoint_rebind
+                    && let Some(ref running) = *prev.inbound.lock().await
+                {
+                    running.update_users(&users);
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Arc::new(Self {
             spec,
@@ -960,9 +992,8 @@ mod tests {
             "prevalidation failure must keep existing listeners online"
         );
 
-        // 2. Simulate genuine post-prevalidation OS bind failure (target port exclusively occupied
-        //    by a non-SO_REUSEPORT listener) which shuts down `runtime1`'s listeners and then fails `bind`,
-        //    and verify reverting back to `valid_panel` recovers listeners cleanly!
+        // 2a. `#49`: Disjoint target port occupied by another OS process MUST fail `bind`
+        //     BEFORE shutting down `runtime1`'s active listeners on `node_port`!
         let occupied_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let occupied_port = occupied_listener.local_addr().unwrap().port();
         let mut occupied_panel = valid_panel.clone();
@@ -974,12 +1005,16 @@ mod tests {
         assert!(failed.is_err());
         drop(occupied_listener);
         assert!(
-            runtime1.inbound.lock().await.is_none(),
-            "post-prevalidation OS bind failure already shut down prev listeners"
+            runtime1.inbound.lock().await.is_some(),
+            "disjoint port OS bind failure must keep existing listeners online (#49)"
         );
 
-        // Revert panel config back to `valid_panel` (`next_topology == prev.topology`)!
-        // Fast path MUST NOT return the listener-less `runtime1`; it must rebind and restore listeners!
+        // 2b. Simulate post-shutdown listener loss (`inbound == None`, e.g. failed same-port rebind),
+        //     and verify reverting back to `valid_panel` (`next_topology == prev.topology`)
+        //     does NOT return the listener-less `runtime1`, but rebinds and restores listeners!
+        runtime1.shutdown_listeners_only().await;
+        assert!(runtime1.inbound.lock().await.is_none());
+
         let recovered =
             NodeRuntime::spawn_or_reconcile(Some(&runtime1), spec, &valid_panel, &services)
                 .await

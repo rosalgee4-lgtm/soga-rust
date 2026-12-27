@@ -288,12 +288,16 @@ pub fn parse_config_and_users(
                 }
             }
             "file" | "manual" => {
-                node.cert_mode_override = Some("file".to_owned());
-                if !ts.cert_file.trim().is_empty() {
-                    node.cert_file_override = Some(ts.cert_file.trim().to_owned());
-                }
-                if !ts.key_file.trim().is_empty() {
-                    node.key_file_override = Some(ts.key_file.trim().to_owned());
+                let cf = ts.cert_file.trim();
+                let kf = ts.key_file.trim();
+                if !cf.is_empty() || !kf.is_empty() {
+                    node.cert_mode_override = Some("file".to_owned());
+                    if !cf.is_empty() {
+                        node.cert_file_override = Some(cf.to_owned());
+                    }
+                    if !kf.is_empty() {
+                        node.key_file_override = Some(kf.to_owned());
+                    }
                 }
             }
             "self" => {

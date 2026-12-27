@@ -1793,10 +1793,15 @@ im_quick_config() {
         old_nodes="$(conf_get "$tmp" nodes 2>/dev/null || true)"
         trim_to old_nodes "$old_nodes"
         if [[ -n "$old_nodes" ]]; then
-            if ! conf_set "$tmp" nodes ""; then
-                rm -f "$tmp"
-                fail "写入 $f 失败"
-                return 1
+            printf_color "$YELLOW" "检测到原配置存在多节点配置 nodes=%s（优先级高于 node_id/server_type）" "$old_nodes"
+            if confirm "是否清空 nodes= 以使用本次单节点配置？" n; then
+                if ! conf_set "$tmp" nodes ""; then
+                    rm -f "$tmp"
+                    fail "写入 $f 失败"
+                    return 1
+                fi
+            else
+                old_nodes=""
             fi
         fi
         if ! cat "$tmp" >"$f"; then
@@ -1806,7 +1811,7 @@ im_quick_config() {
         fi
         rm -f "$tmp"
         if [[ -n "$old_nodes" ]]; then
-            printf_color "$YELLOW" "提示: 检测到原配置存在非空 nodes=%s，已自动清空 nodes= 以使 node_id/server_type 生效" "$old_nodes"
+            printf_color "$YELLOW" "提示: 已清空 nodes= 以使 node_id/server_type 生效\n"
         fi
     else
         if ! mkdir -p "$(conf_dir "$CUR_INSTANCE")" || ! format_conf "$(conf_dir "$CUR_INSTANCE")" >"$f"; then
@@ -2045,6 +2050,10 @@ mm_add_instance() {
     fi
     target_conf="$(conf_path "$n")"
     if [[ -e "$target_conf" ]]; then
+        if [[ -f "$target_conf" ]]; then
+            cp -f "$target_conf" "${target_conf}.bak" 2>/dev/null || true
+            printf_color "$YELLOW" "提示: 已将已有残留配置备份至 %s.bak\n" "$target_conf"
+        fi
         if ! mkdir -p "$(conf_dir "$n")" || ! cat "$tmp" >"$target_conf"; then
             rm -f "$tmp"
             fail "写入 $target_conf 失败"

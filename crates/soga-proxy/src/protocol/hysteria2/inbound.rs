@@ -94,7 +94,17 @@ fn build_quic_crypto(
     if !tls.alpn_protocols.iter().any(|p| p == b"h3") {
         tls.alpn_protocols.insert(0, b"h3".to_vec());
     }
-    let quic_cfg = Arc::new(QuicServerConfig::try_from(tls)?);
+    let tls_arc = Arc::new(tls);
+    // Validate upfront that `rustls::ServerConfig` permits TLS 1.3 QUIC sessions;
+    // `QuicServerConfig::try_from` alone does not verify enabled protocol versions,
+    // which would otherwise panic inside `quinn-proto` on the first incoming QUIC packet.
+    rustls::quic::ServerConnection::new(
+        Arc::clone(&tls_arc),
+        rustls::quic::Version::V1,
+        Vec::new(),
+    )
+    .map_err(|e| anyhow::anyhow!("Hysteria2 QUIC requires TLS 1.3 enabled in TLS config: {e}"))?;
+    let quic_cfg = Arc::new(QuicServerConfig::try_from(tls_arc)?);
     if let Some(ech_interceptor) = ech {
         Ok(Arc::new(
             EchQuicServerConfig::new(quic_cfg, Arc::clone(ech_interceptor))
@@ -511,5 +521,33 @@ impl InboundProtocolHandler for Hysteria2Inbound {
                 "hysteria2 operates natively over QUIC/UDP endpoints via Hysteria2Inbound::start_listener"
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::tls::ring_crypto_provider;
+
+    #[test]
+    fn test_hysteria2_rejects_tls12_only_server_config_without_panic() {
+        let provider = ring_crypto_provider();
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()),
+        );
+        let tls12_only = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let err = match build_quic_crypto(&tls12_only, None) {
+            Ok(_) => panic!("TLS 1.2-only ServerConfig must be rejected upfront for QUIC/Hysteria2"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("TLS 1.3"), "unexpected error: {err}");
     }
 }

@@ -516,6 +516,22 @@ impl Router {
             )
         };
 
+        // Warn operator when non-empty `[[routes]]` has neither `default_out` nor an unrestricted catch-all rule
+        if !entries.is_empty() && !has_explicit_default_out {
+            let has_global_catch_all = entries.iter().any(|e| {
+                e.proto_mask == RouteProtoMask::Both
+                    && e.match_all
+                    && e.node_ids.is_empty()
+                    && !e.has_matcher_rules
+            });
+            if !has_global_catch_all {
+                warn!(
+                    "routes.toml defines {} route rule(s) without `default_out` or a global `*` catch-all rule; unmatched connections will be closed",
+                    entries.len()
+                );
+            }
+        }
+
         // 4. Spawn staggered background health checkers only if a Tokio runtime is active
         let health_tasks =
             if !health_targets.is_empty() && tokio::runtime::Handle::try_current().is_ok() {

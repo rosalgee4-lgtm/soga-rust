@@ -947,7 +947,12 @@ impl Dispatcher {
 
                     let result = match verdict {
                         AuditVerdict::Allow { resolved_ips } => {
-                            let candidate_ips = if use_direct_target_dial {
+                            let candidate_ips = if use_direct_target_dial
+                                && (matches!(
+                                    direct_dns_strategy,
+                                    DnsStrategy::Ipv4Only | DnsStrategy::Ipv6Only
+                                ) || direct_dns_strategy != global_dns_strategy)
+                            {
                                 order_ips_for_strategy(&resolved_ips, direct_dns_strategy)
                             } else {
                                 resolved_ips

@@ -5,9 +5,7 @@ pub mod range;
 use anyhow::{Result, bail};
 
 pub use inbound::upload::{PacketReorderQueue, XhttpUploadStream};
-pub use inbound::{
-    MAX_TOTAL_XHTTP_SESSIONS, XhttpInbound, XhttpSessionHub, accept_xhttp_multiplexed,
-};
+pub use inbound::{XhttpInbound, XhttpSessionHub, accept_xhttp_multiplexed};
 pub use outbound::{XhttpOutbound, XmuxPoolConfig};
 pub use range::{
     MetadataPlacement, ParsedXhttpRequestMeta, UplinkDataPlacement, apply_xhttp_downlink_headers,

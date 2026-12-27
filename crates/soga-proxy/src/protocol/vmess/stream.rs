@@ -1,6 +1,6 @@
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
@@ -38,7 +38,6 @@ pub struct VmessStream<S> {
     server_pending_resp: Option<Vec<u8>>,
     write_wire_buf: BytesMut,
     write_offset: usize,
-    write_waker: Option<Waker>,
     eof_queued: bool,
     client_resp_state: ClientRespState,
 }
@@ -48,17 +47,6 @@ impl<S> VmessStream<S> {
     /// into the very first outbound write/flush.
     pub fn new_server_from_parts(inner: S, req: &VmessRequestHeader) -> Result<Self> {
         let (resp_key, resp_iv) = req.response_keys();
-        let resp_hdr = if req.is_aead {
-            encode_aead_response_header(&req.body_key, &req.body_iv, req.resp_auth_v, req.options)?
-        } else {
-            encode_legacy_md5_response_header(
-                &req.body_key,
-                &req.body_iv,
-                req.resp_auth_v,
-                req.options,
-            )?
-        };
-
         let reader = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
@@ -68,7 +56,7 @@ impl<S> VmessStream<S> {
             &req.body_iv,
             true,
         )?;
-        let writer = VmessBodyCodec::with_auth_len_keys(
+        let mut writer = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
             &resp_key,
@@ -77,6 +65,21 @@ impl<S> VmessStream<S> {
             &req.body_iv,
             false,
         )?;
+        let resp_hdr = if req.is_aead {
+            encode_aead_response_header(&req.body_key, &req.body_iv, req.resp_auth_v, req.options)?
+        } else if writer.is_aes128_cfb() {
+            // Legacy MD5 response header + `aes-128-cfb` body share a single continuous CFB stream
+            let mut hdr = vec![req.resp_auth_v, req.options, 0x00, 0x00];
+            writer.apply_cfb_prefix_in_place(&mut hdr);
+            hdr
+        } else {
+            encode_legacy_md5_response_header(
+                &req.body_key,
+                &req.body_iv,
+                req.resp_auth_v,
+                req.options,
+            )?
+        };
 
         let write_wire_buf = BytesMut::with_capacity(resp_hdr.len() + 4096);
 
@@ -90,7 +93,6 @@ impl<S> VmessStream<S> {
             server_pending_resp: Some(resp_hdr),
             write_wire_buf,
             write_offset: 0,
-            write_waker: None,
             eof_queued: false,
             client_resp_state: ClientRespState::Ready,
         })
@@ -128,7 +130,6 @@ impl<S> VmessStream<S> {
             server_pending_resp: None,
             write_wire_buf: BytesMut::with_capacity(16 * 1024),
             write_offset: 0,
-            write_waker: None,
             eof_queued: false,
             client_resp_state: ClientRespState::Pending {
                 req_body_key: req.body_key,
@@ -138,13 +139,6 @@ impl<S> VmessStream<S> {
                 buf: SlidingReadBuf::with_capacity(64),
             },
         })
-    }
-
-    #[inline]
-    fn set_write_waker(&mut self, waker: &Waker) {
-        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
-            self.write_waker = Some(waker.clone());
-        }
     }
 }
 
@@ -236,6 +230,11 @@ impl<S: AsyncRead + Unpin> VmessStream<S> {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
                 }
+            }
+            if self.reader.is_aes128_cfb() {
+                // Advance `self.reader`'s continuous response CFB cipher past the legacy response header
+                let mut hdr_copy = sbuf.as_slice()[..total_len].to_vec();
+                self.reader.apply_cfb_prefix_in_place(&mut hdr_copy);
             }
             sbuf.consume(total_len);
             if !sbuf.is_empty() {
@@ -361,11 +360,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if (!this.write_wire_buf.is_empty() || this.server_pending_resp.is_some())
-            && let Some(waker) = &this.write_waker
-        {
-            waker.wake_by_ref();
-        }
 
         if !matches!(this.client_resp_state, ClientRespState::Ready) {
             match this.poll_client_resp_header(cx) {
@@ -434,19 +428,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
         if this.write_wire_buf.len() >= 32 * 1024 {
             match this.poll_drain_write_buf(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => {
-                    this.write_waker = None;
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    return Poll::Pending;
-                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
             }
         }
 
         if buf.is_empty() {
-            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -459,16 +446,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
             .writer
             .encode_payload(&buf[..take], &mut this.write_wire_buf)
         {
-            this.write_waker = None;
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
         }
 
         // Attempt immediate non-blocking drain
         if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx) {
-            this.write_waker = None;
             return Poll::Ready(Err(e));
         }
-        this.write_waker = None;
         Poll::Ready(Ok(take))
     }
 
@@ -478,24 +462,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
             this.write_wire_buf.extend_from_slice(&resp_hdr);
         }
         match this.poll_drain_write_buf(cx) {
-            Poll::Ready(Ok(())) => match Pin::new(&mut this.inner).poll_flush(cx) {
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    Poll::Pending
-                }
-                Poll::Ready(res) => {
-                    this.write_waker = None;
-                    Poll::Ready(res)
-                }
-            },
-            Poll::Ready(Err(e)) => {
-                this.write_waker = None;
-                Poll::Ready(Err(e))
-            }
-            Poll::Pending => {
-                this.set_write_waker(cx.waker());
-                Poll::Pending
-            }
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -506,30 +475,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
         }
         if !this.eof_queued {
             if let Err(e) = this.writer.encode_eof(&mut this.write_wire_buf) {
-                this.write_waker = None;
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
             }
             this.eof_queued = true;
         }
         match this.poll_drain_write_buf(cx) {
-            Poll::Ready(Ok(())) => match Pin::new(&mut this.inner).poll_shutdown(cx) {
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    Poll::Pending
-                }
-                Poll::Ready(res) => {
-                    this.write_waker = None;
-                    Poll::Ready(res)
-                }
-            },
-            Poll::Ready(Err(e)) => {
-                this.write_waker = None;
-                Poll::Ready(Err(e))
-            }
-            Poll::Pending => {
-                this.set_write_waker(cx.waker());
-                Poll::Pending
-            }
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -558,16 +511,6 @@ struct VmessUdpWriter<W> {
 impl<S: AsyncStream + 'static> VmessUdpDatagram<S> {
     pub fn new_server(inner: S, req: &VmessRequestHeader) -> Result<Self> {
         let (resp_key, resp_iv) = req.response_keys();
-        let resp_hdr = if req.is_aead {
-            encode_aead_response_header(&req.body_key, &req.body_iv, req.resp_auth_v, req.options)?
-        } else {
-            encode_legacy_md5_response_header(
-                &req.body_key,
-                &req.body_iv,
-                req.resp_auth_v,
-                req.options,
-            )?
-        };
         let reader_codec = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
@@ -577,7 +520,7 @@ impl<S: AsyncStream + 'static> VmessUdpDatagram<S> {
             &req.body_iv,
             true,
         )?;
-        let writer_codec = VmessBodyCodec::with_auth_len_keys(
+        let mut writer_codec = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
             &resp_key,
@@ -586,6 +529,20 @@ impl<S: AsyncStream + 'static> VmessUdpDatagram<S> {
             &req.body_iv,
             false,
         )?;
+        let resp_hdr = if req.is_aead {
+            encode_aead_response_header(&req.body_key, &req.body_iv, req.resp_auth_v, req.options)?
+        } else if writer_codec.is_aes128_cfb() {
+            let mut hdr = vec![req.resp_auth_v, req.options, 0x00, 0x00];
+            writer_codec.apply_cfb_prefix_in_place(&mut hdr);
+            hdr
+        } else {
+            encode_legacy_md5_response_header(
+                &req.body_key,
+                &req.body_iv,
+                req.resp_auth_v,
+                req.options,
+            )?
+        };
 
         let (rh, wh) = tokio::io::split(inner);
         let mut init_write_buf = BytesMut::with_capacity(resp_hdr.len() + 2048);
@@ -695,7 +652,11 @@ impl<S: AsyncStream + 'static> AsyncDatagram for VmessUdpDatagram<S> {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
                     {
                         Some(consumed) => {
-                            let _ = guard.wire_buf.split_to(consumed);
+                            let hdr_bytes = guard.wire_buf.split_to(consumed);
+                            if !is_aead && guard.codec.is_aes128_cfb() {
+                                let mut hdr_copy = hdr_bytes.to_vec();
+                                guard.codec.apply_cfb_prefix_in_place(&mut hdr_copy);
+                            }
                             guard.client_resp_pending = None;
                         }
                         None => {
@@ -810,5 +771,104 @@ mod tests {
             .unwrap();
         w_task.await.unwrap();
         assert_eq!(downloaded, expected);
+    }
+
+    #[tokio::test]
+    async fn test_vmess_single_task_backpressure_never_self_wakes_and_auth_len_padding_plus_cfb() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake, Waker};
+        use crate::protocol::vmess::OPT_GLOBAL_PADDING;
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. P1: Single-task poll_write (backpressured) + poll_read (idle) MUST NOT self-wake!
+        let req_p1 = VmessRequestHeader {
+            version: VMESS_VERSION,
+            body_iv: [0x31u8; 16],
+            body_key: [0x42u8; 16],
+            resp_auth_v: 0x55,
+            options: OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH,
+            security: VmessSecurity::Aes128Gcm,
+            command: VmessCommand::Tcp,
+            target: TargetAddr::new("p1.vmess.test", 443),
+            is_aead: true,
+        };
+        let (_c_idle, s_backpressured) = tokio::io::duplex(64);
+        let mut srv_p1 = VmessStream::new_server_from_parts(s_backpressured, &req_p1).unwrap();
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // Queue 4 KiB into `srv_p1` so `write_wire_buf` remains non-empty on `duplex(64)`
+        let big = vec![0xABu8; 4096];
+        assert!(matches!(Pin::new(&mut srv_p1).poll_write(&mut cx, &big), Poll::Ready(Ok(4096))));
+        assert!(matches!(Pin::new(&mut srv_p1).poll_flush(&mut cx), Poll::Pending));
+        let before = counter.0.load(Ordering::SeqCst);
+        let mut rbuf_arr = [0u8; 128];
+        let mut rbuf = ReadBuf::new(&mut rbuf_arr);
+        assert!(matches!(Pin::new(&mut srv_p1).poll_read(&mut cx, &mut rbuf), Poll::Pending));
+        assert_eq!(counter.0.load(Ordering::SeqCst), before, "poll_read must not self-wake on pending write_wire_buf");
+
+        // 2. #88: Multi-chunk `OPT_GLOBAL_PADDING | OPT_CHUNK_MASKING | OPT_AUTHENTICATED_LENGTH` roundtrip!
+        let payload_50k: Vec<u8> = (0..50_000usize).map(|i| (i % 251) as u8).collect();
+        let (c_al, s_al) = tokio::io::duplex(128 * 1024);
+        let mut cli_al = VmessStream::new_client_from_parts(c_al, &req_p1).unwrap();
+        let mut srv_al = VmessStream::new_server_from_parts(s_al, &req_p1).unwrap();
+        let exp_al = payload_50k.clone();
+        let srv_t = tokio::spawn(async move {
+            let mut up = Vec::new();
+            srv_al.read_to_end(&mut up).await.unwrap();
+            assert_eq!(up, exp_al);
+            srv_al.write_all(&up).await.unwrap();
+            srv_al.shutdown().await.unwrap();
+        });
+        cli_al.write_all(&payload_50k).await.unwrap();
+        cli_al.shutdown().await.unwrap();
+        let mut down_al = Vec::new();
+        cli_al.read_to_end(&mut down_al).await.unwrap();
+        assert_eq!(down_al, payload_50k);
+        srv_t.await.unwrap();
+
+        // 3. #121: `VmessSecurity::Aes128Cfb` multi-chunk roundtrip in BOTH AEAD-header and legacy-MD5 modes!
+        for is_aead in [true, false] {
+            let req_cfb = VmessRequestHeader {
+                version: VMESS_VERSION,
+                body_iv: [0x61u8; 16],
+                body_key: [0x72u8; 16],
+                resp_auth_v: 0x88,
+                options: OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING,
+                security: VmessSecurity::Aes128Cfb,
+                command: VmessCommand::Tcp,
+                target: TargetAddr::new("cfb.vmess.test", 443),
+                is_aead,
+            };
+            let (c_cfb, s_cfb) = tokio::io::duplex(128 * 1024);
+            let mut cli_cfb = VmessStream::new_client_from_parts(c_cfb, &req_cfb).unwrap();
+            let mut srv_cfb = VmessStream::new_server_from_parts(s_cfb, &req_cfb).unwrap();
+            let data_cfb: Vec<u8> = (0..40_000usize).map(|i| ((i * 7) & 0xFF) as u8).collect();
+            let exp_cfb = data_cfb.clone();
+            let st = tokio::spawn(async move {
+                let mut got = Vec::new();
+                srv_cfb.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, exp_cfb);
+                srv_cfb.write_all(&got).await.unwrap();
+                srv_cfb.shutdown().await.unwrap();
+            });
+            cli_cfb.write_all(&data_cfb).await.unwrap();
+            cli_cfb.shutdown().await.unwrap();
+            let mut reply_cfb = Vec::new();
+            cli_cfb.read_to_end(&mut reply_cfb).await.unwrap();
+            assert_eq!(reply_cfb, data_cfb);
+            st.await.unwrap();
+        }
     }
 }

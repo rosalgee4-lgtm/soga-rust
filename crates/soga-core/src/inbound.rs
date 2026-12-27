@@ -152,6 +152,16 @@ impl PortClaimsGuard {
             }
         }
     }
+
+    fn ports(&self) -> Vec<u16> {
+        let mut out = Vec::with_capacity(self.claims.len());
+        for &(port, _, _) in &self.claims {
+            if !out.contains(&port) {
+                out.push(port);
+            }
+        }
+        out
+    }
 }
 
 impl Drop for PortClaimsGuard {
@@ -250,6 +260,11 @@ impl RunningInbound {
     #[inline]
     pub fn has_reloadable_tls_layer(&self) -> bool {
         self.tls_layer.is_some() || !self._hy2_guards.is_empty()
+    }
+
+    /// Returns the distinct host ports currently claimed by this running inbound.
+    pub(crate) fn claimed_ports(&self) -> Vec<u16> {
+        self.port_claims.ports()
     }
 
     /// Propagates updated active users to the running inbound protocol handler without dropping sockets.
@@ -806,6 +821,10 @@ enum PreparedNodeInbound {
     },
 }
 
+pub(crate) fn expand_target_ports(panel_node: &PanelNodeConfig) -> Result<Vec<u16>> {
+    expand_node_ports(panel_node)
+}
+
 /// Validates and constructs all protocol/transport layers in pure memory without binding any sockets.
 fn prepare_node_inbound_plan(
     spec: NodeSpec,
@@ -816,6 +835,18 @@ fn prepare_node_inbound_plan(
     ip_cache: Arc<IpUserCache>,
 ) -> Result<PreparedNodeInbound> {
     let ports = expand_node_ports(panel_node)?;
+
+    let is_quic_inbound = spec.server_type == ServerType::Hysteria
+        || (!conf.tunnel.enable && panel_node.transport == TransportKind::Quic)
+        || (conf.tunnel.enable && conf.tunnel.tunnel_type.trim().eq_ignore_ascii_case("quic"));
+    if is_quic_inbound {
+        let max_ver = conf.tls.tls_max_version.trim();
+        if !max_ver.is_empty() && max_ver != "1.3" {
+            bail!(
+                "QUIC / Hysteria2 requires TLS 1.3, incompatible with tls_max_version={max_ver}"
+            );
+        }
+    }
 
     // Branch 1: Hysteria2 QUIC + HTTP/3 + Salamander Inbound
     if spec.server_type == ServerType::Hysteria
@@ -1959,47 +1990,110 @@ const UDP_PP_CACHE_CAPACITY: usize = 8192;
 const UDP_PP_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
+struct UdpPpPeerCacheInner {
+    seq: u64,
+    entries: HashMap<SocketAddr, (SocketAddr, Instant, u64)>,
+    order: std::collections::VecDeque<(u64, SocketAddr)>,
+}
+
+#[derive(Default)]
 struct UdpPpPeerCache {
-    entries: SyncMutex<HashMap<SocketAddr, (SocketAddr, Instant)>>,
+    inner: SyncMutex<UdpPpPeerCacheInner>,
 }
 
 impl UdpPpPeerCache {
-    fn record(&self, wire_peer: SocketAddr, real_peer: SocketAddr, now: Instant) {
-        let mut map = self.entries.lock();
-        if let Some(slot) = map.get_mut(&wire_peer) {
-            *slot = (real_peer, now);
-            return;
-        }
-        if map.len() >= UDP_PP_CACHE_CAPACITY {
-            map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= UDP_PP_CACHE_TTL);
-            if map.len() >= UDP_PP_CACHE_CAPACITY
-                && let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .map(|(k, _)| *k)
-            {
-                map.remove(&oldest_key);
+    fn record(
+        &self,
+        wire_peer: SocketAddr,
+        real_peer: SocketAddr,
+        now: Instant,
+        active_peers: &DashMap<SocketAddr, usize>,
+    ) {
+        let mut g = self.inner.lock();
+        g.seq = g.seq.wrapping_add(1);
+        let seq = g.seq;
+        g.entries.insert(wire_peer, (real_peer, now, seq));
+        g.order.push_back((seq, wire_peer));
+
+        let mut budget = 16usize;
+        while g.entries.len() > UDP_PP_CACHE_CAPACITY && budget > 0 {
+            budget -= 1;
+            let Some((old_seq, old_peer)) = g.order.pop_front() else {
+                break;
+            };
+            let matches_seq = g
+                .entries
+                .get(&old_peer)
+                .is_some_and(|&(_, _, cur_seq)| cur_seq == old_seq);
+            if !matches_seq {
+                continue;
+            }
+            if active_peers.contains_key(&old_peer) {
+                g.seq = g.seq.wrapping_add(1);
+                let refreshed_seq = g.seq;
+                if let Some(slot) = g.entries.get_mut(&old_peer) {
+                    slot.1 = now;
+                    slot.2 = refreshed_seq;
+                }
+                g.order.push_back((refreshed_seq, old_peer));
+            } else {
+                g.entries.remove(&old_peer);
             }
         }
-        map.insert(wire_peer, (real_peer, now));
+
+        if g.order.len() > UDP_PP_CACHE_CAPACITY * 4 {
+            let entries_ref = &g.entries;
+            let filtered: std::collections::VecDeque<(u64, SocketAddr)> = g
+                .order
+                .iter()
+                .copied()
+                .filter(|&(s, k)| entries_ref.get(&k).is_some_and(|&(_, _, cs)| cs == s))
+                .collect();
+            g.order = filtered;
+        }
     }
 
-    fn lookup(&self, wire_peer: &SocketAddr, now: Instant) -> Option<SocketAddr> {
-        let mut map = self.entries.lock();
-        if let Some((real_peer, ts)) = map.get_mut(wire_peer) {
-            if now.saturating_duration_since(*ts) <= UDP_PP_CACHE_TTL {
-                *ts = now;
-                return Some(*real_peer);
+    fn lookup(
+        &self,
+        wire_peer: &SocketAddr,
+        now: Instant,
+        active_peers: &DashMap<SocketAddr, usize>,
+    ) -> Option<SocketAddr> {
+        let mut g = self.inner.lock();
+        let is_active = active_peers.contains_key(wire_peer);
+        if let Some(&(real_peer, ts, _)) = g.entries.get(wire_peer) {
+            if is_active || now.saturating_duration_since(ts) <= UDP_PP_CACHE_TTL {
+                if now.saturating_duration_since(ts) >= Duration::from_secs(30) {
+                    g.seq = g.seq.wrapping_add(1);
+                    let new_seq = g.seq;
+                    if let Some(slot) = g.entries.get_mut(wire_peer) {
+                        slot.1 = now;
+                        slot.2 = new_seq;
+                    }
+                    g.order.push_back((new_seq, *wire_peer));
+                } else if let Some(slot) = g.entries.get_mut(wire_peer) {
+                    slot.1 = now;
+                }
+                return Some(real_peer);
             }
-            map.remove(wire_peer);
+            g.entries.remove(wire_peer);
         }
         None
     }
 
-    fn evict_expired(&self, now: Instant) {
-        self.entries
-            .lock()
-            .retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= UDP_PP_CACHE_TTL);
+    fn evict_expired(&self, now: Instant, active_peers: &DashMap<SocketAddr, usize>) {
+        let mut g = self.inner.lock();
+        g.entries.retain(|k, (_, ts, _)| {
+            active_peers.contains_key(k) || now.saturating_duration_since(*ts) <= UDP_PP_CACHE_TTL
+        });
+        let entries_ref = &g.entries;
+        let filtered: std::collections::VecDeque<(u64, SocketAddr)> = g
+            .order
+            .iter()
+            .copied()
+            .filter(|&(s, k)| entries_ref.get(&k).is_some_and(|&(_, _, cs)| cs == s))
+            .collect();
+        g.order = filtered;
     }
 }
 
@@ -2138,6 +2232,7 @@ fn spawn_native_udp_nat_loop(
     let pp_gc = Arc::clone(&pp_wire_to_peer);
     let codec_gc = codec.clone();
     let cancel_gc = cancel.child_token();
+    let peers_gc = Arc::clone(&peer_sessions);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2148,7 +2243,7 @@ fn spawn_native_udp_nat_loop(
                 _ = ticker.tick() => {
                     let _ = nat_gc.evict_expired(udp_timeout);
                     codec_gc.evict_expired(udp_timeout);
-                    pp_gc.evict_expired(Instant::now());
+                    pp_gc.evict_expired(Instant::now(), &peers_gc);
                 }
             }
         }
@@ -2175,14 +2270,16 @@ fn spawn_native_udp_nat_loop(
                         if let Some(src) = header.source {
                             real_peer = src;
                         }
-                        pp_wire_to_peer.record(wire_peer, real_peer, now);
+                        pp_wire_to_peer.record(wire_peer, real_peer, now, &peer_sessions);
                         pkt_slice = &pkt_slice[consumed..];
                         if pkt_slice.is_empty() {
                             continue;
                         }
                     }
                     _ => {
-                        if let Some(cached_peer) = pp_wire_to_peer.lookup(&wire_peer, now) {
+                        if let Some(cached_peer) =
+                            pp_wire_to_peer.lookup(&wire_peer, now, &peer_sessions)
+                        {
                             real_peer = cached_peer;
                         } else if force_pp {
                             continue;
@@ -2197,139 +2294,90 @@ fn spawn_native_udp_nat_loop(
                 raw_pkt.slice_ref(pkt_slice)
             };
 
-            let is_known_peer = peer_sessions.contains_key(&wire_peer);
-            if is_known_peer {
-                let codec_inline = codec.clone();
-                let mut dec_fut: Pin<
-                    Box<dyn Future<Output = Result<(Option<u32>, TargetAddr, Bytes, bool)>> + Send>,
-                > = Box::pin(async move {
-                    codec_inline
-                        .decrypt_async(pkt_bytes, wire_peer, real_peer.ip())
-                        .await
-                });
+            // Fast synchronous poll first for ALL packets (both existing NAT peers and new
+            // `wire_peer`s from `IpUserCache`-cached IPs or single-user nodes) so O(1) hits
+            // never contend for `slow_decrypt_sem` under an unauthenticated UDP flood (#28).
+            let codec_inline = codec.clone();
+            let mut dec_fut: Pin<
+                Box<dyn Future<Output = Result<(Option<u32>, TargetAddr, Bytes, bool)>> + Send>,
+            > = Box::pin(async move {
+                codec_inline
+                    .decrypt_async(pkt_bytes, wire_peer, real_peer.ip())
+                    .await
+            });
 
-                let mut cx = StdTaskContext::from_waker(noop_waker_ref());
-                match dec_fut.as_mut().poll(&mut cx) {
-                    StdPoll::Ready(Ok((uid, target, plain_payload, skip_accounting))) => {
-                        deliver_or_spawn_udp_nat_session(
-                            &nat_table,
-                            &peer_sessions,
-                            &next_gen,
-                            &listener,
-                            &codec,
-                            &dispatcher,
-                            &holder_tracker,
-                            &cancel,
-                            local_addr,
-                            wire_peer,
-                            real_peer,
-                            uid,
-                            target,
-                            plain_payload,
-                            skip_accounting,
-                        );
-                    }
-                    StdPoll::Ready(Err(_)) => continue,
-                    StdPoll::Pending => {
-                        let Ok(permit) = Arc::clone(&slow_decrypt_sem).try_acquire_owned() else {
-                            continue;
-                        };
-                        let holder_guard = holder_tracker.track();
-                        let tracker_c = Arc::clone(&holder_tracker);
-                        let decrypt_cancel = cancel.child_token();
-                        let nat_c = Arc::clone(&nat_table);
-                        let peers_c = Arc::clone(&peer_sessions);
-                        let gen_c = Arc::clone(&next_gen);
-                        let listener_c = listener.clone();
-                        let codec_c = codec.clone();
-                        let disp_c = Arc::clone(&dispatcher);
-                        tokio::spawn(async move {
-                            let res = tokio::select! {
-                                biased;
-                                _ = decrypt_cancel.cancelled() => {
-                                    drop(permit);
-                                    drop(listener_c);
-                                    drop(holder_guard);
-                                    return;
-                                }
-                                r = dec_fut => r,
-                            };
-                            drop(permit);
-                            if !decrypt_cancel.is_cancelled()
-                                && let Ok((uid, target, plain_payload, skip_accounting)) = res
-                            {
-                                deliver_or_spawn_udp_nat_session(
-                                    &nat_c,
-                                    &peers_c,
-                                    &gen_c,
-                                    &listener_c,
-                                    &codec_c,
-                                    &disp_c,
-                                    &tracker_c,
-                                    &decrypt_cancel,
-                                    local_addr,
-                                    wire_peer,
-                                    real_peer,
-                                    uid,
-                                    target,
-                                    plain_payload,
-                                    skip_accounting,
-                                );
-                            }
-                            drop(listener_c);
-                            drop(holder_guard);
-                        });
-                    }
+            let mut cx = StdTaskContext::from_waker(noop_waker_ref());
+            match dec_fut.as_mut().poll(&mut cx) {
+                StdPoll::Ready(Ok((uid, target, plain_payload, skip_accounting))) => {
+                    deliver_or_spawn_udp_nat_session(
+                        &nat_table,
+                        &peer_sessions,
+                        &next_gen,
+                        &listener,
+                        &codec,
+                        &dispatcher,
+                        &holder_tracker,
+                        &cancel,
+                        local_addr,
+                        wire_peer,
+                        real_peer,
+                        uid,
+                        target,
+                        plain_payload,
+                        skip_accounting,
+                    );
                 }
-            } else {
-                let Ok(permit) = Arc::clone(&slow_decrypt_sem).try_acquire_owned() else {
-                    continue;
-                };
-                let holder_guard = holder_tracker.track();
-                let tracker_c = Arc::clone(&holder_tracker);
-                let decrypt_cancel = cancel.child_token();
-                let nat_c = Arc::clone(&nat_table);
-                let peers_c = Arc::clone(&peer_sessions);
-                let gen_c = Arc::clone(&next_gen);
-                let listener_c = listener.clone();
-                let codec_c = codec.clone();
-                let disp_c = Arc::clone(&dispatcher);
-                tokio::spawn(async move {
-                    let res = tokio::select! {
-                        biased;
-                        _ = decrypt_cancel.cancelled() => {
-                            drop(permit);
-                            drop(listener_c);
-                            drop(holder_guard);
-                            return;
-                        }
-                        r = codec_c.decrypt_async(pkt_bytes, wire_peer, real_peer.ip()) => r,
+                StdPoll::Ready(Err(_)) => continue,
+                StdPoll::Pending => {
+                    let Ok(permit) = Arc::clone(&slow_decrypt_sem).try_acquire_owned() else {
+                        continue;
                     };
-                    drop(permit);
-                    if !decrypt_cancel.is_cancelled()
-                        && let Ok((uid, target, plain_payload, skip_accounting)) = res
-                    {
-                        deliver_or_spawn_udp_nat_session(
-                            &nat_c,
-                            &peers_c,
-                            &gen_c,
-                            &listener_c,
-                            &codec_c,
-                            &disp_c,
-                            &tracker_c,
-                            &decrypt_cancel,
-                            local_addr,
-                            wire_peer,
-                            real_peer,
-                            uid,
-                            target,
-                            plain_payload,
-                            skip_accounting,
-                        );
-                    }
-                    drop(listener_c);
-                    drop(holder_guard);
-                });
+                    let holder_guard = holder_tracker.track();
+                    let tracker_c = Arc::clone(&holder_tracker);
+                    let decrypt_cancel = cancel.child_token();
+                    let nat_c = Arc::clone(&nat_table);
+                    let peers_c = Arc::clone(&peer_sessions);
+                    let gen_c = Arc::clone(&next_gen);
+                    let listener_c = listener.clone();
+                    let codec_c = codec.clone();
+                    let disp_c = Arc::clone(&dispatcher);
+                    tokio::spawn(async move {
+                        let res = tokio::select! {
+                            biased;
+                            _ = decrypt_cancel.cancelled() => {
+                                drop(permit);
+                                drop(listener_c);
+                                drop(holder_guard);
+                                return;
+                            }
+                            r = dec_fut => r,
+                        };
+                        drop(permit);
+                        if !decrypt_cancel.is_cancelled()
+                            && let Ok((uid, target, plain_payload, skip_accounting)) = res
+                        {
+                            deliver_or_spawn_udp_nat_session(
+                                &nat_c,
+                                &peers_c,
+                                &gen_c,
+                                &listener_c,
+                                &codec_c,
+                                &disp_c,
+                                &tracker_c,
+                                &decrypt_cancel,
+                                local_addr,
+                                wire_peer,
+                                real_peer,
+                                uid,
+                                target,
+                                plain_payload,
+                                skip_accounting,
+                            );
+                        }
+                        drop(listener_c);
+                        drop(holder_guard);
+                    });
+                }
             }
         }
     })

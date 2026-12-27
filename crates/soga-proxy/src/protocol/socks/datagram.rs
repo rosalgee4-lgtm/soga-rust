@@ -194,6 +194,7 @@ impl AsyncDatagram for Socks5InboundDatagram {
 pub struct Socks5OutboundDatagram {
     udp: Arc<UdpSocket>,
     relay_addr: SocketAddr,
+    initial_wire_prefix: Mutex<Option<Bytes>>,
     closed: Arc<AtomicBool>,
     close_notify: Arc<Notify>,
     _control_task: tokio::task::JoinHandle<()>,
@@ -221,10 +222,18 @@ impl Socks5OutboundDatagram {
         Self {
             udp,
             relay_addr,
+            initial_wire_prefix: Mutex::new(None),
             closed,
             close_notify,
             _control_task: control_task,
         }
+    }
+
+    /// Attaches an outer wire prefix (e.g. Proxy Protocol v2 UDP header) prepended to the first
+    /// raw UDP datagram sent to `relay_addr`.
+    pub fn with_initial_wire_prefix(self, prefix: Bytes) -> Self {
+        *self.initial_wire_prefix.lock() = Some(prefix);
+        self
     }
 
     pub fn relay_addr(&self) -> SocketAddr {
@@ -254,7 +263,21 @@ impl AsyncDatagram for Socks5OutboundDatagram {
             }
             let frame = Socks5UdpHeader::encode(target, payload)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            self.udp.send_to(&frame, self.relay_addr).await?;
+            let prefix = self.initial_wire_prefix.lock().take();
+            if let Some(hdr) = prefix {
+                let mut wire = BytesMut::with_capacity(hdr.len() + frame.len());
+                wire.extend_from_slice(&hdr);
+                wire.extend_from_slice(&frame);
+                if let Err(e) = self.udp.send_to(&wire, self.relay_addr).await {
+                    let mut g = self.initial_wire_prefix.lock();
+                    if g.is_none() {
+                        *g = Some(hdr);
+                    }
+                    return Err(e);
+                }
+            } else {
+                self.udp.send_to(&frame, self.relay_addr).await?;
+            }
             Ok(payload.len())
         })
     }

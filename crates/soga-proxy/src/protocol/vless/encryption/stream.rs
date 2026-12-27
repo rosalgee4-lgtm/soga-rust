@@ -1,7 +1,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 use anyhow::{Result, bail};
 use bytes::{Bytes, BytesMut};
@@ -88,7 +88,6 @@ pub struct VlessEncryptedStream<S> {
     pending_record_header: Option<([u8; 5], usize)>,
     write_wire_buf: BytesMut,
     write_offset: usize,
-    write_waker: Option<Waker>,
     pending_client_read: Option<PendingClientReadState>,
     direct_ctrl: Option<Arc<VisionDirectControl>>,
     direct_write_xor: DirectWriteXorState,
@@ -126,7 +125,6 @@ impl<S> VlessEncryptedStream<S> {
             pending_record_header: None,
             write_wire_buf: initial_write_prefix,
             write_offset: 0,
-            write_waker: None,
             pending_client_read,
             direct_ctrl: None,
             direct_write_xor: DirectWriteXorState::Header {
@@ -143,13 +141,6 @@ impl<S> VlessEncryptedStream<S> {
     ) -> Self {
         self.direct_ctrl = direct_ctrl;
         self
-    }
-
-    #[inline]
-    fn set_write_waker(&mut self, waker: &Waker) {
-        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
-            self.write_waker = Some(waker.clone());
-        }
     }
 
     #[inline]
@@ -412,11 +403,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessEncryptedStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if !this.write_wire_buf.is_empty()
-            && let Some(waker) = &this.write_waker
-        {
-            waker.wake_by_ref();
-        }
 
         if this.pending_client_read.is_some() {
             match this.poll_pending_client_read(cx) {
@@ -624,71 +610,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
                 if !this.write_wire_buf.is_empty() {
                     match this.poll_drain_writes(cx) {
                         Poll::Ready(Ok(())) => {}
-                        Poll::Ready(Err(e)) => {
-                            this.write_waker = None;
-                            return Poll::Ready(Err(e));
-                        }
-                        Poll::Pending => {
-                            this.set_write_waker(cx.waker());
-                            return Poll::Pending;
-                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
                     }
                 }
-                return match Pin::new(&mut this.inner).poll_write(cx, buf) {
-                    Poll::Pending => {
-                        this.set_write_waker(cx.waker());
-                        Poll::Pending
-                    }
-                    Poll::Ready(res) => {
-                        this.write_waker = None;
-                        Poll::Ready(res)
-                    }
-                };
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
             }
 
             if this.write_wire_buf.len() >= 32 * 1024 {
                 match this.poll_drain_writes(cx) {
                     Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(e)) => {
-                        this.write_waker = None;
-                        return Poll::Ready(Err(e));
-                    }
-                    Poll::Pending => {
-                        this.set_write_waker(cx.waker());
-                        return Poll::Pending;
-                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
                 }
             }
             if buf.is_empty() {
-                this.write_waker = None;
                 return Poll::Ready(Ok(0));
             }
 
             let take = buf.len().min(0x4000);
             this.encode_direct_xor(&buf[..take]);
             if let Poll::Ready(Err(e)) = this.poll_drain_writes(cx) {
-                this.write_waker = None;
                 return Poll::Ready(Err(e));
             }
-            this.write_waker = None;
             return Poll::Ready(Ok(take));
         }
 
         if this.write_wire_buf.len() >= 32 * 1024 {
             match this.poll_drain_writes(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => {
-                    this.write_waker = None;
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    return Poll::Pending;
-                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
             }
         }
         if buf.is_empty() {
-            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -698,7 +653,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
         while remaining > 0 {
             let chunk = remaining.min(VLESS_ENC_MAX_RECORD_PLAINTEXT);
             if let Err(e) = this.encode_record(&buf[offset..offset + chunk]) {
-                this.write_waker = None;
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
             }
             offset += chunk;
@@ -706,34 +660,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
         }
 
         if let Poll::Ready(Err(e)) = this.poll_drain_writes(cx) {
-            this.write_waker = None;
             return Poll::Ready(Err(e));
         }
-        this.write_waker = None;
         Poll::Ready(Ok(total))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         match this.poll_drain_writes(cx) {
-            Poll::Ready(Ok(())) => match Pin::new(&mut this.inner).poll_flush(cx) {
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    Poll::Pending
-                }
-                Poll::Ready(res) => {
-                    this.write_waker = None;
-                    Poll::Ready(res)
-                }
-            },
-            Poll::Ready(Err(e)) => {
-                this.write_waker = None;
-                Poll::Ready(Err(e))
-            }
-            Poll::Pending => {
-                this.set_write_waker(cx.waker());
-                Poll::Pending
-            }
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -746,24 +683,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
             this.direct_write_xor = DirectWriteXorState::RawPassthrough;
         }
         match this.poll_drain_writes(cx) {
-            Poll::Ready(Ok(())) => match Pin::new(&mut this.inner).poll_shutdown(cx) {
-                Poll::Pending => {
-                    this.set_write_waker(cx.waker());
-                    Poll::Pending
-                }
-                Poll::Ready(res) => {
-                    this.write_waker = None;
-                    Poll::Ready(res)
-                }
-            },
-            Poll::Ready(Err(e)) => {
-                this.write_waker = None;
-                Poll::Ready(Err(e))
-            }
-            Poll::Pending => {
-                this.set_write_waker(cx.waker());
-                Poll::Pending
-            }
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
     }
 }

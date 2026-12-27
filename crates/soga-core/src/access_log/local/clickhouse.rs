@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use http::{HeaderMap, HeaderValue};
 use reqwest::Client;
 use serde::Serialize;
-use soga_common::http::{default_client, send_checked};
+use soga_common::http::default_client;
 use soga_config::{AccessLogConf, normalize_clickhouse_url};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -169,14 +169,30 @@ impl ClickHouseClientState {
         })
     }
 
-    async fn post_sql_body(&self, body: Vec<u8>) -> Result<()> {
-        let req = self
+    async fn post_sql_body(&self, body: Vec<u8>) -> std::result::Result<(), (anyhow::Error, bool)> {
+        let resp = self
             .client
             .post(&self.endpoint_url)
             .headers(self.headers.clone())
-            .body(body);
-        let _ = send_checked(req).await?;
-        Ok(())
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| (anyhow::Error::from(e), true))?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+
+        let retryable = status.is_server_error()
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let err_body = resp.text().await.unwrap_or_default();
+        let snippet: String = err_body.chars().take(512).collect();
+        Err((
+            anyhow::anyhow!("HTTP {}: {}", status, snippet.trim()),
+            retryable,
+        ))
     }
 
     async fn ensure_ddl(&mut self) -> bool {
@@ -198,14 +214,14 @@ impl ClickHouseClientState {
             }
         };
 
-        if let Err(err) = self.post_sql_body(create_db.into_bytes()).await {
+        if let Err((err, _)) = self.post_sql_body(create_db.into_bytes()).await {
             self.last_ddl_failure = Some(Instant::now());
             // template at (xref)
             warn!("create clickhouse database {} failed: {err:#}", self.database);
             return false;
         }
 
-        if let Err(err) = self.post_sql_body(create_table.into_bytes()).await {
+        if let Err((err, _)) = self.post_sql_body(create_table.into_bytes()).await {
             self.last_ddl_failure = Some(Instant::now());
             let table_ident = format!("`{}`.`{}`", self.database, self.table);
             // template at (xref)
@@ -270,14 +286,16 @@ impl ClickHouseClientState {
             let slice = &all_records[offset..end];
             match encode_clickhouse_insert_payload(&self.database, &self.table, slice) {
                 Ok(body) => {
-                    if let Err(err) = self.post_sql_body(body).await {
+                    if let Err((err, retryable)) = self.post_sql_body(body).await {
                         // template at (xref)
                         warn!(
                             "write {} access log records to clickhouse failed: {err:#}",
                             slice.len()
                         );
-                        self.enqueue_retry_records(all_records.into_iter().skip(offset));
-                        break;
+                        if retryable {
+                            self.enqueue_retry_records(all_records.into_iter().skip(offset));
+                            break;
+                        }
                     }
                 }
                 Err(err) => {

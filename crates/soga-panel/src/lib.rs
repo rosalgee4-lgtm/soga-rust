@@ -4660,7 +4660,7 @@ mod tests {
         }
 
         for mode in ["file", "manual"] {
-            // XiaoV2Board without paths -> cert_mode_override="file", file overrides None
+            // XiaoV2Board without paths -> cert_mode_override=None so local ACME/self applies (`P5`)
             let xiao_no_path = crate::xiaov2board::user::parse_config_and_users(
                 ServerType::Trojan,
                 true,
@@ -4671,7 +4671,7 @@ mod tests {
                 br#"{"users":[]}"#,
             )
             .unwrap();
-            assert_eq!(xiao_no_path.node.cert_mode_override.as_deref(), Some("file"));
+            assert_eq!(xiao_no_path.node.cert_mode_override, None);
             assert_eq!(xiao_no_path.node.cert_file_override, None);
             assert_eq!(xiao_no_path.node.key_file_override, None);
 

@@ -79,6 +79,7 @@ server = "proxy.example.com"
 port = 443
 uuid = "00000000-0000-0000-0000-000000000000"
 flow = "xtls-rprx-vision"
+xudp = true
 tls = true
 sni = "proxy.example.com"
 

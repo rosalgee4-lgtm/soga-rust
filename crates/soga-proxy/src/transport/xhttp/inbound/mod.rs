@@ -3,7 +3,7 @@ pub mod upload;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -36,12 +36,38 @@ use crate::{
 const ORPHAN_SESSION_TTL: Duration = Duration::from_secs(30);
 /// Maximum concurrent unpaired (`attached == false`) sessions buffered per hub before oldest eviction.
 pub const MAX_PENDING_ORPHAN_SESSIONS: usize = 1024;
-/// Hard ceiling on total concurrent XHTTP sessions (`attached + orphan`) tracked per hub.
-pub const MAX_TOTAL_XHTTP_SESSIONS: usize = 4096;
 /// Default HTTP/1.1 request header size limit (`16 KiB`) when `server_max_header_bytes` is unset.
 const DEFAULT_H1_MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Background janitor interval purging expired orphan sessions.
 const SESSION_JANITOR_INTERVAL: Duration = Duration::from_secs(5);
+/// Idle uplink grace window after server downlink `END_STREAM` (`poll_shutdown`) before closing
+/// Split-HTTP `packet-up` sessions where the client omits an explicit empty `POST` (`P2` / `#33`).
+const POST_DOWNLINK_EOF_IDLE_GRACE: Duration = Duration::from_secs(10);
+/// Idle grace window after HTTP/1.1 `GET` socket receives `FIN` (`Ok(0)`) before aborting an idle
+/// `packet-up` session whose reverse proxy / client closed the `GET` downlink (`P2`), while still
+/// allowing active `SHUT_WR` half-closed clients that continue transferring (`N19`).
+const H1_GET_EOF_IDLE_GRACE: Duration = Duration::from_secs(2);
+
+fn schedule_post_downlink_eof_cleanup(queue: Arc<PacketReorderQueue>) {
+    if queue.is_closed() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            loop {
+                let prev_epoch = queue.activity_epoch();
+                tokio::time::sleep(POST_DOWNLINK_EOF_IDLE_GRACE).await;
+                if queue.is_closed() {
+                    break;
+                }
+                if queue.activity_epoch() == prev_epoch {
+                    queue.finish();
+                    break;
+                }
+            }
+        });
+    }
+}
 
 struct SessionEntry {
     queue: Arc<PacketReorderQueue>,
@@ -162,8 +188,7 @@ fn is_valid_xhttp_uplink_method(method: &str, cfg: &XhttpConfig) -> bool {
     if trimmed.is_empty() || Method::from_bytes(trimmed.as_bytes()).is_err() {
         return false;
     }
-    if trimmed.eq_ignore_ascii_case("GET")
-        || trimmed.eq_ignore_ascii_case("OPTIONS")
+    if trimmed.eq_ignore_ascii_case("OPTIONS")
         || trimmed.eq_ignore_ascii_case("HEAD")
         || trimmed.eq_ignore_ascii_case("CONNECT")
         || trimmed.eq_ignore_ascii_case("TRACE")
@@ -171,7 +196,14 @@ fn is_valid_xhttp_uplink_method(method: &str, cfg: &XhttpConfig) -> bool {
         return false;
     }
     let configured = cfg.extra.uplink_http_method.trim();
-    if !configured.is_empty() {
+    if trimmed.eq_ignore_ascii_case("GET") {
+        return configured.eq_ignore_ascii_case("GET");
+    }
+    // Always permit standard `POST` and `PUT` uplinks even when `uplinkHTTPMethod` is customized (`P9`).
+    if trimmed.eq_ignore_ascii_case("POST") || trimmed.eq_ignore_ascii_case("PUT") {
+        return true;
+    }
+    if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
         return trimmed.eq_ignore_ascii_case(configured);
     }
     true
@@ -550,6 +582,8 @@ struct H1GetDownlinkWriter {
     writer: tokio::io::WriteHalf<BoxStream>,
     queue: Arc<PacketReorderQueue>,
     peer_closed: Arc<AtomicBool>,
+    write_epoch: Arc<AtomicU64>,
+    local_eof_sent: bool,
     _cancel_tx: oneshot::Sender<()>,
 }
 
@@ -557,6 +591,8 @@ fn spawn_h1_get_downlink(stream: BoxStream, queue: Arc<PacketReorderQueue>) -> H
     let (mut get_rd, get_wr) = tokio::io::split(stream);
     let peer_closed = Arc::new(AtomicBool::new(false));
     let peer_closed_w = Arc::clone(&peer_closed);
+    let write_epoch = Arc::new(AtomicU64::new(0));
+    let write_epoch_w = Arc::clone(&write_epoch);
     let queue_w = Arc::clone(&queue);
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
 
@@ -564,20 +600,41 @@ fn spawn_h1_get_downlink(stream: BoxStream, queue: Arc<PacketReorderQueue>) -> H
         let mut probe = [0u8; 64];
         loop {
             tokio::select! {
-                _ = &mut cancel_rx => break,
+                _ = &mut cancel_rx => return,
                 res = get_rd.read(&mut probe) => {
                     match res {
                         Ok(0) => {
-                            // Normal TCP write half-close (`SHUT_WR`) after sending `GET` headers
-                            // must not abort the active session or downlink response writer.
+                            // Peer or reverse proxy sent `FIN` on the HTTP/1.1 `GET` stream.
+                            // Preserve active `SHUT_WR` half-closed transfers (`N19`) while
+                            // aborting idle abandoned sessions promptly (`P2`).
                             break;
                         }
                         Err(_) => {
                             peer_closed_w.store(true, Ordering::Release);
                             queue_w.abort();
-                            break;
+                            return;
                         }
                         Ok(_) => {}
+                    }
+                }
+            }
+        }
+
+        loop {
+            let prev_up = queue_w.activity_epoch();
+            let prev_down = write_epoch_w.load(Ordering::Acquire);
+            tokio::select! {
+                _ = &mut cancel_rx => return,
+                _ = tokio::time::sleep(H1_GET_EOF_IDLE_GRACE) => {
+                    if queue_w.is_closed() {
+                        return;
+                    }
+                    if queue_w.activity_epoch() == prev_up
+                        && write_epoch_w.load(Ordering::Acquire) == prev_down
+                    {
+                        peer_closed_w.store(true, Ordering::Release);
+                        queue_w.abort();
+                        return;
                     }
                 }
             }
@@ -588,6 +645,8 @@ fn spawn_h1_get_downlink(stream: BoxStream, queue: Arc<PacketReorderQueue>) -> H
         writer: get_wr,
         queue,
         peer_closed,
+        write_epoch,
+        local_eof_sent: false,
         _cancel_tx: cancel_tx,
     }
 }
@@ -610,9 +669,15 @@ impl AsyncWrite for H1GetDownlinkWriter {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let res = Pin::new(&mut this.writer).poll_write(cx, buf);
-        if let Poll::Ready(Err(_)) = &res {
-            this.peer_closed.store(true, Ordering::Release);
-            this.queue.abort();
+        match &res {
+            Poll::Ready(Ok(n)) if *n > 0 => {
+                this.write_epoch.fetch_add(1, Ordering::Release);
+            }
+            Poll::Ready(Err(_)) => {
+                this.peer_closed.store(true, Ordering::Release);
+                this.queue.abort();
+            }
+            _ => {}
         }
         res
     }
@@ -629,7 +694,12 @@ impl AsyncWrite for H1GetDownlinkWriter {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        Pin::new(&mut this.writer).poll_shutdown(cx)
+        let res = Pin::new(&mut this.writer).poll_shutdown(cx);
+        if matches!(res, Poll::Ready(Ok(()))) && !this.local_eof_sent {
+            this.local_eof_sent = true;
+            schedule_post_downlink_eof_cleanup(Arc::clone(&this.queue));
+        }
+        res
     }
 }
 
@@ -753,7 +823,6 @@ async fn read_h1_exact_bounded(
 pub struct XhttpSessionHub {
     pending_sessions: DashMap<String, SessionEntry>,
     max_orphan_sessions: usize,
-    max_total_sessions: usize,
     janitor_started: AtomicBool,
 }
 
@@ -762,7 +831,6 @@ impl Default for XhttpSessionHub {
         Self {
             pending_sessions: DashMap::new(),
             max_orphan_sessions: MAX_PENDING_ORPHAN_SESSIONS,
-            max_total_sessions: MAX_TOTAL_XHTTP_SESSIONS,
             janitor_started: AtomicBool::new(false),
         }
     }
@@ -773,7 +841,6 @@ impl std::fmt::Debug for XhttpSessionHub {
         f.debug_struct("XhttpSessionHub")
             .field("pending_sessions", &self.pending_sessions.len())
             .field("max_orphan_sessions", &self.max_orphan_sessions)
-            .field("max_total_sessions", &self.max_total_sessions)
             .finish()
     }
 }
@@ -787,15 +854,9 @@ impl XhttpSessionHub {
 
     #[cfg(test)]
     fn with_max_orphan_sessions(max_orphan_sessions: usize) -> Arc<Self> {
-        Self::with_session_limits(max_orphan_sessions, MAX_TOTAL_XHTTP_SESSIONS)
-    }
-
-    #[cfg(test)]
-    fn with_session_limits(max_orphan_sessions: usize, max_total_sessions: usize) -> Arc<Self> {
         let hub = Arc::new(Self {
             pending_sessions: DashMap::new(),
             max_orphan_sessions: max_orphan_sessions.max(1),
-            max_total_sessions: max_total_sessions.max(1),
             janitor_started: AtomicBool::new(false),
         });
         hub.ensure_janitor();
@@ -895,9 +956,6 @@ impl XhttpSessionHub {
         }
 
         self.evict_excess_orphans_for_new_entry();
-        if self.pending_sessions.len() >= self.max_total_sessions {
-            return None;
-        }
 
         let mut entry = self
             .pending_sessions
@@ -923,9 +981,6 @@ impl XhttpSessionHub {
         self.purge_stale_sessions();
         if !self.pending_sessions.contains_key(session_id) {
             self.evict_excess_orphans_for_new_entry();
-            if self.pending_sessions.len() >= self.max_total_sessions {
-                return None;
-            }
         }
         let now = Instant::now();
         let mut entry = self
@@ -945,6 +1000,7 @@ impl XhttpSessionHub {
         }
         *entry.last_active.lock() = now;
         let queue = Arc::clone(&entry.queue);
+        queue.mark_attached();
         let guard = XhttpSessionDropGuard {
             hub: Arc::clone(self),
             session_id: session_id.to_string(),
@@ -1080,8 +1136,23 @@ impl XhttpSessionHub {
                             &cfg.extra,
                         );
 
-                        // 2. Downlink `GET` (paired with `stream-up` or `packet-up` via `session_id`)
-                        if req.method() == Method::GET {
+                        // 2. Downlink `GET` (paired with `stream-up` or `packet-up` via `session_id`),
+                        //    unless `uplinkHTTPMethod = "GET"` is configured and this request carries uplink framing (`N20`).
+                        let is_get_uplink = req.method() == Method::GET
+                            && cfg
+                                .extra
+                                .uplink_http_method
+                                .trim()
+                                .eq_ignore_ascii_case("GET")
+                            && (cfg.mode.eq_ignore_ascii_case("stream-one")
+                                || parsed.session_id.is_none()
+                                || parsed.seq.is_some()
+                                || !req.body().is_end_stream()
+                                || extract_xhttp_uplink_data(req.headers(), &cfg.extra)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|b| !b.is_empty()));
+                        if req.method() == Method::GET && !is_get_uplink {
                             let Some(sid) = parsed.session_id else {
                                 let bad = Response::builder()
                                     .status(StatusCode::BAD_REQUEST)
@@ -1501,7 +1572,22 @@ impl XhttpSessionHub {
             let parsed =
                 extract_xhttp_request_meta(&config.path, &raw_uri, &hdr_map, &config.extra);
 
-            if method_str == "GET" {
+            let h1_has_body = !matches!(body_len_kind, H1BodyLen::None | H1BodyLen::Exact(0));
+            let is_get_uplink = method_str == "GET"
+                && config
+                    .extra
+                    .uplink_http_method
+                    .trim()
+                    .eq_ignore_ascii_case("GET")
+                && (config.mode.eq_ignore_ascii_case("stream-one")
+                    || parsed.session_id.is_none()
+                    || parsed.seq.is_some()
+                    || h1_has_body
+                    || extract_xhttp_uplink_data(&hdr_map, &config.extra)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| !b.is_empty()));
+            if method_str == "GET" && !is_get_uplink {
                 let Some(sid) = parsed.session_id else {
                     let _ = stream
                         .write_all(
@@ -2548,6 +2634,9 @@ impl AsyncWrite for H2SendOnlyWriter {
         if !this.local_eof_sent && !this.peer_aborted {
             this.local_eof_sent = true;
             let _ = this.send.send_data(Bytes::new(), true);
+            if let Some(q) = &this.queue {
+                schedule_post_downlink_eof_cleanup(Arc::clone(q));
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -3883,8 +3972,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_xhttp_issue32_drop_guard_aborts_waiters_and_total_session_cap() {
-        let hub = XhttpSessionHub::with_session_limits(4, 3);
+    async fn test_xhttp_issue32_drop_guard_aborts_waiters_and_orphan_cap_preserves_attached_sessions() {
+        let hub = XhttpSessionHub::with_max_orphan_sessions(3);
 
         // 1. Simulate `attach_downlink` followed by early drop of `XhttpSessionDropGuard` BEFORE
         // `XhttpUploadStream` is constructed (e.g. response header write failure): parked uploaders MUST wake!
@@ -3911,12 +4000,23 @@ mod tests {
             .unwrap();
         assert!(res.is_err());
 
-        // 2. Enforce `max_total_sessions = 3` across attached sessions: 4th session must be rejected!
-        let (_q1, _g1) = hub.attach_downlink("sid-cap-1", 2).unwrap();
-        let (_q2, _g2) = hub.attach_downlink("sid-cap-2", 2).unwrap();
-        let (_q3, _g3) = hub.attach_downlink("sid-cap-3", 2).unwrap();
-        assert!(hub.attach_downlink("sid-cap-4", 2).is_none());
-        assert!(hub.get_or_create_queue("sid-cap-4", 2).is_none());
+        // 2. Attached active sessions must NOT be capped by `max_orphan_sessions` (`P6`),
+        //    whereas unattached orphan sessions strictly evict the oldest beyond `max_orphan_sessions = 3` (`#32`)!
+        let mut attached_guards = Vec::new();
+        for idx in 0..8 {
+            let sid = format!("sid-attached-{idx}");
+            let (_q, g) = hub
+                .attach_downlink(&sid, 2)
+                .expect("attached sessions must not hit artificial cap");
+            attached_guards.push(g);
+        }
+
+        let q_o1 = hub.get_or_create_queue("sid-orphan-1", 2).unwrap();
+        let _q_o2 = hub.get_or_create_queue("sid-orphan-2", 2).unwrap();
+        let _q_o3 = hub.get_or_create_queue("sid-orphan-3", 2).unwrap();
+        let _q_o4 = hub.get_or_create_queue("sid-orphan-4", 2).unwrap();
+        assert!(q_o1.is_aborted(), "oldest unattached orphan must be evicted at cap");
+        assert_eq!(attached_guards.len(), 8);
     }
 
     #[tokio::test]
@@ -4011,6 +4111,115 @@ mod tests {
                 .await
                 .expect_err("HTTP/1.1 header exceeding server_max_header_bytes must be rejected");
             assert!(err.to_string().contains("header"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_p9_post_fallback_and_n20_get_uplink_method_packet_up() {
+        use crate::chain::OutboundTransportLayer;
+
+        // 1. `P9`: Server configured with `uplink_http_method = "PUT"` still accepts default `"POST"` client!
+        {
+            let mut srv_extra = XhttpExtra::default();
+            srv_extra.uplink_http_method = "PUT".to_string();
+            let srv_cfg = XhttpConfig {
+                host: "p9.xhttp.test".to_string(),
+                path: "/v1/p9".to_string(),
+                mode: "packet-up".to_string(),
+                accept_proxy_headers: false,
+                extra: srv_extra,
+            };
+            let cli_cfg = XhttpConfig {
+                host: "p9.xhttp.test".to_string(),
+                path: "/v1/p9".to_string(),
+                mode: "packet-up".to_string(),
+                accept_proxy_headers: false,
+                extra: XhttpExtra::default(), // default POST!
+            };
+            let inbound = Arc::new(XhttpInbound::new(srv_cfg));
+            let outbound = XhttpOutbound::new(cli_cfg, XmuxPoolConfig::default()).unwrap();
+            let target = TargetAddr::new("p9.xhttp.test", 443);
+
+            let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+            let in_c = Arc::clone(&inbound);
+            let srv_task = tokio::spawn(async move {
+                let (mut s, _) = in_c
+                    .upgrade(
+                        Box::new(srv_io),
+                        ConnectionMeta::new("127.0.0.1:31300".parse().unwrap(), "tcp"),
+                    )
+                    .await
+                    .unwrap();
+                let mut got = Vec::new();
+                s.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"default-post-accepted");
+                s.write_all(b"p9-ok").await.unwrap();
+                s.shutdown().await.unwrap();
+            });
+
+            let mut cli = outbound
+                .wrap_stream(
+                    Box::new(cli_io),
+                    &target,
+                    &ConnectionMeta::new("127.0.0.1:31300".parse().unwrap(), "tcp"),
+                )
+                .await
+                .unwrap();
+            cli.write_all(b"default-post-accepted").await.unwrap();
+            cli.shutdown().await.unwrap();
+            let mut down = Vec::new();
+            cli.read_to_end(&mut down).await.unwrap();
+            assert_eq!(down, b"p9-ok");
+            srv_task.await.unwrap();
+        }
+
+        // 2. `N20`: `uplink_http_method = "GET"` works end-to-end in `packet-up` mode!
+        {
+            let mut extra = XhttpExtra::default();
+            extra.uplink_http_method = "GET".to_string();
+            extra.uplink_data_placement = "header".to_string();
+            let cfg = XhttpConfig {
+                host: "n20get.xhttp.test".to_string(),
+                path: "/v1/n20".to_string(),
+                mode: "packet-up".to_string(),
+                accept_proxy_headers: false,
+                extra,
+            };
+            let inbound = Arc::new(XhttpInbound::new(cfg.clone()));
+            let outbound = XhttpOutbound::new(cfg, XmuxPoolConfig::default()).unwrap();
+            let target = TargetAddr::new("n20get.xhttp.test", 443);
+
+            let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+            let in_c = Arc::clone(&inbound);
+            let srv_task = tokio::spawn(async move {
+                let (mut s, _) = in_c
+                    .upgrade(
+                        Box::new(srv_io),
+                        ConnectionMeta::new("127.0.0.1:31301".parse().unwrap(), "tcp"),
+                    )
+                    .await
+                    .unwrap();
+                let mut got = Vec::new();
+                s.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"get-uplink-payload");
+                s.write_all(b"n20-get-ok").await.unwrap();
+                s.shutdown().await.unwrap();
+            });
+
+            let mut cli = outbound
+                .wrap_stream(
+                    Box::new(cli_io),
+                    &target,
+                    &ConnectionMeta::new("127.0.0.1:31301".parse().unwrap(), "tcp"),
+                )
+                .await
+                .unwrap();
+            cli.write_all(b"get-uplink-payload").await.unwrap();
+            cli.shutdown().await.unwrap();
+            let mut down = Vec::new();
+            cli.read_to_end(&mut down).await.unwrap();
+            assert_eq!(down, b"n20-get-ok");
+            srv_task.await.unwrap();
         }
     }
 }

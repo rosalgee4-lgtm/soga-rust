@@ -14,7 +14,6 @@ use uuid::Uuid;
 
 use super::XhttpMode;
 use super::range::{
-    DEFAULT_COOKIE_UPLINK_CHUNK_SIZE, DEFAULT_HEADER_UPLINK_CHUNK_SIZE,
     DEFAULT_MAX_EACH_POST_BYTES, UplinkDataPlacement, apply_xhttp_request_meta,
     apply_xhttp_uplink_data_to_headers,
 };
@@ -367,30 +366,11 @@ impl XhttpOutbound {
                         .extra
                         .sc_max_each_post_bytes
                         .map(|r| r.sample().max(1) as usize)
-                        .unwrap_or(DEFAULT_MAX_EACH_POST_BYTES as usize),
+                        .unwrap_or(DEFAULT_MAX_EACH_POST_BYTES as usize)
+                        .min(8192),
                 };
 
-                let chunk_size_range = match uplink_placement {
-                    UplinkDataPlacement::Body => None,
-                    UplinkDataPlacement::Header => Some(
-                        self.config
-                            .extra
-                            .uplink_chunk_size
-                            .filter(|r| r.max > 0)
-                            .unwrap_or_else(|| {
-                                RangeParam::fixed(DEFAULT_HEADER_UPLINK_CHUNK_SIZE as u64)
-                            }),
-                    ),
-                    UplinkDataPlacement::Cookie => Some(
-                        self.config
-                            .extra
-                            .uplink_chunk_size
-                            .filter(|r| r.max > 0)
-                            .unwrap_or_else(|| {
-                                RangeParam::fixed(DEFAULT_COOKIE_UPLINK_CHUNK_SIZE as u64)
-                            }),
-                    ),
-                };
+                let chunk_size_range = None;
 
                 Ok(Box::new(PacketUpClientStream::new(
                     get_resp.into_body(),

@@ -291,6 +291,22 @@ pub fn resolve_node_cert_policy(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
 
+    let mut raw_mode = raw_mode;
+    // If a panel overrides `cert_mode = "file"` without providing `cert_file` / `key_file`
+    // and local `soga.conf` has no `cert_file` / `key_file` but configures an automatic
+    // `cert_mode` (`http`, `dns`, `self`, `auto`), fall back to local `conf.cert.cert_mode`.
+    if matches!(raw_mode.as_str(), "file" | "manual") && !has_manual_files && has_explicit_panel_mode
+    {
+        let local_mode = conf.cert.cert_mode.trim().to_ascii_lowercase();
+        let has_acme_domain =
+            !conf.cert.cert_domain.trim().is_empty() || !panel_node.host.trim().is_empty();
+        if matches!(local_mode.as_str(), "self" | "self_signed" | "auto")
+            || (matches!(local_mode.as_str(), "http" | "dns") && has_acme_domain)
+        {
+            raw_mode = local_mode;
+        }
+    }
+
     // 2. Explicit manual file mode, or `cert_file` + `key_file` configured without a panel ACME/self override.
     if matches!(raw_mode.as_str(), "file" | "manual")
         || (has_manual_files && !has_explicit_panel_mode && !matches!(raw_mode.as_str(), "dns" | "self" | "auto"))
@@ -628,7 +644,7 @@ mod tests {
             }
         );
 
-        // 3. Empty paths on both panel and local conf under cert_mode=file returns clear error
+        // 3. Empty paths AND empty domain on both panel and local conf under cert_mode=file returns clear error
         let conf_empty = load_with_env(&CliArgs::default(), Some("node_id=1"), &[]).unwrap();
         pnode.cert_file_override = None;
         pnode.key_file_override = None;
@@ -636,6 +652,16 @@ mod tests {
         assert!(
             err.to_string().contains("cert_mode='file'") && err.to_string().contains("empty"),
             "unexpected error: {err}"
+        );
+
+        // 4. `P5`: Panel sends `cert_mode="file"` with empty paths, while domain is configured -> falls back to local ACME/self!
+        pnode.host = "node.example.com".to_owned();
+        let fallback_http = resolve_node_cert_policy(&conf_empty, spec, &pnode)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(fallback_http, EffectiveCertMode::AcmeHttp01 { .. }),
+            "expected fallback to local AcmeHttp01, got {fallback_http:?}"
         );
     }
 }

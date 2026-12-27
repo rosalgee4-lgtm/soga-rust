@@ -71,7 +71,9 @@ pub fn decode_xhttp_uplink_chunk(encoded: &str) -> std::result::Result<Vec<u8>, 
 }
 
 /// Encodes `payload` into `headers` according to `extra.uplink_data_placement` (`"header"` or `"cookie"`),
-/// returning `true` when header/cookie placement is active (so the HTTP body remains empty).
+/// splitting the unpadded Base64URL string across indexed keys (`X-Data-0`, `X-Data-1`, ... for headers;
+/// `x_data_0`, `x_data_1`, ... for cookies) according to `extra.uplink_chunk_size`, and returning `true`
+/// when header/cookie placement is active (so the HTTP body remains empty).
 pub fn apply_xhttp_uplink_data_to_headers(
     payload: &[u8],
     extra: &XhttpExtra,
@@ -82,15 +84,25 @@ pub fn apply_xhttp_uplink_data_to_headers(
         UplinkDataPlacement::Header => {
             if !payload.is_empty() {
                 let b64 = encode_xhttp_uplink_chunk(payload);
-                let key = extra.uplink_data_key.trim();
-                let hname = HeaderName::from_bytes(if key.is_empty() {
-                    b"x-data"
-                } else {
-                    key.as_bytes()
-                })
-                .unwrap_or_else(|_| HeaderName::from_static("x-data"));
-                if let Ok(hv) = HeaderValue::from_str(&b64) {
-                    headers.append(hname, hv);
+                let raw_key = extra.uplink_data_key.trim();
+                let base_key = if raw_key.is_empty() { "X-Data" } else { raw_key };
+                let seg_len = extra
+                    .uplink_chunk_size
+                    .filter(|r| r.max > 0)
+                    .map(|r| r.sample().max(1) as usize)
+                    .unwrap_or(DEFAULT_HEADER_UPLINK_CHUNK_SIZE as usize)
+                    .max(1);
+                for (idx, chunk_bytes) in b64.as_bytes().chunks(seg_len).enumerate() {
+                    let seg_str = std::str::from_utf8(chunk_bytes).unwrap_or("");
+                    let indexed_name = format!("{base_key}-{idx}");
+                    let hname = HeaderName::from_bytes(indexed_name.as_bytes())
+                        .unwrap_or_else(|_| {
+                            HeaderName::from_bytes(format!("x-data-{idx}").as_bytes())
+                                .unwrap_or_else(|_| HeaderName::from_static("x-data-0"))
+                        });
+                    if let Ok(hv) = HeaderValue::from_str(seg_str) {
+                        headers.insert(hname, hv);
+                    }
                 }
             }
             true
@@ -99,16 +111,26 @@ pub fn apply_xhttp_uplink_data_to_headers(
             if !payload.is_empty() {
                 let b64 = encode_xhttp_uplink_chunk(payload);
                 let raw_key = extra.uplink_data_key.trim();
-                let key = if raw_key.is_empty() { "x_data" } else { raw_key };
-                let merged = match headers
+                let base_key = if raw_key.is_empty() { "x_data" } else { raw_key };
+                let seg_len = extra
+                    .uplink_chunk_size
+                    .filter(|r| r.max > 0)
+                    .map(|r| r.sample().max(1) as usize)
+                    .unwrap_or(DEFAULT_COOKIE_UPLINK_CHUNK_SIZE as usize)
+                    .max(1);
+                let mut cookie_segs = Vec::new();
+                if let Some(existing) = headers
                     .get(http::header::COOKIE)
                     .and_then(|v| v.to_str().ok())
                     .filter(|s| !s.trim().is_empty())
                 {
-                    Some(existing) => format!("{existing}; {key}={b64}"),
-                    None => format!("{key}={b64}"),
-                };
-                if let Ok(hv) = HeaderValue::from_str(&merged) {
+                    cookie_segs.push(existing.to_owned());
+                }
+                for (idx, chunk_bytes) in b64.as_bytes().chunks(seg_len).enumerate() {
+                    let seg_str = std::str::from_utf8(chunk_bytes).unwrap_or("");
+                    cookie_segs.push(format!("{base_key}_{idx}={seg_str}"));
+                }
+                if let Ok(hv) = HeaderValue::from_str(&cookie_segs.join("; ")) {
                     headers.insert(http::header::COOKIE, hv);
                 }
             }
@@ -119,6 +141,8 @@ pub fn apply_xhttp_uplink_data_to_headers(
 
 /// Extracts and Base64-decodes uplink bytes from request Headers or `Cookie` when
 /// `extra.uplink_data_placement` is `"header"` or `"cookie"`.
+/// Supports Xray indexed multi-part keys (`X-Data-0`, `X-Data-1`, ... / `x_data_0`, `x_data_1`, ...)
+/// concatenated in numerical order before Base64 decoding, with seamless fallback to unindexed single keys.
 /// Returns `Ok(None)` when standard HTTP body uplink placement is used.
 pub fn extract_xhttp_uplink_data(
     headers: &HeaderMap,
@@ -127,21 +151,57 @@ pub fn extract_xhttp_uplink_data(
     match UplinkDataPlacement::from_extra(extra) {
         UplinkDataPlacement::Body => Ok(None),
         UplinkDataPlacement::Header => {
-            let key = extra.uplink_data_key.trim();
-            let mut decoded = Vec::new();
+            let raw_key = extra.uplink_data_key.trim();
+            let prefix_a = if raw_key.is_empty() {
+                "x-data".to_string()
+            } else {
+                raw_key.to_ascii_lowercase()
+            };
+            let prefix_b = if raw_key.is_empty() {
+                Some("x_data")
+            } else {
+                None
+            };
+
+            let mut indexed: Vec<(usize, &str)> = Vec::new();
+            let mut unindexed: Vec<&str> = Vec::new();
+
             for (hname, hval) in headers.iter() {
                 let name = hname.as_str();
-                let matched = if key.is_empty() {
-                    name.eq_ignore_ascii_case("x-data") || name.eq_ignore_ascii_case("x_data")
-                } else {
-                    name.eq_ignore_ascii_case(key)
-                };
-                if !matched {
-                    continue;
-                }
                 let val_str = hval
                     .to_str()
                     .map_err(|_| "non-ASCII XHTTP uplink data header")?;
+                let lower = name.to_ascii_lowercase();
+                let suffix_idx = lower
+                    .strip_prefix(&prefix_a)
+                    .or_else(|| prefix_b.and_then(|pb| lower.strip_prefix(pb)))
+                    .and_then(|rest| {
+                        rest.strip_prefix('-')
+                            .or_else(|| rest.strip_prefix('_'))
+                            .and_then(|num| num.parse::<usize>().ok())
+                    });
+                if let Some(idx) = suffix_idx {
+                    indexed.push((idx, val_str.trim()));
+                } else if lower == prefix_a || prefix_b == Some(lower.as_str()) {
+                    unindexed.push(val_str.trim());
+                }
+            }
+
+            if !indexed.is_empty() {
+                indexed.sort_by_key(|&(idx, _)| idx);
+                let mut joined = String::new();
+                for (expected, (got_idx, part)) in indexed.into_iter().enumerate() {
+                    if got_idx != expected {
+                        return Err("missing indexed XHTTP uplink header segment");
+                    }
+                    joined.push_str(part);
+                }
+                let decoded = decode_xhttp_uplink_chunk(&joined)?;
+                return Ok(Some(Bytes::from(decoded)));
+            }
+
+            let mut decoded = Vec::new();
+            for val_str in unindexed {
                 for token in val_str.split(',') {
                     let t = token.trim();
                     if !t.is_empty() {
@@ -152,25 +212,63 @@ pub fn extract_xhttp_uplink_data(
             Ok(Some(Bytes::from(decoded)))
         }
         UplinkDataPlacement::Cookie => {
-            let key = extra.uplink_data_key.trim();
-            let mut decoded = Vec::new();
+            let raw_key = extra.uplink_data_key.trim();
+            let prefix_a = if raw_key.is_empty() {
+                "x_data".to_string()
+            } else {
+                raw_key.to_ascii_lowercase()
+            };
+            let prefix_b = if raw_key.is_empty() {
+                Some("x-data")
+            } else {
+                None
+            };
+
+            let mut indexed: Vec<(usize, &str)> = Vec::new();
+            let mut unindexed: Vec<&str> = Vec::new();
+
             for hval in headers.get_all(http::header::COOKIE) {
                 let val_str = hval
                     .to_str()
                     .map_err(|_| "non-ASCII XHTTP Cookie header")?;
                 for pair in val_str.split(';') {
                     if let Some((ck, cv)) = pair.trim().split_once('=') {
-                        let ck = ck.trim();
+                        let ck_lower = ck.trim().to_ascii_lowercase();
                         let cv = cv.trim();
-                        let matched = if key.is_empty() {
-                            ck.eq_ignore_ascii_case("x_data") || ck.eq_ignore_ascii_case("x-data")
-                        } else {
-                            ck.eq_ignore_ascii_case(key)
-                        };
-                        if matched && !cv.is_empty() {
-                            decoded.extend_from_slice(&decode_xhttp_uplink_chunk(cv)?);
+                        let suffix_idx = ck_lower
+                            .strip_prefix(&prefix_a)
+                            .or_else(|| prefix_b.and_then(|pb| ck_lower.strip_prefix(pb)))
+                            .and_then(|rest| {
+                                rest.strip_prefix('_')
+                                    .or_else(|| rest.strip_prefix('-'))
+                                    .and_then(|num| num.parse::<usize>().ok())
+                            });
+                        if let Some(idx) = suffix_idx {
+                            indexed.push((idx, cv));
+                        } else if ck_lower == prefix_a || prefix_b == Some(ck_lower.as_str()) {
+                            unindexed.push(cv);
                         }
                     }
+                }
+            }
+
+            if !indexed.is_empty() {
+                indexed.sort_by_key(|&(idx, _)| idx);
+                let mut joined = String::new();
+                for (expected, (got_idx, part)) in indexed.into_iter().enumerate() {
+                    if got_idx != expected {
+                        return Err("missing indexed XHTTP uplink cookie segment");
+                    }
+                    joined.push_str(part);
+                }
+                let decoded = decode_xhttp_uplink_chunk(&joined)?;
+                return Ok(Some(Bytes::from(decoded)));
+            }
+
+            let mut decoded = Vec::new();
+            for cv in unindexed {
+                if !cv.is_empty() {
+                    decoded.extend_from_slice(&decode_xhttp_uplink_chunk(cv)?);
                 }
             }
             Ok(Some(Bytes::from(decoded)))

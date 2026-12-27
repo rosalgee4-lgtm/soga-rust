@@ -292,7 +292,38 @@ pub fn encode_chain_client_handshake(
     chain_f_interval_secs: u64,
     initial_payload: &[u8],
 ) -> Result<(BytesMut, AuthChainCodec)> {
-    let user_key = user_password.as_bytes();
+    encode_chain_client_handshake_with_key(
+        variant,
+        client_iv,
+        node_key,
+        uid,
+        user_password.as_bytes(),
+        client_id,
+        connection_id,
+        overhead,
+        tcp_mss,
+        chain_f_interval_secs,
+        initial_payload,
+    )
+}
+
+/// Encodes the 36-byte client handshake header + initial encrypted chunk for `auth_chain_a`..`auth_chain_f`
+/// using an explicit `user_key` byte slice (`user_password.as_bytes()` when `protocol_param` is configured,
+/// or `node_key` when `protocol_param` is empty).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_chain_client_handshake_with_key(
+    variant: AuthChainVariant,
+    client_iv: &[u8],
+    node_key: &[u8],
+    uid: u32,
+    user_key: &[u8],
+    client_id: u32,
+    connection_id: u32,
+    overhead: u16,
+    tcp_mss: u16,
+    chain_f_interval_secs: u64,
+    initial_payload: &[u8],
+) -> Result<(BytesMut, AuthChainCodec)> {
     let mut rand4 = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut rand4);
 

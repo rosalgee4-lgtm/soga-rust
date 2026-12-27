@@ -210,38 +210,49 @@ impl ChainPaddingShaper {
                 }
             }
             AuthChainVariant::ChainC => {
-                let pos = self
+                if self
                     .list_primary
-                    .partition_point(|&x| usize::from(x) < other_len);
-                if pos < self.list_primary.len() {
+                    .last()
+                    .is_some_and(|&last| other_len < usize::from(last))
+                {
+                    let pos = self
+                        .list_primary
+                        .partition_point(|&x| usize::from(x) < other_len);
                     let pick =
                         pos + (rng.next_u64() as usize % (self.list_primary.len() - pos));
                     usize::from(self.list_primary[pick]).saturating_sub(other_len)
+                } else if other_len >= 1440 {
+                    0
                 } else {
                     Self::base_random_len(other_len, &mut rng)
                 }
             }
             AuthChainVariant::ChainD => {
-                let pos = self
+                if self
                     .list_primary
-                    .partition_point(|&x| usize::from(x) < other_len);
-                if pos < self.list_primary.len() {
+                    .last()
+                    .is_none_or(|&last| other_len >= usize::from(last))
+                {
+                    0
+                } else {
+                    let pos = self
+                        .list_primary
+                        .partition_point(|&x| usize::from(x) < other_len);
                     let pick =
                         pos + (rng.next_u64() as usize % (self.list_primary.len() - pos));
                     usize::from(self.list_primary[pick]).saturating_sub(other_len)
-                } else {
-                    (rng.next_u64() % 31) as usize
                 }
             }
             AuthChainVariant::ChainE | AuthChainVariant::ChainF => {
-                // ChainE & ChainF align deterministically to the first table entry `>= other_len`
+                // ChainE & ChainF align deterministically to the first table entry `>= other_len`,
+                // returning `0` once `other_len` reaches or exceeds the maximum table entry.
                 let pos = self
                     .list_primary
                     .partition_point(|&x| usize::from(x) < other_len);
                 if pos < self.list_primary.len() {
                     usize::from(self.list_primary[pos]).saturating_sub(other_len)
                 } else {
-                    Self::base_random_len(other_len, &mut rng)
+                    0
                 }
             }
         };
@@ -259,5 +270,35 @@ impl ChainPaddingShaper {
     pub fn udp_padding_len(md5_hash: &[u8; 16]) -> usize {
         let mut rng = XorShift128Plus::from_key_bytes(md5_hash);
         (rng.next_u64() % 127) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ssr_chain_c_d_e_f_padding_boundaries_match_original_kernel() {
+        let node_key = b"ssr-node-key-16b";
+        let last_hash = [0x5Au8; 16];
+        let overhead = 4u16;
+
+        // ChainC: `other_len >= 1440` returns 0.
+        let tbl_c = ChainPaddingShaper::new(AuthChainVariant::ChainC, node_key, overhead, 0);
+        assert_eq!(tbl_c.compute_frame_padding(&last_hash, 1440 - usize::from(overhead)), (0, 0));
+
+        // ChainD: `other_len >= list_primary.last()` strictly returns 0 (`#15`).
+        let tbl_d = ChainPaddingShaper::new(AuthChainVariant::ChainD, node_key, overhead, 0);
+        let last_d = usize::from(*tbl_d.list_primary.last().unwrap());
+        assert_eq!(tbl_d.compute_frame_padding(&last_hash, last_d - usize::from(overhead)), (0, 0));
+        assert_eq!(tbl_d.compute_frame_padding(&last_hash, last_d + 16), (0, 0));
+
+        // ChainE & ChainF: `other_len >= list_primary.last()` strictly returns 0 (`#15`).
+        for variant in [AuthChainVariant::ChainE, AuthChainVariant::ChainF] {
+            let tbl = ChainPaddingShaper::new(variant, node_key, overhead, 86400);
+            let last = usize::from(*tbl.list_primary.last().unwrap());
+            assert_eq!(tbl.compute_frame_padding(&last_hash, last - usize::from(overhead)), (0, 0));
+            assert_eq!(tbl.compute_frame_padding(&last_hash, last + 8), (0, 0));
+        }
     }
 }

@@ -282,10 +282,33 @@ impl OnlineTracker {
         let mut entry = self.users.entry(user_id).or_default();
         entry.sweep_expired_devices(now, expiry);
 
+        let masked = self.mask_client_ip(canon_real);
+        let covered_ip_slots = entry
+            .limit_devices
+            .keys()
+            .filter(|k| match k {
+                DeviceKey::Ip(subnet) => entry
+                    .ip_ssr_cids
+                    .get(subnet)
+                    .or_else(|| entry.ip_ssr_cids.get(&canon_real).filter(|_| *subnet == masked))
+                    .is_some_and(|h| entry.limit_devices.contains_key(&DeviceKey::Cid(h.cid))),
+                DeviceKey::Cid(_) => false,
+            })
+            .count();
+        let effective_devices = entry.limit_devices.len().saturating_sub(covered_ip_slots);
+        let shares_unpaired_ip_slot = ssr_cid.is_some()
+            && entry.limit_devices.contains_key(&DeviceKey::Ip(masked))
+            && !entry
+                .ip_ssr_cids
+                .get(&masked)
+                .or_else(|| entry.ip_ssr_cids.get(&canon_real))
+                .is_some_and(|h| entry.limit_devices.contains_key(&DeviceKey::Cid(h.cid)));
+
         if enforce_local_device_limit
             && device_limit > 0
             && !entry.limit_devices.contains_key(&device_key)
-            && entry.limit_devices.len() >= device_limit as usize
+            && !shares_unpaired_ip_slot
+            && effective_devices >= device_limit as usize
         {
             return Err(LimitRejectReason::LocalDeviceLimit);
         }
