@@ -1,12 +1,11 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use tokio::net::TcpStream;
 
-use crate::mux::uot::UOT_ATYP_IPV4;
 use crate::protocol::anytls::inbound::compute_auth_hash;
 use crate::protocol::anytls::padding::PaddingScheme;
 use crate::protocol::anytls::session::{
@@ -17,7 +16,7 @@ use crate::{
     BoxDatagram, BoxFuture, BoxStream, ConnectionMeta, OutboundConnector, TargetAddr,
 };
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for [`AnyTlsOutbound`].
 #[derive(Clone, Debug)]
@@ -32,7 +31,7 @@ pub struct AnyTlsOutboundConfig {
     pub max_streams_per_session: usize,
     /// Maximum pooled sessions (defaults to `8`).
     pub max_idle_sessions: usize,
-    /// Session handshake timeout (defaults to `10s`).
+    /// Session handshake timeout (defaults to `5s`).
     pub handshake_timeout: Duration,
 }
 
@@ -57,6 +56,7 @@ pub struct AnyTlsOutbound {
     lower: Option<Arc<dyn OutboundConnector>>,
     pool: Mutex<Vec<Arc<AnyTlsClientSession>>>,
     dial_lock: tokio::sync::Mutex<()>,
+    last_failed_at: Mutex<Option<Instant>>,
     idle_session_timeout: Duration,
 }
 
@@ -87,6 +87,7 @@ impl AnyTlsOutbound {
             lower,
             pool: Mutex::new(Vec::new()),
             dial_lock: tokio::sync::Mutex::new(()),
+            last_failed_at: Mutex::new(None),
             idle_session_timeout: DEFAULT_SESSION_IDLE_TIMEOUT,
         }
     }
@@ -129,13 +130,21 @@ impl AnyTlsOutbound {
             return Ok(existing);
         }
 
+        let queued_at = Instant::now();
         let _dial_guard = self.dial_lock.lock().await;
         if let Some(existing) = self.try_acquire_pooled_session() {
             return Ok(existing);
         }
+        if self
+            .last_failed_at
+            .lock()
+            .is_some_and(|failed_at| failed_at >= queued_at)
+        {
+            bail!("anytls outbound concurrent dial failed");
+        }
 
         let idle_timeout = self.idle_session_timeout;
-        let sess = tokio::time::timeout(self.config.handshake_timeout, async {
+        let dial_res = tokio::time::timeout(self.config.handshake_timeout, async {
             let conn = self.open_underlying_stream(fallback_target, meta).await?;
             AnyTlsClientSession::connect_with_idle_timeout(
                 conn,
@@ -145,8 +154,22 @@ impl AnyTlsOutbound {
             )
             .await
         })
-        .await
-        .map_err(|_| anyhow!("anytls outbound session handshake timed out"))??;
+        .await;
+
+        let sess = match dial_res {
+            Ok(Ok(sess)) => {
+                *self.last_failed_at.lock() = None;
+                sess
+            }
+            Ok(Err(err)) => {
+                *self.last_failed_at.lock() = Some(Instant::now());
+                return Err(err);
+            }
+            Err(_) => {
+                *self.last_failed_at.lock() = Some(Instant::now());
+                bail!("anytls outbound session handshake timed out");
+            }
+        };
 
         {
             let mut guard = self.pool.lock();
@@ -192,8 +215,8 @@ impl OutboundConnector for AnyTlsOutbound {
     ) -> BoxFuture<'a, Result<BoxDatagram>> {
         Box::pin(async move {
             let uot_target = TargetAddr::new(UOT_V2_MAGIC_DOMAIN, 0);
-            // UoT v2 non-connect multi-destination preface using Sing `AddrParser` (`UOT_ATYP_IPV4 = 0x00`, `0.0.0.0:0`).
-            let uot_v2_preface: [u8; 8] = [0x00, UOT_ATYP_IPV4, 0, 0, 0, 0, 0, 0];
+            // UoT v2 non-connect multi-destination preface using SOCKS5 ATYP_IPV4 = 1 (`0.0.0.0:0`).
+            let uot_v2_preface: [u8; 8] = [0x00, 0x01, 0, 0, 0, 0, 0, 0];
             let fallback_srv = self
                 .config
                 .server
@@ -651,5 +674,76 @@ mod tests {
 
         assert_eq!(closed_conns.load(Ordering::Acquire), 3);
         accept_loop.abort();
+    }
+
+    #[tokio::test]
+    async fn test_anytls_outbound_concurrent_dial_failure_fast_fails_queued_waiters() {
+        struct StalledLowerConnector;
+
+        impl OutboundConnector for StalledLowerConnector {
+            fn protocol_name(&self) -> &'static str {
+                "stalled-lower"
+            }
+
+            fn connect_stream<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+                _meta: &'a ConnectionMeta,
+            ) -> BoxFuture<'a, Result<BoxStream>> {
+                Box::pin(async {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                })
+            }
+
+            fn connect_datagram<'a>(
+                &'a self,
+                _meta: &'a ConnectionMeta,
+            ) -> BoxFuture<'a, Result<BoxDatagram>> {
+                Box::pin(async { bail!("unsupported") })
+            }
+        }
+
+        let default_cfg = AnyTlsOutboundConfig::default();
+        assert_eq!(
+            default_cfg.handshake_timeout,
+            Duration::from_secs(5),
+            "default AnyTLS outbound handshake timeout must be 5s"
+        );
+
+        let outbound = Arc::new(AnyTlsOutbound::with_transport(
+            AnyTlsOutboundConfig {
+                server: Some(TargetAddr::new("127.0.0.1", 443)),
+                password: "pw".to_string(),
+                handshake_timeout: Duration::from_millis(150),
+                ..Default::default()
+            },
+            Arc::new(StalledLowerConnector),
+        ));
+        let cmeta = ConnectionMeta::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 55100),
+            "tcp",
+        );
+
+        let start = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            let out_c = Arc::clone(&outbound);
+            let meta_c = cmeta.clone();
+            tasks.push(tokio::spawn(async move {
+                out_c
+                    .connect_stream(&TargetAddr::new("example.com", 443), &meta_c)
+                    .await
+            }));
+        }
+
+        for t in tasks {
+            assert!(t.await.unwrap().is_err());
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "queued AnyTLS concurrent waiters must fast-fail instead of serializing N timeouts (elapsed={elapsed:?})"
+        );
     }
 }

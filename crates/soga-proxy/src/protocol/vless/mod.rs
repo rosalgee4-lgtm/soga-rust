@@ -1645,4 +1645,270 @@ mod tests {
             assert_eq!(&received[1].0[..], b"xudp-bravo-payload");
         }
     }
+
+    #[tokio::test]
+    async fn test_vless_outer_direct_tls_plus_vless_encryption_plus_vision_three_layer_isolation() {
+        use std::sync::Arc;
+        use rustls::pki_types::ServerName;
+        use rustls::{ClientConnection, RootCertStore, ServerConnection};
+        use crate::transport::tls::{
+            DirectTlsStream, build_server_tls_config, ensure_rustls_crypto_provider,
+            generate_self_signed_cert, ring_crypto_provider,
+        };
+
+        ensure_rustls_crypto_provider();
+        let (certs, key) =
+            generate_self_signed_cert(&["three-layer.soga.test".to_string()]).unwrap();
+        let srv_tls_cfg =
+            build_server_tls_config(certs.clone(), key, &["h2".to_string()]).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(certs[0].clone()).unwrap();
+        let mut cli_tls_cfg =
+            rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        cli_tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let cli_tls_cfg = Arc::new(cli_tls_cfg);
+
+        let seed = [0x5Du8; 64];
+        let kp = HybridKeyPair::from_seed_64(&seed);
+        let seed_b64 = URL_SAFE_NO_PAD.encode(seed);
+        let ek_b64 = URL_SAFE_NO_PAD.encode(kp.mlkem_public_key_bytes());
+        let uuid_str = "d342d11e-d424-4583-b36e-524ab1f0afa4";
+        let uuid_bytes = *Uuid::parse_str(uuid_str).unwrap().as_bytes();
+
+        let dec_str = format!("mlkem768x25519plus.random.600s.100-111-222.75-0-0.{seed_b64}");
+        let enc_str = format!("mlkem768x25519plus.random.0rtt.100-111-222.75-0-0.{ek_b64}");
+
+        let inbound = Arc::new(
+            VlessInbound::from_decryption_str(None, &dec_str, &[vless_user(301, uuid_str)])
+                .unwrap()
+                .with_flow(VLESS_FLOW_VISION)
+                .unwrap(),
+        );
+        let enc_cfg = VlessClientEncryptionConfig::parse(&enc_str)
+            .unwrap()
+            .unwrap();
+        let outbound = Arc::new(
+            VlessOutbound::new(VlessOutboundConfig {
+                server_addr: TargetAddr::new("three-layer.soga.test", 443),
+                uuid: uuid_bytes,
+                flow: Some(VLESS_FLOW_VISION.to_string()),
+                encryption: Some(enc_cfg),
+            })
+            .unwrap(),
+        );
+
+        // Exercise both 1-RTT (attempt 0) and 0-RTT (attempt 1) across 3 layers:
+        // DirectTlsStream -> VlessEncryptedStream -> VisionStream!
+        for attempt in 0..2u16 {
+            if attempt == 1 {
+                assert!(outbound.has_cached_0rtt_ticket());
+            }
+
+            let (c_tcp, s_tcp) = tokio::io::duplex(256 * 1024);
+            let s_conn = ServerConnection::new(Arc::clone(&srv_tls_cfg)).unwrap();
+            let c_conn = ClientConnection::new(
+                Arc::clone(&cli_tls_cfg),
+                ServerName::try_from("three-layer.soga.test").unwrap(),
+            )
+            .unwrap();
+
+            let mut srv_tls =
+                DirectTlsStream::new_server(Box::new(s_tcp) as crate::BoxStream, s_conn);
+            let mut cli_tls =
+                DirectTlsStream::new_client(Box::new(c_tcp) as crate::BoxStream, c_conn);
+            tokio::try_join!(srv_tls.complete_handshake(), cli_tls.complete_handshake()).unwrap();
+
+            let srv_outer_ctrl = srv_tls.direct_control();
+            let cli_outer_ctrl = cli_tls.direct_control();
+
+            let inner_ch = build_synthetic_tls13_client_hello();
+            let inner_sh = build_synthetic_tls13_server_hello();
+            let inner_ccs = vec![0x14u8, 0x03, 0x03, 0x00, 0x01, 0x01];
+            let mut srv_flight = inner_sh.clone();
+            srv_flight.extend_from_slice(&inner_ccs);
+            srv_flight.extend_from_slice(&wrap_tls13_app_data(&vec![0xC2u8; 9_000]));
+
+            let mut cli_fin = inner_ccs.clone();
+            cli_fin.extend_from_slice(&wrap_tls13_app_data(b"three-layer-client-finished"));
+
+            let mut direct_c2s = Vec::with_capacity(8 * (5 + 8192));
+            let mut direct_s2c = Vec::with_capacity(8 * (5 + 8192));
+            for idx in 0..8u8 {
+                let pc: Vec<u8> = (0..8192)
+                    .map(|i| ((i * 23 + usize::from(idx)) & 0xFF) as u8)
+                    .collect();
+                let ps: Vec<u8> = (0..8192)
+                    .map(|i| ((i * 41 + usize::from(idx) + 5) & 0xFF) as u8)
+                    .collect();
+                direct_c2s.extend_from_slice(&wrap_tls13_app_data(&pc));
+                direct_s2c.extend_from_slice(&wrap_tls13_app_data(&ps));
+            }
+
+            let target = TargetAddr::new("inner.three-layer.example", 443);
+            let ch_srv = inner_ch.clone();
+            let sf_cli = srv_flight.clone();
+            let cf_srv = cli_fin.clone();
+            let c2s_exp = direct_c2s.clone();
+            let s2c_exp = direct_s2c.clone();
+            let in_c = Arc::clone(&inbound);
+            let out_c = Arc::clone(&outbound);
+            let srv_outer_check = Arc::clone(&srv_outer_ctrl);
+            let cli_outer_check = Arc::clone(&cli_outer_ctrl);
+
+            let srv_task = async move {
+                let mut meta = ConnectionMeta::new(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 31, 0, 1)), 48000 + attempt),
+                    "tcp",
+                );
+                meta.sni = srv_tls.server_name();
+                meta.alpn = srv_tls.negotiated_alpn();
+                meta.set_vision_direct(Arc::clone(&srv_outer_ctrl));
+
+                let InboundOutcome::Stream { mut stream, meta } =
+                    in_c.handle_stream(Box::new(srv_tls), meta).await.unwrap()
+                else {
+                    panic!("expected 3-layer VLESS Stream");
+                };
+                assert_eq!(meta.user_id, Some(301));
+                assert!(meta.vision_direct_control.is_none());
+
+                let mut got_ch = vec![0u8; ch_srv.len()];
+                stream.read_exact(&mut got_ch).await.unwrap();
+                assert_eq!(got_ch, ch_srv);
+
+                stream.write_all(&srv_flight).await.unwrap();
+                stream.flush().await.unwrap();
+
+                let mut got_cf = vec![0u8; cf_srv.len()];
+                stream.read_exact(&mut got_cf).await.unwrap();
+                assert_eq!(got_cf, cf_srv);
+
+                // Outer TLS controller MUST remain completely untouched (encrypted)!
+                assert!(
+                    !srv_outer_check.is_read_direct() && !srv_outer_check.is_write_direct(),
+                    "outer server DirectTlsStream must stay encrypted when vless_encryption is enabled"
+                );
+
+                let (mut sr, mut sw) = tokio::io::split(stream);
+                let mut got_c2s = vec![0u8; c2s_exp.len()];
+                let (_, ()) = tokio::join!(
+                    async { sr.read_exact(&mut got_c2s).await.unwrap() },
+                    async {
+                        sw.write_all(&direct_s2c).await.unwrap();
+                        sw.flush().await.unwrap();
+                    }
+                );
+                assert_eq!(got_c2s, c2s_exp);
+                assert!(!srv_outer_check.is_read_direct() && !srv_outer_check.is_write_direct());
+            };
+
+            let cli_task = async move {
+                let mut cli_stream = out_c
+                    .handshake_stream_with_direct_control(
+                        Box::new(cli_tls),
+                        &target,
+                        Some(Arc::clone(&cli_outer_ctrl)),
+                    )
+                    .await
+                    .unwrap();
+
+                cli_stream.write_all(&inner_ch).await.unwrap();
+                cli_stream.flush().await.unwrap();
+
+                let mut got_sf = vec![0u8; sf_cli.len()];
+                cli_stream.read_exact(&mut got_sf).await.unwrap();
+                assert_eq!(got_sf, sf_cli);
+
+                cli_stream.write_all(&cli_fin).await.unwrap();
+                cli_stream.flush().await.unwrap();
+
+                // Outer TLS controller MUST remain completely untouched (encrypted)!
+                assert!(
+                    !cli_outer_check.is_read_direct() && !cli_outer_check.is_write_direct(),
+                    "outer client DirectTlsStream must stay encrypted when vless_encryption is enabled"
+                );
+
+                let (mut cr, mut cw) = tokio::io::split(cli_stream);
+                let mut got_s2c = vec![0u8; s2c_exp.len()];
+                let ((), _) = tokio::join!(
+                    async {
+                        cw.write_all(&direct_c2s).await.unwrap();
+                        cw.flush().await.unwrap();
+                    },
+                    async { cr.read_exact(&mut got_s2c).await.unwrap() }
+                );
+                assert_eq!(got_s2c, s2c_exp);
+                assert!(!cli_outer_check.is_read_direct() && !cli_outer_check.is_write_direct());
+            };
+
+            tokio::join!(srv_task, cli_task);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vless_outbound_handshake_1rtt_timeout_protection() {
+        use std::time::Duration;
+        use crate::protocol::vless::outbound::DEFAULT_VLESS_HANDSHAKE_TIMEOUT;
+
+        assert_eq!(DEFAULT_VLESS_HANDSHAKE_TIMEOUT, Duration::from_secs(15));
+
+        let seed = [0x3Au8; 64];
+        let kp = HybridKeyPair::from_seed_64(&seed);
+        let ek_b64 = URL_SAFE_NO_PAD.encode(kp.mlkem_public_key_bytes());
+        let enc_str = format!("mlkem768x25519plus.native.1rtt.100-111-222.0-0-0.{ek_b64}");
+        let enc_cfg = VlessClientEncryptionConfig::parse(&enc_str)
+            .unwrap()
+            .unwrap();
+        let outbound = VlessOutbound::new(VlessOutboundConfig {
+            server_addr: TargetAddr::new("127.0.0.1", 8443),
+            uuid: [0x11u8; 16],
+            flow: None,
+            encryption: Some(enc_cfg),
+        })
+        .unwrap();
+        assert_eq!(outbound.handshake_timeout(), Duration::from_secs(15));
+
+        let fast_outbound = outbound.with_handshake_timeout(Duration::from_millis(40));
+        let target = TargetAddr::new("stalled.vless.example", 443);
+
+        // Stalled server peer accepts client 1-RTT flight but never replies with `server_eph_ct`!
+        {
+            let (c_io, _stalled_srv) = tokio::io::duplex(32 * 1024);
+            let err = match fast_outbound.handshake_stream(Box::new(c_io), &target).await {
+                Ok(_) => panic!("stalled 1-RTT stream handshake must time out"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("timed out"),
+                "unexpected stream timeout error: {err}"
+            );
+        }
+        {
+            let (c_io, _stalled_srv) = tokio::io::duplex(32 * 1024);
+            let err = match fast_outbound.handshake_datagram(Box::new(c_io), &target).await {
+                Ok(_) => panic!("stalled 1-RTT datagram handshake must time out"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("timed out"),
+                "unexpected datagram timeout error: {err}"
+            );
+        }
+        {
+            let (c_io, _stalled_srv) = tokio::io::duplex(32 * 1024);
+            let err = match fast_outbound.handshake_xudp_datagram(Box::new(c_io)).await {
+                Ok(_) => panic!("stalled 1-RTT xudp handshake must time out"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("timed out"),
+                "unexpected xudp timeout error: {err}"
+            );
+        }
+    }
 }

@@ -32,7 +32,7 @@ const UOT_READ_BUF_CAP: usize = 16 * 1024;
 pub enum UotVersion {
     /// `sp.udp-over-tcp.arpa`: no stream handshake header; every packet carries `[UotAddr][Len: u16 BE][Payload]`.
     V1,
-    /// `sp.v2.udp-over-tcp.arpa`: starts with `[isConnect: u8][UotAddr]`.
+    /// `sp.v2.udp-over-tcp.arpa`: starts with `[isConnect: u8][SOCKS5Addr]`.
     V2,
 }
 
@@ -215,7 +215,7 @@ pub(crate) fn try_parse_uot_frame(
     Ok(Some((target, payload_off, total_len)))
 }
 
-/// UoT v2 initial stream handshake header (`[is_connect: u8][UotTargetAddr]`).
+/// UoT v2 initial stream handshake header (`[is_connect: u8][SOCKS5TargetAddr]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UotV2Request {
     pub is_connect: bool,
@@ -225,12 +225,12 @@ pub struct UotV2Request {
 impl UotV2Request {
     pub fn encode(&self, out: &mut BytesMut) -> Result<()> {
         out.put_u8(u8::from(self.is_connect));
-        encode_uot_addr(&self.destination, out)
+        self.destination.encode_socks5(out)
     }
 
     pub async fn read_from<R: AsyncRead + Unpin + ?Sized>(reader: &mut R) -> io::Result<Self> {
         let is_connect_byte = reader.read_u8().await?;
-        let destination = read_uot_addr(reader).await?;
+        let destination = TargetAddr::read_socks5(reader).await?;
         Ok(Self {
             is_connect: is_connect_byte != 0,
             destination,
@@ -242,15 +242,38 @@ impl UotV2Request {
         reader: &mut R,
     ) -> io::Result<Self> {
         loop {
-            if !rbuf.is_empty()
-                && let Some((destination, addr_len)) = decode_uot_addr_slice(&rbuf[1..])?
-            {
-                let is_connect = rbuf[0] != 0;
-                rbuf.advance(1 + addr_len);
-                return Ok(Self {
-                    is_connect,
-                    destination,
-                });
+            if rbuf.len() >= 2 {
+                let addr_buf = &rbuf[1..];
+                let maybe_addr_len = match addr_buf[0] {
+                    0x01 => Some(7usize),
+                    0x03 => {
+                        if addr_buf.len() >= 2 {
+                            Some(2 + usize::from(addr_buf[1]) + 2)
+                        } else {
+                            None
+                        }
+                    }
+                    0x04 => Some(19usize),
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("unknown socks5 address type {other}"),
+                        ));
+                    }
+                };
+                if let Some(addr_len) = maybe_addr_len
+                    && addr_buf.len() >= addr_len
+                {
+                    let (destination, consumed) =
+                        TargetAddr::decode_socks5_slice(&addr_buf[..addr_len])
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let is_connect = rbuf[0] != 0;
+                    rbuf.advance(1 + consumed);
+                    return Ok(Self {
+                        is_connect,
+                        destination,
+                    });
+                }
             }
             rbuf.reserve(64);
             let n = reader.read_buf(rbuf).await?;
@@ -584,5 +607,91 @@ mod tests {
         let (got2, dst2) = dgram.recv_from().await.unwrap();
         assert_eq!(dst2, target2);
         assert_eq!(&got2[..], b"next");
+    }
+
+    #[tokio::test]
+    async fn test_uot_v2_request_socks5_atyp_and_per_packet_uot_atyp_wire_bytes() {
+        // 1. Verify UotV2Request encodes standard SOCKS5 ATYP bytes (1 = IPv4, 3 = Domain, 4 = IPv6)
+        let req_v4 = UotV2Request {
+            is_connect: true,
+            destination: TargetAddr::new("8.8.4.4", 53),
+        };
+        let mut b_v4 = BytesMut::new();
+        req_v4.encode(&mut b_v4).unwrap();
+        assert_eq!(&b_v4[..], &[0x01, 0x01, 8, 8, 4, 4, 0x00, 53]);
+        assert_eq!(UotV2Request::read_from(&mut &b_v4[..]).await.unwrap(), req_v4);
+
+        let req_dom = UotV2Request {
+            is_connect: true,
+            destination: TargetAddr::new("dns.google", 853),
+        };
+        let mut b_dom = BytesMut::new();
+        req_dom.encode(&mut b_dom).unwrap();
+        assert_eq!(b_dom[0], 0x01);
+        assert_eq!(b_dom[1], 0x03);
+        assert_eq!(b_dom[2], 10);
+        assert_eq!(&b_dom[3..13], b"dns.google");
+        assert_eq!(&b_dom[13..15], &853u16.to_be_bytes());
+        assert_eq!(UotV2Request::read_from(&mut &b_dom[..]).await.unwrap(), req_dom);
+
+        let req_v6 = UotV2Request {
+            is_connect: true,
+            destination: TargetAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5353),
+        };
+        let mut b_v6 = BytesMut::new();
+        req_v6.encode(&mut b_v6).unwrap();
+        assert_eq!(b_v6[0], 0x01);
+        assert_eq!(b_v6[1], 0x04);
+        assert_eq!(b_v6.len(), 20);
+        assert_eq!(&b_v6[18..20], &5353u16.to_be_bytes());
+        assert_eq!(UotV2Request::read_from(&mut &b_v6[..]).await.unwrap(), req_v6);
+
+        // 2. Verify UoT v2 non-connect stream writes SOCKS5 preface `[0x00, 0x01, 0,0,0,0, 0,0]`
+        //    while subsequent datagrams carry Sing AddrParser ATYPs (`0x00` IPv4, `0x01` IPv6, `0x02` Domain).
+        let (cli_io, mut raw_srv) = tokio::io::duplex(4096);
+        let cli_v2 = connect_uot_v2(Box::new(cli_io), None).await.unwrap();
+
+        let dst_v4 = TargetAddr::new("1.1.1.1", 53);
+        let dst_v6 = TargetAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 53);
+        let dst_dom = TargetAddr::new("one.one.one.one", 53);
+        cli_v2.send_to(b"p4", &dst_v4).await.unwrap();
+        cli_v2.send_to(b"p6", &dst_v6).await.unwrap();
+        cli_v2.send_to(b"pd", &dst_dom).await.unwrap();
+
+        let mut preface = [0u8; 8];
+        raw_srv.read_exact(&mut preface).await.unwrap();
+        assert_eq!(preface, [0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+
+        let mut wire_rest = Vec::new();
+        drop(cli_v2);
+        raw_srv.read_to_end(&mut wire_rest).await.unwrap();
+
+        // Packet 1: UoT IPv4 ATYP = 0x00
+        assert_eq!(&wire_rest[..11], &[0x00, 1, 1, 1, 1, 0x00, 53, 0x00, 2, b'p', b'4']);
+        // Packet 2: UoT IPv6 ATYP = 0x01
+        assert_eq!(wire_rest[11], 0x01);
+        let p2_end = 11 + 19 + 2 + 2;
+        assert_eq!(&wire_rest[p2_end - 4..p2_end], &[0x00, 2, b'p', b'6']);
+        // Packet 3: UoT Domain ATYP = 0x02
+        assert_eq!(wire_rest[p2_end], 0x02);
+        assert_eq!(wire_rest[p2_end + 1], 15);
+        assert_eq!(&wire_rest[p2_end + 2..p2_end + 17], b"one.one.one.one");
+
+        // 3. Verify `accept_uot_stream` handles coalesced `[UoT v2 SOCKS5 header || UoT packet]` in one write
+        let (mut coalesced_cli, coalesced_srv) = tokio::io::duplex(4096);
+        let mut combined = Vec::from(&preface[..]);
+        combined.extend_from_slice(&wire_rest);
+        coalesced_cli.write_all(&combined).await.unwrap();
+
+        let (srv_dgram, init_dest) = accept_uot_stream(Box::new(coalesced_srv), UotVersion::V2)
+            .await
+            .unwrap();
+        assert_eq!(
+            init_dest,
+            Some(TargetAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        );
+        assert_eq!(srv_dgram.recv_from().await.unwrap(), (Bytes::from_static(b"p4"), dst_v4));
+        assert_eq!(srv_dgram.recv_from().await.unwrap(), (Bytes::from_static(b"p6"), dst_v6));
+        assert_eq!(srv_dgram.recv_from().await.unwrap(), (Bytes::from_static(b"pd"), dst_dom));
     }
 }

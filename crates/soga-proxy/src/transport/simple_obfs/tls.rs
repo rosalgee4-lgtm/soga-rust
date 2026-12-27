@@ -15,6 +15,34 @@ const TLS_CONTENT_APPLICATION_DATA: u8 = 0x17;
 const MAX_OBFS_TLS_CHUNK: usize = 16 * 1024;
 const OBFS_TLS_BUF_CAP: usize = 18 * 1024;
 
+const OBFS_TLS_CLIENT_CIPHER_SUITES: [u8; 56] = [
+    0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9f, 0xcc, 0xa9, 0xcc, 0xa8, 0xcc, 0xaa, 0xc0, 0x2b, 0xc0,
+    0x2f, 0x00, 0x9e, 0xc0, 0x24, 0xc0, 0x28, 0x00, 0x6b, 0xc0, 0x23, 0xc0, 0x27, 0x00, 0x67,
+    0xc0, 0x0a, 0xc0, 0x14, 0x00, 0x39, 0xc0, 0x09, 0xc0, 0x13, 0x00, 0x33, 0x00, 0x9d, 0x00,
+    0x9c, 0x00, 0x3d, 0x00, 0x3c, 0x00, 0x35, 0x00, 0x2f, 0x00, 0xff,
+];
+
+const OBFS_TLS_CLIENT_FIXED_EXTS: [u8; 66] = [
+    // ec_point_formats (8B)
+    0x00, 0x0b, 0x00, 0x04, 0x03, 0x01, 0x00, 0x02,
+    // supported_groups (14B)
+    0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x19, 0x00, 0x18,
+    // signature_algorithms (36B)
+    0x00, 0x0d, 0x00, 0x20, 0x00, 0x1e, 0x06, 0x01, 0x06, 0x02, 0x06, 0x03, 0x05, 0x01, 0x05,
+    0x02, 0x05, 0x03, 0x04, 0x01, 0x04, 0x02, 0x04, 0x03, 0x03, 0x01, 0x03, 0x02, 0x03, 0x03,
+    0x02, 0x01, 0x02, 0x02, 0x02, 0x03,
+    // encrypt_then_mac (4B)
+    0x00, 0x16, 0x00, 0x00,
+    // extended_master_secret (4B)
+    0x00, 0x17, 0x00, 0x00,
+];
+
+const OBFS_TLS_SERVER_EXTS: [u8; 15] = [
+    0xff, 0x01, 0x00, 0x01, 0x00, // renegotiation_info (5B)
+    0x00, 0x17, 0x00, 0x00, // extended_master_secret (4B)
+    0x00, 0x0b, 0x00, 0x02, 0x01, 0x00, // ec_point_formats (6B)
+];
+
 /// Parsed fields from an incoming `simple-obfs` (`obfs=tls`) `ClientHello` record.
 #[derive(Clone, Debug)]
 pub struct ParsedObfsClientHello {
@@ -24,8 +52,8 @@ pub struct ParsedObfsClientHello {
     pub ticket_payload: Bytes,
 }
 
-/// Encodes a `simple-obfs` (`obfs=tls`) `ClientHello` record embedding `initial_payload` inside
-/// the TLS `SessionTicket` (`0x0023`) extension and `host` inside `server_name` (`0x0000`) into `record`.
+/// Encodes a `simple-obfs` (`obfs=tls`) `ClientHello` record (`217 + host.len() + initial_payload.len()` bytes)
+/// embedding `initial_payload` inside the TLS `SessionTicket` (`0x0023`) extension and `host` inside `server_name` (`0x0000`).
 pub fn encode_obfs_tls_client_hello(host: &str, initial_payload: &[u8], record: &mut BytesMut) {
     let mut rng = rand::thread_rng();
     let mut random = [0u8; 28];
@@ -35,64 +63,54 @@ pub fn encode_obfs_tls_client_hello(host: &str, initial_payload: &[u8], record: 
     let mut session_id = [0u8; 32];
     rng.fill_bytes(&mut session_id);
 
-    // Extensions: SessionTicket (0x0023) + ServerName (0x0000) + EC/Signature basics
-    let mut exts = PooledBuf::acquire(initial_payload.len() + host.len() + 64);
-
-    // 1. SessionTicket (0x0023) carrying the initial proxy ciphertext
-    exts.put_u16(0x0023);
-    exts.put_u16(initial_payload.len() as u16);
-    exts.put_slice(initial_payload);
-
-    // 2. ServerName (0x0000)
-    if !host.is_empty() {
-        let hbytes = host.as_bytes();
-        let list_len = 3 + hbytes.len();
-        exts.put_u16(0x0000);
-        exts.put_u16((2 + list_len) as u16);
-        exts.put_u16(list_len as u16);
-        exts.put_u8(0x00);
-        exts.put_u16(hbytes.len() as u16);
-        exts.put_slice(hbytes);
-    }
-
-    // 3. Supported Groups & Renegotiation Info
-    exts.put_slice(&[
-        0xFF, 0x01, 0x00, 0x01, 0x00, // renegotiation_info
-        0x00, 0x0A, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1D, // x25519
-        0x00, 0x0B, 0x00, 0x02, 0x01, 0x00, // ec_point_formats
-    ]);
-
-    let cipher_suites: &[u8] = &[
-        0xC0, 0x2B, 0xC0, 0x2F, 0xCC, 0xA9, 0xCC, 0xA8, 0xC0, 0x2C, 0xC0, 0x30,
-    ];
-
-    let hs_len = 2 + 4 + 28 + 1 + 32 + 2 + cipher_suites.len() + 2 + 2 + exts.len();
-    let rec_len = 4 + hs_len;
+    let hbytes = host.as_bytes();
+    let exts_len = 79 + hbytes.len() + initial_payload.len();
+    let hs_len = 208 + hbytes.len() + initial_payload.len();
+    let rec_len = 212 + hbytes.len() + initial_payload.len();
 
     record.reserve(5 + rec_len);
+    // Outer Record header: 16 03 01 [u16 BE: 212 + host.len() + data.len()]
     record.put_u8(TLS_CONTENT_HANDSHAKE);
     record.put_u16(0x0301);
     record.put_u16(rec_len as u16);
+
+    // Handshake header: 01 00 [u16 BE: 208 + host.len() + data.len()] + 03 03 + 32B rand + 0x20 + 32B sid
     record.put_u8(0x01); // ClientHello
     record.put_u8(((hs_len >> 16) & 0xFF) as u8);
     record.put_u16((hs_len & 0xFFFF) as u16);
     record.put_u16(0x0303); // TLS 1.2
     record.put_slice(&ts);
     record.put_slice(&random);
-    record.put_u8(32);
+    record.put_u8(0x20);
     record.put_slice(&session_id);
-    record.put_u16(cipher_suites.len() as u16);
-    record.put_slice(cipher_suites);
-    record.put_u8(1); // compression methods len
-    record.put_u8(0x00); // null compression
-    record.put_u16(exts.len() as u16);
-    record.put_slice(&exts);
+
+    // 28 CipherSuites (0x0038 + 56B) + Compression (01 00)
+    record.put_u16(OBFS_TLS_CLIENT_CIPHER_SUITES.len() as u16);
+    record.put_slice(&OBFS_TLS_CLIENT_CIPHER_SUITES);
+    record.put_u8(0x01);
+    record.put_u8(0x00);
+
+    // Extensions total length: [u16 BE: 79 + host.len() + data.len()]
+    record.put_u16(exts_len as u16);
+    // 1. session_ticket (0x0023)
+    record.put_u16(0x0023);
+    record.put_u16(initial_payload.len() as u16);
+    record.put_slice(initial_payload);
+    // 2. server_name (0x0000)
+    record.put_u16(0x0000);
+    record.put_u16((hbytes.len() + 5) as u16);
+    record.put_u16((hbytes.len() + 3) as u16);
+    record.put_u8(0x00);
+    record.put_u16(hbytes.len() as u16);
+    record.put_slice(hbytes);
+    // 3. 66B fixed 5 extensions
+    record.put_slice(&OBFS_TLS_CLIENT_FIXED_EXTS);
 }
 
 /// Builds a `simple-obfs` (`obfs=tls`) `ClientHello` record embedding `initial_payload` inside
 /// the TLS `SessionTicket` (`0x0023`) extension and `host` inside the `server_name` (`0x0000`) extension.
 pub fn build_obfs_tls_client_hello(host: &str, initial_payload: &[u8]) -> BytesMut {
-    let mut record = BytesMut::with_capacity(160 + host.len() + initial_payload.len());
+    let mut record = BytesMut::with_capacity(217 + host.len() + initial_payload.len());
     encode_obfs_tls_client_hello(host, initial_payload, &mut record);
     record
 }
@@ -165,6 +183,7 @@ pub fn parse_obfs_tls_client_hello(record_body: &[u8]) -> Result<ParsedObfsClien
                     let name_type = ext_data[2];
                     let name_len = u16::from_be_bytes([ext_data[3], ext_data[4]]) as usize;
                     if name_type == 0x00
+                        && name_len > 0
                         && ext_data.len() >= 5 + name_len
                         && let Ok(host) = std::str::from_utf8(&ext_data[5..5 + name_len])
                     {
@@ -184,10 +203,10 @@ pub fn parse_obfs_tls_client_hello(record_body: &[u8]) -> Result<ParsedObfsClien
     })
 }
 
-/// Encodes the standard `simple-obfs` (`obfs=tls`, `obfs_tls.c` / Clash `tls.go`) server response flight:
-/// `ServerHello (90B) + ChangeCipherSpec (6B) + HandshakeRecord(0x16 0x03 0x03 [len: u16 BE][first_app_data])`.
+/// Encodes the standard `simple-obfs` (`obfs=tls`) server response flight:
+/// `ServerHello (96B) + ChangeCipherSpec (6B) + HandshakeRecord(0x16 0x03 0x03 [len: u16 BE][first_app_data])`.
 ///
-/// Standard `simple-obfs` clients skip the fixed 99-byte `ServerHello + CCS + 0x16 0x03 0x03` prefix
+/// Standard `simple-obfs` clients skip the fixed 105-byte `ServerHello + CCS + 0x16 0x03 0x03` prefix
 /// and read `[len: u16 BE][first_app_data]` directly as the initial application payload, while all
 /// subsequent server writes use `0x17 0x03 0x03` `ApplicationData` records.
 pub fn encode_obfs_tls_server_hello(
@@ -200,16 +219,11 @@ pub fn encode_obfs_tls_server_hello(
     rng.fill_bytes(&mut rand28);
     let ts = (soga_common::ntp::now_secs() as u32).to_be_bytes();
 
-    let sh_exts: &[u8] = &[
-        0xFF, 0x01, 0x00, 0x01, 0x00, // renegotiation_info
-        0x00, 0x17, 0x00, 0x00, // extended_master_secret (matches standard obfs_tls.c 90B ServerHello)
-    ];
-
-    let sh_body_len = 2 + 32 + 1 + 32 + 2 + 1 + 2 + sh_exts.len();
+    let sh_body_len = 2 + 32 + 1 + 32 + 2 + 1 + 2 + OBFS_TLS_SERVER_EXTS.len();
     let sh_rec_len = 4 + sh_body_len;
 
-    out.reserve(101 + first_app_data.len());
-    // 1. ServerHello (0x16 0x03 0x03, 90 bytes total)
+    out.reserve(107 + first_app_data.len());
+    // 1. ServerHello (0x16 0x03 0x03, 96 bytes total)
     out.put_u8(TLS_CONTENT_HANDSHAKE);
     out.put_u16(0x0303);
     out.put_u16(sh_rec_len as u16);
@@ -223,8 +237,8 @@ pub fn encode_obfs_tls_server_hello(
     out.put_slice(session_id);
     out.put_u16(0xCCA8); // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
     out.put_u8(0x00);
-    out.put_u16(sh_exts.len() as u16);
-    out.put_slice(sh_exts);
+    out.put_u16(OBFS_TLS_SERVER_EXTS.len() as u16);
+    out.put_slice(&OBFS_TLS_SERVER_EXTS);
 
     // 2. ChangeCipherSpec (0x14 0x03 0x03 0x00 0x01 0x01, 6 bytes)
     out.put_slice(&[TLS_CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01]);
@@ -238,7 +252,7 @@ pub fn encode_obfs_tls_server_hello(
 
 /// Builds the standard `simple-obfs` (`obfs=tls`) `ServerHello + ChangeCipherSpec + 0x16(first_app_data)` flight.
 pub fn build_obfs_tls_server_hello(session_id: &[u8; 32], first_app_data: &[u8]) -> BytesMut {
-    let mut out = BytesMut::with_capacity(101 + first_app_data.len());
+    let mut out = BytesMut::with_capacity(107 + first_app_data.len());
     encode_obfs_tls_server_hello(session_id, first_app_data, &mut out);
     out
 }
@@ -261,6 +275,7 @@ enum ObfsTlsRole {
 enum ObfsTlsRxState {
     ServerAppData,
     ClientAwaitServerHello,
+    ClientAwaitChangeCipherSpec,
     ClientAwaitInitialHandshakeData,
     ClientAppData,
 }
@@ -415,20 +430,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ObfsTlsStream<S> {
             }
 
             match (this.rx_state, content_type) {
-                // Client skips the 1st `0x16` record (`ServerHello`), then awaits `CCS` + 2nd `0x16` (initial server payload).
+                // Client skips the 1st `0x16` record (`ServerHello`) and any pre-CCS `0x16` records,
+                // then consumes `CCS` (`0x14`) and treats the post-CCS `0x16` record as initial server payload.
                 (ObfsTlsRxState::ClientAwaitServerHello, TLS_CONTENT_HANDSHAKE) => {
+                    this.read_buf.consume(5 + rec_len);
+                    this.rx_state = ObfsTlsRxState::ClientAwaitChangeCipherSpec;
+                }
+                (ObfsTlsRxState::ClientAwaitChangeCipherSpec, TLS_CONTENT_HANDSHAKE) => {
+                    this.read_buf.consume(5 + rec_len);
+                }
+                (ObfsTlsRxState::ClientAwaitChangeCipherSpec, TLS_CONTENT_CHANGE_CIPHER_SPEC) => {
                     this.read_buf.consume(5 + rec_len);
                     this.rx_state = ObfsTlsRxState::ClientAwaitInitialHandshakeData;
                 }
                 (_, TLS_CONTENT_CHANGE_CIPHER_SPEC) => {
                     this.read_buf.consume(5 + rec_len);
                 }
-                // Standard `simple-obfs` server wraps its initial application data in the 2nd `0x16` record!
+                // Standard `simple-obfs` server wraps its initial application data in the post-CCS `0x16` record!
                 (ObfsTlsRxState::ClientAwaitInitialHandshakeData, TLS_CONTENT_HANDSHAKE)
                 | (_, TLS_CONTENT_APPLICATION_DATA) => {
                     if matches!(
                         this.rx_state,
                         ObfsTlsRxState::ClientAwaitServerHello
+                            | ObfsTlsRxState::ClientAwaitChangeCipherSpec
                             | ObfsTlsRxState::ClientAwaitInitialHandshakeData
                     ) {
                         this.rx_state = ObfsTlsRxState::ClientAppData;
@@ -592,15 +616,17 @@ mod tests {
         srv.write_all(b"ss-second-body").await.unwrap();
         srv.flush().await.unwrap();
 
-        // Verify exact standard `obfs_tls.c` / Clash `tls.go` wire layout (`chunkOffset = 99`)!
-        let mut prefix_99 = [0u8; 99];
-        raw_client.read_exact(&mut prefix_99).await.unwrap();
-        // ServerHello (90B): 0x16 0x03 0x03 0x00 0x55 ...
-        assert_eq!(&prefix_99[..5], &[0x16, 0x03, 0x03, 0x00, 85]);
-        // ChangeCipherSpec (6B) at offset 90..96
-        assert_eq!(&prefix_99[90..96], &[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
-        // 3rd record starts at offset 96..99 with `0x16 0x03 0x03`!
-        assert_eq!(&prefix_99[96..99], &[0x16, 0x03, 0x03]);
+        // Verify exact 105-byte `ServerHello (96B) + CCS (6B) + 0x16 0x03 0x03 (3B)` wire layout!
+        let mut prefix_105 = [0u8; 105];
+        raw_client.read_exact(&mut prefix_105).await.unwrap();
+        // ServerHello (96B): 0x16 0x03 0x03 0x00 0x5b (91) ...
+        assert_eq!(&prefix_105[..5], &[0x16, 0x03, 0x03, 0x00, 91]);
+        assert_eq!(&prefix_105[5..9], &[0x02, 0x00, 0x00, 87]);
+        assert_eq!(&prefix_105[81..96], &OBFS_TLS_SERVER_EXTS);
+        // ChangeCipherSpec (6B) at offset 96..102
+        assert_eq!(&prefix_105[96..102], &[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        // 3rd record starts at offset 102..105 with `0x16 0x03 0x03`!
+        assert_eq!(&prefix_105[102..105], &[0x16, 0x03, 0x03]);
 
         let first_len = raw_client.read_u16().await.unwrap() as usize;
         assert_eq!(first_len, b"ss-first-salt-body".len());
@@ -631,6 +657,36 @@ mod tests {
         let mut all_cli_read = Vec::new();
         obfs_cli.read_to_end(&mut all_cli_read).await.unwrap();
         assert_eq!(all_cli_read, b"first-from-std-srv-and-second");
+
+        // Verify ClientHello exact wire layout: `217 + host.len() + data.len()` bytes
+        for (host, payload) in [("cloudfront.net", &b"ss-init-frame"[..]), ("", &b"no-host"[..])] {
+            let ch = build_obfs_tls_client_hello(host, payload);
+            assert_eq!(ch.len(), 217 + host.len() + payload.len());
+            assert_eq!(&ch[0..3], &[0x16, 0x03, 0x01]);
+            assert_eq!(
+                u16::from_be_bytes([ch[3], ch[4]]) as usize,
+                212 + host.len() + payload.len()
+            );
+            assert_eq!(&ch[5..7], &[0x01, 0x00]);
+            assert_eq!(
+                u16::from_be_bytes([ch[7], ch[8]]) as usize,
+                208 + host.len() + payload.len()
+            );
+            assert_eq!(u16::from_be_bytes([ch[76], ch[77]]), 0x0038);
+            assert_eq!(&ch[78..134], &OBFS_TLS_CLIENT_CIPHER_SUITES);
+            assert_eq!(&ch[134..136], &[0x01, 0x00]);
+            assert_eq!(
+                u16::from_be_bytes([ch[136], ch[137]]) as usize,
+                79 + host.len() + payload.len()
+            );
+            let parsed = parse_obfs_tls_client_hello(&ch[5..]).unwrap();
+            assert_eq!(&parsed.ticket_payload[..], payload);
+            if host.is_empty() {
+                assert_eq!(parsed.sni, None);
+            } else {
+                assert_eq!(parsed.sni.as_deref(), Some(host));
+            }
+        }
     }
 
     #[tokio::test]

@@ -10,7 +10,10 @@ use soga_config::{Conf, ServerType};
 use url::Url;
 
 use crate::xiaov2board::user::parse_config_and_users;
-use crate::{NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, validate_webapi_base};
+use crate::{
+    NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, join_panel_endpoint,
+    validate_webapi_base,
+};
 
 /// XiaoV2Board WebAPI client supporting **6/9** protocols and `sub_type=v2node` hybrid routing.
 #[derive(Clone, Debug)]
@@ -78,7 +81,7 @@ impl Xiaov2boardPanel {
         } else {
             format!("api/v1/server/UniProxy/{action}")
         };
-        let mut url = self.base_url.join(&path)?;
+        let mut url = join_panel_endpoint(&self.base_url, &path)?;
         url.query_pairs_mut()
             .append_pair("token", &self.webapi_key)
             .append_pair("node_id", &node_id.to_string())

@@ -15,9 +15,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::buffer::PooledBuf;
-use crate::mux::uot::{
-    encode_uot_addr, encoded_uot_addr_len, read_uot_addr, try_parse_uot_frame,
-};
+use crate::mux::uot::{encode_uot_addr, encoded_uot_addr_len, try_parse_uot_frame};
 use crate::protocol::anytls::padding::PaddingScheme;
 use crate::protocol::socks::addr::{encode_addr, encoded_addr_len, read_addr};
 use crate::{
@@ -768,10 +766,10 @@ pub fn spawn_server_session_with_cancel(
                                     let Ok(is_connect) = is_connect_res else {
                                         return;
                                     };
-                                    // UoT v2 request destination uses Sing `AddrParser` (`0x00`/`0x01`/`0x02`)
+                                    // UoT v2 request destination uses standard SOCKS5 address encoding
                                     let uot_dest_res = tokio::select! {
                                         _ = cancel_sub.cancelled() => return,
-                                        res = read_uot_addr(&mut sub_stream) => res,
+                                        res = TargetAddr::read_socks5(&mut sub_stream) => res,
                                     };
                                     let Ok(uot_dest) = uot_dest_res else {
                                         return;

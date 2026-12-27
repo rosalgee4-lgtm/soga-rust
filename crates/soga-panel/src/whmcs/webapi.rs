@@ -9,7 +9,10 @@ use url::Url;
 use crate::whmcs::user::{
     WhmcsIllegalItem, WhmcsOnlineItem, WhmcsStatusPayload, WhmcsTrafficItem, parse_webapi_pull,
 };
-use crate::{NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, validate_webapi_base};
+use crate::{
+    NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, join_panel_endpoint,
+    validate_webapi_base,
+};
 
 /// WHMCS WebAPI client (`web_api/?act=*`) supporting **3/9** protocols (`vmess`, `trojan`, `ss`) with ETag caching.
 #[derive(Clone, Debug)]
@@ -50,7 +53,7 @@ impl WhmcsWebapiPanel {
 
     pub fn build_url(&self, node_id: u32, server_type: ServerType, action: &str) -> Result<Url> {
         let node_type = Self::node_type_param(server_type)?;
-        let mut url = self.base_url.join("web_api/")?;
+        let mut url = join_panel_endpoint(&self.base_url, "web_api/")?;
         url.query_pairs_mut()
             .append_pair("token", &self.webapi_key)
             .append_pair("node_id", &node_id.to_string())

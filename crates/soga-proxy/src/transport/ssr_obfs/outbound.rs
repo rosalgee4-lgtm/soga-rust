@@ -91,16 +91,50 @@ impl OutboundTransportLayer for SsrObfsOutbound {
                     stream.write_all(&ch).await?;
                     stream.flush().await?;
 
-                    // Read & verify complete ServerHello + ChangeCipherSpec + Finished flight & trailing 10B HMAC-SHA1
-                    let mut rbuf = SlidingReadBuf::with_capacity(512);
+                    // Read & verify complete ServerHello (+ optional intermediate 0x16 records such as
+                    // Python SSR NewSessionTicket) + ChangeCipherSpec + Finished flight & trailing 10B HMAC-SHA1
+                    let mut rbuf = SlidingReadBuf::with_capacity(1024);
                     let sh_hdr = rbuf.fill_exact(&mut stream, 5).await?;
                     if sh_hdr[0] != 0x16 || sh_hdr[1] != 0x03 {
                         bail!("invalid SSR tls1.2_ticket_auth ServerHello record header");
                     }
                     let sh_len = u16::from_be_bytes([sh_hdr[3], sh_hdr[4]]) as usize;
-                    let after_ccs_fin_hdr = 5 + sh_len + 6 + 5;
+                    let mut cursor = 5 + sh_len;
+                    let mut extra_hs_records = 0usize;
+                    loop {
+                        let next_hdr = rbuf.fill_exact(&mut stream, cursor + 5).await?;
+                        if next_hdr[cursor] == 0x16 && next_hdr[cursor + 1] == 0x03 {
+                            extra_hs_records += 1;
+                            if extra_hs_records > 8 || cursor > 32 * 1024 {
+                                bail!(
+                                    "too many SSR tls1.2_ticket_auth handshake records before ChangeCipherSpec"
+                                );
+                            }
+                            let mid_len = u16::from_be_bytes([
+                                next_hdr[cursor + 3],
+                                next_hdr[cursor + 4],
+                            ]) as usize;
+                            cursor += 5 + mid_len;
+                            continue;
+                        }
+                        if next_hdr[cursor] == 0x14 && next_hdr[cursor + 1] == 0x03 {
+                            break;
+                        }
+                        bail!("invalid SSR tls1.2_ticket_auth record before ChangeCipherSpec");
+                    }
+
+                    let after_ccs_fin_hdr = cursor + 6 + 5;
                     let hdrs_slice = rbuf.fill_exact(&mut stream, after_ccs_fin_hdr).await?;
-                    let fin_hdr_off = 5 + sh_len + 6;
+                    let ccs = &hdrs_slice[cursor..cursor + 6];
+                    if ccs[0] != 0x14
+                        || ccs[1] != 0x03
+                        || ccs[3] != 0x00
+                        || ccs[4] != 0x01
+                        || ccs[5] != 0x01
+                    {
+                        bail!("invalid SSR tls1.2_ticket_auth Server ChangeCipherSpec record");
+                    }
+                    let fin_hdr_off = cursor + 6;
                     if hdrs_slice[fin_hdr_off] != 0x16 || hdrs_slice[fin_hdr_off + 1] != 0x03 {
                         bail!("invalid SSR tls1.2_ticket_auth Server Finished record header");
                     }
@@ -224,5 +258,105 @@ mod tests {
                 assert_eq!(&r, b"http-simple-ok");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_ssr_obfs_outbound_ticket_auth_accepts_python_ssr_new_session_ticket_record() {
+        use bytes::{BufMut, Bytes, BytesMut};
+        use soga_crypto::aead::hmac_sha1;
+        use crate::transport::ssr_obfs::ticket::{
+            SsrTicketStream, generate_ticket_auth_random, parse_and_verify_ticket_client_hello,
+        };
+
+        let master_key = evp_bytes_to_key_md5(b"python-ssr-ticket-pass", 16);
+        let outbound = SsrObfsOutbound::new(SsrObfsOutboundConfig::new(
+            SsrObfsKind::Tls12TicketAuth,
+            master_key.clone(),
+            "cloudflare.com",
+        ));
+        let (c_raw, mut s_raw) = tokio::io::duplex(32 * 1024);
+        let target = TargetAddr::new("cloudflare.com", 443);
+        let meta = ConnectionMeta::new("127.0.0.1:41234".parse().unwrap(), "tcp");
+
+        let srv_mk = master_key.clone();
+        let srv_task = async move {
+            let mut ch_hdr = [0u8; 5];
+            s_raw.read_exact(&mut ch_hdr).await.unwrap();
+            let ch_len = u16::from_be_bytes([ch_hdr[3], ch_hdr[4]]) as usize;
+            let mut ch_body = vec![0u8; ch_len];
+            s_raw.read_exact(&mut ch_body).await.unwrap();
+            let (session_id, sni) =
+                parse_and_verify_ticket_client_hello(&ch_body, &srv_mk, None).unwrap();
+            assert_eq!(sni.as_deref(), Some("cloudflare.com"));
+
+            // Synthesize Python SSR ServerHello + NewSessionTicket (0x16) + CCS (0x14) + Finished (0x16)
+            let srv_random = generate_ticket_auth_random(&srv_mk, &session_id);
+            let sh_exts = [0xFF, 0x01, 0x00, 0x01, 0x00, 0x00, 0x0B, 0x00, 0x02, 0x01, 0x00];
+            let sh_body_len = 2 + 32 + 1 + 32 + 2 + 1 + 2 + sh_exts.len();
+            let mut flight = BytesMut::with_capacity(512);
+            flight.put_u8(0x16);
+            flight.put_u16(0x0303);
+            flight.put_u16((4 + sh_body_len) as u16);
+            flight.put_u8(0x02);
+            flight.put_u8(0x00);
+            flight.put_u16(sh_body_len as u16);
+            flight.put_u16(0x0303);
+            flight.put_slice(&srv_random);
+            flight.put_u8(32);
+            flight.put_slice(&session_id);
+            flight.put_u16(0xC02F);
+            flight.put_u8(0x00);
+            flight.put_u16(sh_exts.len() as u16);
+            flight.put_slice(&sh_exts);
+
+            // Intermediate `0x16 0x03 0x03` NewSessionTicket record (handshake type 0x04)
+            let nst_ticket = [0xA5u8; 160];
+            let nst_body_len = 4 + 2 + nst_ticket.len(); // lifetime(4) + ticket_len(2) + ticket
+            flight.put_u8(0x16);
+            flight.put_u16(0x0303);
+            flight.put_u16((4 + nst_body_len) as u16);
+            flight.put_u8(0x04); // NewSessionTicket
+            flight.put_u8(0x00);
+            flight.put_u16(nst_body_len as u16);
+            flight.put_u32(86_400);
+            flight.put_u16(nst_ticket.len() as u16);
+            flight.put_slice(&nst_ticket);
+
+            // ChangeCipherSpec + Finished signed over full flight[..total_len - 10]
+            flight.put_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+            flight.put_u8(0x16);
+            flight.put_u16(0x0303);
+            flight.put_u16(32);
+            flight.put_slice(&[0x77u8; 22]);
+            let mut hkey = srv_mk.clone();
+            hkey.extend_from_slice(&session_id);
+            let mac = hmac_sha1(&hkey, &flight);
+            flight.put_slice(&mac[..10]);
+
+            s_raw.write_all(&flight).await.unwrap();
+            s_raw.flush().await.unwrap();
+
+            let mut srv_stream =
+                SsrTicketStream::new_server(s_raw, Bytes::new(), srv_mk, session_id, None);
+            let mut req = [0u8; 11];
+            srv_stream.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"nst-ok-ping");
+            srv_stream.write_all(b"nst-ok-pong").await.unwrap();
+            srv_stream.flush().await.unwrap();
+        };
+
+        let cli_task = async {
+            let mut cli = outbound
+                .wrap_stream(Box::new(c_raw), &target, &meta)
+                .await
+                .unwrap();
+            cli.write_all(b"nst-ok-ping").await.unwrap();
+            cli.flush().await.unwrap();
+            let mut resp = [0u8; 11];
+            cli.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"nst-ok-pong");
+        };
+
+        tokio::join!(srv_task, cli_task);
     }
 }

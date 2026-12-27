@@ -7,7 +7,7 @@ use rand::{Rng, RngCore};
 use smallvec::SmallVec;
 
 use super::SsrUser;
-use super::auth::{SsrAuthData, SsrMacKind, md5_user_key, ssr_unix_now_u32, ssr_unix_now_u64};
+use super::auth::{SsrAuthData, SsrMacKind, aes128_user_key, ssr_unix_now_u32, ssr_unix_now_u64};
 use crate::TargetAddr;
 use crate::buffer::SlidingReadBuf;
 
@@ -144,7 +144,7 @@ impl AuthAes128Codec {
         }
 
         let rand_first = frame[4];
-        let rand_total = if rand_first < 128 {
+        let rand_total = if rand_first < 255 {
             usize::from(rand_first)
         } else {
             if frame_size < 11 {
@@ -207,7 +207,7 @@ impl AuthAes128Codec {
 
         // Parse variable random-padding field starting at offset 4
         let rand_first = frame[4];
-        let rand_total = if rand_first < 128 {
+        let rand_total = if rand_first < 255 {
             usize::from(rand_first)
         } else {
             if frame_size < 11 {
@@ -229,9 +229,9 @@ impl AuthAes128Codec {
 /// - 7-byte Part 1: `[check_head (1B)] [mac0[0..6] (6B)]` where `mac0 = HMAC(client_iv || node_key, &[check_head])`
 /// - 24-byte Part 2:
 ///   - 4-byte plaintext little-endian `UID` (`uid.to_le_bytes()`)
-///   - 16-byte AES-128 `AuthData` encrypted under `user_md5_key`
+///   - 16-byte AES-128 `AuthData` encrypted under `user_key` (16B MD5 for `auth_aes128_md5`, 20B SHA-1 for `auth_aes128_sha1`)
 ///   - 4-byte header MAC: `HMAC(client_iv || node_key, &hdr[7..27])[0..4]`
-/// - Part 3: `[random_padding (rand_len B)] [initial_payload] [4B HMAC(user_md5_key || 0u32_le, &out[..])[0..4]]`
+/// - Part 3: `[random_padding (rand_len B)] [initial_payload] [4B HMAC(user_key || 0u32_le, &out[..])[0..4]]`
 pub fn encode_client_first_frame(
     mac_kind: SsrMacKind,
     client_iv: &[u8],
@@ -241,8 +241,8 @@ pub fn encode_client_first_frame(
     client_id: u32,
     connection_id: u32,
     initial_payload: &[u8],
-) -> Result<(BytesMut, [u8; 16])> {
-    let user_md5 = md5_user_key(user_password);
+) -> Result<(BytesMut, SmallVec<[u8; 20]>)> {
+    let user_key = aes128_user_key(mac_kind, user_password);
     let rand_len: u16 = rand::thread_rng().gen_range(1..=32);
     let pack_len = 31 + usize::from(rand_len) + initial_payload.len() + 4;
     if pack_len > usize::from(u16::MAX) {
@@ -253,9 +253,9 @@ pub fn encode_client_first_frame(
     node_mac_key.extend_from_slice(client_iv);
     node_mac_key.extend_from_slice(node_key);
 
-    let mut pack0_mac_key = [0u8; 20];
-    pack0_mac_key[..16].copy_from_slice(&user_md5);
-    pack0_mac_key[16..20].copy_from_slice(&0u32.to_le_bytes());
+    let mut pack0_mac_key: SmallVec<[u8; 24]> = SmallVec::with_capacity(user_key.len() + 4);
+    pack0_mac_key.extend_from_slice(&user_key);
+    pack0_mac_key.extend_from_slice(&0u32.to_le_bytes());
 
     let check_head: u8 = rand::random();
     let mac0 = mac_kind.compute(&node_mac_key, &[&[check_head]]);
@@ -268,7 +268,7 @@ pub fn encode_client_first_frame(
         pack_or_overhead: pack_len as u16,
         rand_or_reserve: rand_len,
     };
-    let enc_auth = auth_data.encrypt(&user_md5, mac_kind.salt_str())?;
+    let enc_auth = auth_data.encrypt(&user_key, mac_kind.salt_str())?;
 
     let mut out = BytesMut::with_capacity(pack_len);
     out.put_u8(check_head);
@@ -288,7 +288,7 @@ pub fn encode_client_first_frame(
     let full_mac = mac_kind.compute(&pack0_mac_key, &[&out[..]]);
     out.extend_from_slice(&full_mac[0..4]);
 
-    Ok((out, user_md5))
+    Ok((out, user_key))
 }
 
 pub struct DecodedAes128Handshake {
@@ -351,13 +351,13 @@ pub fn try_decode_server_first_frame_with_fallback(
 
     let mut candidates: SmallVec<[(u32, &[u8]); 3]> = SmallVec::new();
     if let Some(user) = users_by_uid.get(&raw_uid) {
-        candidates.push((raw_uid, &user.md5_password));
+        candidates.push((raw_uid, user.aes128_user_key(mac_kind)));
     }
     if let Some(h_uid) = fallback_obfs_uid {
         if h_uid != raw_uid
             && let Some(h_user) = users_by_uid.get(&h_uid)
         {
-            candidates.push((h_uid, &h_user.md5_password));
+            candidates.push((h_uid, h_user.aes128_user_key(mac_kind)));
         }
         candidates.push((h_uid, node_key));
     }
@@ -420,11 +420,11 @@ pub fn try_decode_server_first_frame_with_fallback(
 }
 
 /// Encodes a client->server SSR `auth_aes128_*` UDP payload (inside outer cipher):
-/// `[SOCKS5 TargetAddr][Payload][UID_LE (4B)][4B HMAC(user_md5_key, ..)]`.
+/// `[SOCKS5 TargetAddr][Payload][UID_LE (4B)][4B HMAC(user_key, ..)]`.
 pub fn encode_aes128_udp_client(
     mac_kind: SsrMacKind,
     uid: u32,
-    user_md5_key: &[u8; 16],
+    user_key: &[u8],
     target: &TargetAddr,
     payload: &[u8],
 ) -> Result<BytesMut> {
@@ -432,7 +432,7 @@ pub fn encode_aes128_udp_client(
     target.encode_socks5(&mut buf)?;
     buf.extend_from_slice(payload);
     buf.put_u32_le(uid);
-    let mac = mac_kind.compute(user_md5_key, &[&buf]);
+    let mac = mac_kind.compute(user_key, &[&buf]);
     buf.extend_from_slice(&mac[0..4]);
     Ok(buf)
 }
@@ -453,7 +453,10 @@ pub fn decode_aes128_udp_server(
     let user = users_by_uid
         .get(&uid)
         .ok_or_else(|| anyhow!("no ssr user with id {uid}"))?;
-    let mac = mac_kind.compute(&user.md5_password, &[&decrypted_body[..mac_pos]]);
+    let mac = mac_kind.compute(
+        user.aes128_user_key(mac_kind),
+        &[&decrypted_body[..mac_pos]],
+    );
     if mac[0..4] != decrypted_body[mac_pos..] {
         bail!("ssr aes128 udp mac mismatch");
     }

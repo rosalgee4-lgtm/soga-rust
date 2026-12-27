@@ -11,7 +11,7 @@ use super::{
 };
 
 pub const VMESS_MAX_CHUNK_PAYLOAD: usize = 0x3f80;
-/// VMess AuthenticatedLength KDF label (, `STR_auth_len_F84EE0` -> = `"auth_len"`).
+/// VMess AuthenticatedLength KDF label (`"auth_len"`).
 pub const KDF_SALT_CONST_AUTH_LEN: &[u8] = b"auth_len";
 
 /// Shake128 XOF length-mask & global-padding generator (`OPT_CHUNK_MASKING` / `OPT_GLOBAL_PADDING`).
@@ -96,6 +96,30 @@ impl VmessBodyCodec {
         body_iv: &[u8; 16],
         is_decrypt: bool,
     ) -> Result<Self> {
+        Self::with_auth_len_keys(
+            security,
+            options,
+            body_key,
+            body_iv,
+            body_key,
+            body_iv,
+            is_decrypt,
+        )
+    }
+
+    /// Constructs a `VmessBodyCodec` where payload encryption and `ShakeMask` use the directional
+    /// `(body_key, body_iv)` (`req_*` for uplink, `resp_*` for downlink), while `OPT_AUTHENTICATED_LENGTH`
+    /// derives its length AEAD cipher and nonce suffix from `(auth_len_key, auth_len_iv)`
+    /// (which is always `(request_body_key, request_body_iv)` in both directions).
+    pub fn with_auth_len_keys(
+        security: VmessSecurity,
+        options: u8,
+        body_key: &[u8; 16],
+        body_iv: &[u8; 16],
+        auth_len_key: &[u8; 16],
+        auth_len_iv: &[u8; 16],
+        is_decrypt: bool,
+    ) -> Result<Self> {
         let security = security.resolved();
         let mask = if (options & (OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING)) != 0 {
             Some(VmessMaskGenerator::new(body_iv))
@@ -106,13 +130,17 @@ impl VmessBodyCodec {
         let mut iv_suffix = [0u8; 10];
         iv_suffix.copy_from_slice(&body_iv[2..12]);
 
+        let mut auth_len_iv_suffix = [0u8; 10];
+        auth_len_iv_suffix.copy_from_slice(&auth_len_iv[2..12]);
+
         let build_auth_len_cipher = |kind: AeadCipherKind| -> Result<(Option<AeadCipher>, [u8; 10])> {
             if (options & OPT_AUTHENTICATED_LENGTH) == 0 {
                 return Ok((None, [0u8; 10]));
             }
-            // Format: KDF(body_key, ["auth_len"])[:16], paired directly with body_iv
-// No separate "len_iv" KDF exists; reuse body_iv directly.
-            let derived16 = vmess_kdf_16(body_key, &[KDF_SALT_CONST_AUTH_LEN]);
+            // Both request and response directions derive the length AEAD key from
+            // `vmess_kdf_16(request_body_key, &[b"auth_len"])` and base their length nonce
+            // on `request_body_iv[2..12]`, each maintaining its own u16 chunk counter.
+            let derived16 = vmess_kdf_16(auth_len_key, &[KDF_SALT_CONST_AUTH_LEN]);
             let c = match kind {
                 AeadCipherKind::Aes128Gcm => AeadCipher::new(kind, &derived16)?,
                 AeadCipherKind::ChaCha20Poly1305 => {
@@ -121,7 +149,7 @@ impl VmessBodyCodec {
                 }
                 _ => unreachable!(),
             };
-            Ok((Some(c), iv_suffix))
+            Ok((Some(c), auth_len_iv_suffix))
         };
 
         let cipher = match security {

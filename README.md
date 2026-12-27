@@ -2,7 +2,7 @@
 
 **免费开源 · 非商业项目** — 采用 [MIT 许可证](./LICENSE)，全部功能对所有使用者一致开放，没有需要激活或付费解锁的部分。
 
-高性能、低内存占用的多协议多面板代理服务端 **7-Crate Cargo Workspace (Rust 2024 Edition)** 实现（共 **273 个 `.rs` 源文件 / `133,278` 行源码**，零伪代码，纯 Rust TLS/密码学栈无 OpenSSL 外部依赖，`RUSTFLAGS="-D warnings"` 零警告编译，**427/427** 单元与多协议集成测试全绿通过）。
+高性能、低内存占用的多协议多面板代理服务端 **7-Crate Cargo Workspace (Rust 2024 Edition)** 实现（共 **273 个 `.rs` 源文件 / `143,774` 行源码**，零伪代码，纯 Rust TLS/密码学栈无 OpenSSL 外部依赖，`RUSTFLAGS="-D warnings"` 零警告编译，**476/476** 单元与多协议集成测试全绿通过）。
 
 ---
 
@@ -127,18 +127,18 @@ RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
 ---
 
-## 7-Crate Cargo Workspace 模块与测试覆盖（`427/427` 全绿）
+## 7-Crate Cargo Workspace 模块与测试覆盖（`476/476` 全绿）
 
 | Crate | 目录 | `.rs` 文件数 | 代码行数 (LOC) | 单元/集成测试 | 核心实现内容 |
 | --- | --- | ---: | ---: | ---: | --- |
-| **`soga-bin`** | `crates/soga-bin` | 6 | 2,057 | 14 | 10 阶段启动引导、`tikv-jemallocator 0.8.0`（`_rjem_malloc_conf` 10ms 脏页异步归还与 8-arena 限制）、CLI 参数解析、`RLIMIT_NOFILE`、`SIGUSR1` 事务级热重载、`nodes=` 多协议 `PanelRunner` / `NodeRunner`、`sysinfo 0.40` 状态采集 |
+| **`soga-bin`** | `crates/soga-bin` | 6 | 2,244 | 15 | 10 阶段启动引导、`tikv-jemallocator 0.8.0`（`_rjem_malloc_conf` 10ms 脏页异步归还与 8-arena 限制）、CLI 参数解析、`RLIMIT_NOFILE`、`SIGUSR1` 事务级热重载、`nodes=` 多协议 `PanelRunner` / `NodeRunner`、`sysinfo 0.40` 状态采集 |
 | **`soga-common`** | `crates/soga-common` | 5 | 2,267 | 14 | `reqwest 0.13` `Arc<[u8]>` ETag `304` 零拷贝客户端、按天轮转 `DualWriter` 与历史日志清理器、7 源成对共识 NTPv4 校时客户端 |
 | **`soga-config`** | `crates/soga-config` | 11 | 3,446 | 13 | 内嵌 `default.conf`（165 项配置键：154 活跃 + 11 兼容迁移）、5 层优先级合并、`nodes=` DSL、`DNS_*` 动态环境变量捕获 |
 | **`soga-crypto`** | `crates/soga-crypto` | 5 | 3,185 | 16 | `ring` + RustCrypto 双后端 AEAD、24 种传统流密码、`X25519 + ML-KEM-768` (FIPS 203) 后量子混合密钥交换、双代分片布隆重放过滤器（只读预检与写入分离） |
-| **`soga-panel`** | `crates/soga-panel` | 27 | 12,343 | 23 | 全面板对接（`soga-v1`、`xboard`、`ppanel` v1+v2、`v2board`、`xiaov2board`、`sspanel-uim` WebAPI/MySQL + `#` 偏移端口、`proxypanel`、`v2raysocks`、`whmcs` WebAPI/DB）、PHP 空数组兼容与面板审计规则归一化 |
-| **`soga-proxy`** | `crates/soga-proxy` | 151 | 71,205 | 201 | 八级万人单端口快速认证流水线、`DrainStream` / `DeferredWriteStream`、11 大入/出站协议（VMess `reduce_memory` 二分表、VLESS Vision + `mlkem768x25519plus` 1-RTT/0-RTT 原生加密、Trojan、SS/SS2022 EIH、SSR 流密码 + 4 种 AEAD + `simple_obfs_*` / `tls1.2_ticket_fastauth`、Hysteria2 Brutal/0-Mbps BBR + QUIC ECH、AnyTLS、Mieru TCP/UDP、SOCKS5 同端口免计费 `UDP_ASSOCIATE`、HTTP、Tunnel Smux/Yamux）、13 大传输层与 Mux.Cool/XUDP/UoT |
-| **`soga-core`** | `crates/soga-core` | 68 | 38,775 | 146 | 中央 `Dispatcher`、30s 空闲缩容 `CopyBuffer`（`4 KiB -> 16,000 B -> 4 KiB`）、零驻留缓冲 `UdpSession` + SwissTable NAT、保序 `dns.yml`（空键兼容 + `default_dns` 系统回退 + `NXDOMAIN` 后备切换）、`routes.toml`（含 `node_id:` 直绑、12 出站协议 + 4 负载均衡）、TLS/HTTP/QUIC/BT 嗅探、双阶段白名单 `AuditEngine`、内置 `instant-acme` + 7 家 DNS-01 服务商、三层独立 TCP/UDP 漏桶、Redis 8.0+ `HSETEX` 分布式 IP/TCP/全局注水限速、`soga-panel` Protobuf `v1` `/soga/submitAccessLog` 及本地/ClickHouse 访问日志 |
-| **合计** | `Cargo.toml` | **273** | **133,278** | **427** | **零 `todo!()` / 零 `unimplemented!()`，`RUSTFLAGS="-D warnings"` 零警告编译** |
+| **`soga-panel`** | `crates/soga-panel` | 27 | 12,874 | 24 | 全面板对接（`soga-v1`、`xboard`、`ppanel` v1+v2、`v2board`、`xiaov2board`、`sspanel-uim` WebAPI/MySQL + `#` 偏移端口、`proxypanel`、`v2raysocks`、`whmcs` WebAPI/DB）、PHP 空数组兼容与面板审计规则归一化 |
+| **`soga-proxy`** | `crates/soga-proxy` | 151 | 77,253 | 229 | 八级万人单端口快速认证流水线、`DrainStream` / `DeferredWriteStream`、11 大入/出站协议（VMess `reduce_memory` 二分表、VLESS Vision + `mlkem768x25519plus` 1-RTT/0-RTT 原生加密、Trojan、SS/SS2022 EIH、SSR 流密码 + 4 种 AEAD + `simple_obfs_*` / `tls1.2_ticket_fastauth`、Hysteria2 Brutal/0-Mbps BBR + QUIC ECH、AnyTLS、Mieru TCP/UDP、SOCKS5 同端口免计费 `UDP_ASSOCIATE`、HTTP、Tunnel Smux/Yamux）、13 大传输层与 Mux.Cool/XUDP/UoT |
+| **`soga-core`** | `crates/soga-core` | 68 | 42,505 | 165 | 中央 `Dispatcher`、30s 空闲缩容 `CopyBuffer`（`4 KiB -> 16,000 B -> 4 KiB`）、零驻留缓冲 `UdpSession` + SwissTable NAT、保序 `dns.yml`（空键兼容 + `default_dns` 系统回退 + `NXDOMAIN` 后备切换）、`routes.toml`（含 `node_id:` 直绑、12 出站协议 + 4 负载均衡）、TLS/HTTP/QUIC/BT 嗅探、双阶段白名单 `AuditEngine`、内置 `instant-acme` + 7 家 DNS-01 服务商、三层独立 TCP/UDP 漏桶、Redis 8.0+ `HSETEX` 分布式 IP/TCP/全局注水限速、`soga-panel` Protobuf `v1` `/soga/submitAccessLog` 及本地/ClickHouse 访问日志 |
+| **合计** | `Cargo.toml` | **273** | **143,774** | **476** | **零 `todo!()` / 零 `unimplemented!()`，`RUSTFLAGS="-D warnings"` 零警告编译** |
 
 ---
 

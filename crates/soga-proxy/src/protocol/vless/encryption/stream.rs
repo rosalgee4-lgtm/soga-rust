@@ -1,7 +1,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use anyhow::{Result, bail};
 use bytes::{Bytes, BytesMut};
@@ -88,6 +88,7 @@ pub struct VlessEncryptedStream<S> {
     pending_record_header: Option<([u8; 5], usize)>,
     write_wire_buf: BytesMut,
     write_offset: usize,
+    write_waker: Option<Waker>,
     pending_client_read: Option<PendingClientReadState>,
     direct_ctrl: Option<Arc<VisionDirectControl>>,
     direct_write_xor: DirectWriteXorState,
@@ -125,6 +126,7 @@ impl<S> VlessEncryptedStream<S> {
             pending_record_header: None,
             write_wire_buf: initial_write_prefix,
             write_offset: 0,
+            write_waker: None,
             pending_client_read,
             direct_ctrl: None,
             direct_write_xor: DirectWriteXorState::Header {
@@ -141,6 +143,13 @@ impl<S> VlessEncryptedStream<S> {
     ) -> Self {
         self.direct_ctrl = direct_ctrl;
         self
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
+        }
     }
 
     #[inline]
@@ -404,9 +413,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessEncryptedStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         if !this.write_wire_buf.is_empty()
-            && let Poll::Ready(Ok(())) = this.poll_drain_writes(cx)
+            && let Some(waker) = &this.write_waker
         {
-            let _ = Pin::new(&mut this.inner).poll_flush(cx);
+            waker.wake_by_ref();
         }
 
         if this.pending_client_read.is_some() {
@@ -615,38 +624,71 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
                 if !this.write_wire_buf.is_empty() {
                     match this.poll_drain_writes(cx) {
                         Poll::Ready(Ok(())) => {}
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => {
+                            this.write_waker = None;
+                            return Poll::Ready(Err(e));
+                        }
+                        Poll::Pending => {
+                            this.set_write_waker(cx.waker());
+                            return Poll::Pending;
+                        }
                     }
                 }
-                return Pin::new(&mut this.inner).poll_write(cx, buf);
+                return match Pin::new(&mut this.inner).poll_write(cx, buf) {
+                    Poll::Pending => {
+                        this.set_write_waker(cx.waker());
+                        Poll::Pending
+                    }
+                    Poll::Ready(res) => {
+                        this.write_waker = None;
+                        Poll::Ready(res)
+                    }
+                };
             }
 
             if this.write_wire_buf.len() >= 32 * 1024 {
                 match this.poll_drain_writes(cx) {
                     Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => {
+                        this.write_waker = None;
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Pending => {
+                        this.set_write_waker(cx.waker());
+                        return Poll::Pending;
+                    }
                 }
             }
             if buf.is_empty() {
+                this.write_waker = None;
                 return Poll::Ready(Ok(0));
             }
 
             let take = buf.len().min(0x4000);
             this.encode_direct_xor(&buf[..take]);
-            let _ = this.poll_drain_writes(cx)?;
+            if let Poll::Ready(Err(e)) = this.poll_drain_writes(cx) {
+                this.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            this.write_waker = None;
             return Poll::Ready(Ok(take));
         }
 
         if this.write_wire_buf.len() >= 32 * 1024 {
             match this.poll_drain_writes(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
             }
         }
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -655,22 +697,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
         let mut offset = 0usize;
         while remaining > 0 {
             let chunk = remaining.min(VLESS_ENC_MAX_RECORD_PLAINTEXT);
-            this.encode_record(&buf[offset..offset + chunk])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if let Err(e) = this.encode_record(&buf[offset..offset + chunk]) {
+                this.write_waker = None;
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
+            }
             offset += chunk;
             remaining -= chunk;
         }
 
-        let _ = this.poll_drain_writes(cx)?;
+        if let Poll::Ready(Err(e)) = this.poll_drain_writes(cx) {
+            this.write_waker = None;
+            return Poll::Ready(Err(e));
+        }
+        this.write_waker = None;
         Poll::Ready(Ok(total))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         match this.poll_drain_writes(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => match Pin::new(&mut this.inner).poll_flush(cx) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            },
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
         }
     }
 
@@ -683,9 +746,99 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VlessEncryptedStream<S> {
             this.direct_write_xor = DirectWriteXorState::RawPassthrough;
         }
         match this.poll_drain_writes(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => match Pin::new(&mut this.inner).poll_shutdown(cx) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            },
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_vless_encrypted_stream_split_duplex64_concurrent_read_never_clobbers_write_waker()
+    {
+        let c2s_key = [0x17u8; 32];
+        let s2c_key = [0x29u8; 32];
+        let (c_raw, s_raw) = tokio::io::duplex(64);
+
+        let mut cli = VlessEncryptedStream::new(
+            c_raw,
+            AeadCipher::new(AeadCipherKind::Aes256Gcm, &s2c_key).unwrap(),
+            [0u8; 12],
+            None,
+            AeadCipher::new(AeadCipherKind::Aes256Gcm, &c2s_key).unwrap(),
+            [0u8; 12],
+            None,
+            BytesMut::new(),
+            BytesMut::new(),
+            None,
+        );
+        let srv = VlessEncryptedStream::new(
+            s_raw,
+            AeadCipher::new(AeadCipherKind::Aes256Gcm, &c2s_key).unwrap(),
+            [0u8; 12],
+            None,
+            AeadCipher::new(AeadCipherKind::Aes256Gcm, &s2c_key).unwrap(),
+            [0u8; 12],
+            None,
+            BytesMut::new(),
+            BytesMut::new(),
+            None,
+        );
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+
+        let large = vec![0x7Du8; 8192];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut got = [0u8; 6];
+            srv_rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"uplink");
+        });
+        tokio::task::yield_now().await;
+
+        cli.write_all(b"uplink").await.unwrap();
+        cli.flush().await.unwrap();
+        r_task.await.unwrap();
+
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), cli.read_to_end(&mut downloaded))
+            .await
+            .expect("VlessEncryptedStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        assert_eq!(downloaded, expected);
     }
 }

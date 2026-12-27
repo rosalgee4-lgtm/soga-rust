@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -22,8 +24,10 @@ pub use crate::soga_panel::access_log::{
 use local::file::local_or_utc_datetime;
 use sink::AccessLogSink;
 
-/// Periodic active-connection delta flush cadence (`0x1E` = `30 seconds` in).
+/// Periodic active-connection delta flush cadence (`30 seconds`).
 pub const ACCESS_LOG_PANEL_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
+/// Default bounded retry queue capacity (`10,000` records) for failed `soga_panel` access-log submissions.
+pub const ACCESS_LOG_RETRY_QUEUE_CAP: usize = 10_000;
 
 /// Sanitizes pipe (`|`), carriage-return (`\r`), and line-feed (`\n`) bytes into `_`,
 /// preventing untrusted client `Host:` / SNI values from forging extra columns or injecting fake log lines.
@@ -89,6 +93,8 @@ pub struct AccessLogHub {
     local_sink: ArcSwap<Option<Arc<dyn AccessLogSink>>>,
     soga_panel_svc: ArcSwapOption<SogaPanelService>,
     active_conns: Mutex<Vec<Arc<AccessLogConn>>>,
+    panel_retry_queue: Mutex<VecDeque<AccessLogBatchItem>>,
+    panel_retry_cap: AtomicUsize,
     cancel: CancellationToken,
     panel_worker: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
     weak_self: OnceLock<Weak<Self>>,
@@ -107,6 +113,8 @@ impl AccessLogHub {
             local_sink: ArcSwap::from_pointee(sink),
             soga_panel_svc: ArcSwapOption::from(soga_panel_svc),
             active_conns: Mutex::new(Vec::new()),
+            panel_retry_queue: Mutex::new(VecDeque::new()),
+            panel_retry_cap: AtomicUsize::new(ACCESS_LOG_RETRY_QUEUE_CAP),
             cancel,
             panel_worker: Mutex::new(None),
             weak_self: OnceLock::new(),
@@ -169,6 +177,7 @@ impl AccessLogHub {
                 }
                 self.soga_panel_svc.store(None);
                 self.active_conns.lock().clear();
+                self.panel_retry_queue.lock().clear();
             }
         }
     }
@@ -302,79 +311,120 @@ impl AccessLogHub {
         }
     }
 
-    /// Snapshots `active_conns` exactly per `..`:
+    fn requeue_panel_items(&self, unsent: impl IntoIterator<Item = AccessLogBatchItem>) {
+        let max_cap = self.panel_retry_cap.load(AtomicOrdering::Relaxed);
+        if max_cap == 0 {
+            return;
+        }
+        let mut guard = self.panel_retry_queue.lock();
+        let newer: Vec<AccessLogBatchItem> = guard.drain(..).collect();
+        for item in unsent {
+            guard.push_back(item);
+        }
+        for item in newer {
+            guard.push_back(item);
+        }
+        if guard.len() > max_cap {
+            let dropped = guard.len() - max_cap;
+            for _ in 0..dropped {
+                guard.pop_front();
+            }
+            warn!(
+                "soga_panel access log retry queue exceeded capacity ({max_cap}), dropped {dropped} oldest records"
+            );
+        }
+    }
+
+    /// Snapshots `active_conns` and drains any pending failed retry items:
     /// - Atomically swaps each connection's `upload_bytes` and `download_bytes` to `0`.
     /// - When `force_close_all == true` (shutdown), emits every connection with `is_closed = true`.
     /// - Otherwise, emits closed connections (`closed_at_ms != 0`) with `is_closed = true` and drops them,
     ///   while emitting still-open connections (`closed_at_ms == 0`) with `is_closed = false` (`event_time_ms = now_ms`)
     ///   and retaining them in `active_conns` for subsequent 30-second delta windows.
+    /// - Prioritizes cached retry items ahead of new snapshot items and re-queues unsent items up to
+    ///   [`ACCESS_LOG_RETRY_QUEUE_CAP`] on transient submission errors.
     pub async fn flush_panel_snapshot(&self, force_close_all: bool) {
         let Some(panel_svc) = self.soga_panel_svc.load_full() else {
             self.active_conns.lock().clear();
+            self.panel_retry_queue.lock().clear();
             return;
         };
 
+        let mut items: Vec<AccessLogBatchItem> =
+            self.panel_retry_queue.lock().drain(..).collect();
         let taken = {
             let mut guard = self.active_conns.lock();
-            if guard.is_empty() {
-                return;
-            }
             std::mem::take(&mut *guard)
         };
 
-        let now_ms = unix_epoch_ms();
-        let mut items = Vec::with_capacity(taken.len());
-        let mut still_open = Vec::new();
+        if items.is_empty() && taken.is_empty() {
+            return;
+        }
 
-        if force_close_all {
-            for conn in taken {
-                let closed_ms = conn.closed_at_ms();
-                let up = conn.swap_upload_bytes();
-                let down = conn.swap_download_bytes();
-                let event_time_ms = if closed_ms != 0 { closed_ms } else { now_ms };
-                items.push(AccessLogBatchItem {
-                    conn,
-                    upload_bytes: up,
-                    download_bytes: down,
-                    event_time_ms,
-                    is_closed: true,
-                });
-            }
-        } else {
-            for conn in taken {
-                let closed_ms = conn.closed_at_ms();
-                let up = conn.swap_upload_bytes();
-                let down = conn.swap_download_bytes();
-                if closed_ms != 0 {
+        if !taken.is_empty() {
+            let now_ms = unix_epoch_ms();
+            items.reserve(taken.len());
+            let mut still_open = Vec::new();
+
+            if force_close_all {
+                for conn in taken {
+                    let closed_ms = conn.closed_at_ms();
+                    let up = conn.swap_upload_bytes();
+                    let down = conn.swap_download_bytes();
+                    let event_time_ms = if closed_ms != 0 { closed_ms } else { now_ms };
                     items.push(AccessLogBatchItem {
                         conn,
                         upload_bytes: up,
                         download_bytes: down,
-                        event_time_ms: closed_ms,
+                        event_time_ms,
                         is_closed: true,
                     });
-                } else {
-                    still_open.push(Arc::clone(&conn));
-                    items.push(AccessLogBatchItem {
-                        conn,
-                        upload_bytes: up,
-                        download_bytes: down,
-                        event_time_ms: now_ms,
-                        is_closed: false,
-                    });
                 }
-            }
+            } else {
+                for conn in taken {
+                    let closed_ms = conn.closed_at_ms();
+                    let up = conn.swap_upload_bytes();
+                    let down = conn.swap_download_bytes();
+                    if closed_ms != 0 {
+                        items.push(AccessLogBatchItem {
+                            conn,
+                            upload_bytes: up,
+                            download_bytes: down,
+                            event_time_ms: closed_ms,
+                            is_closed: true,
+                        });
+                    } else {
+                        still_open.push(Arc::clone(&conn));
+                        items.push(AccessLogBatchItem {
+                            conn,
+                            upload_bytes: up,
+                            download_bytes: down,
+                            event_time_ms: now_ms,
+                            is_closed: false,
+                        });
+                    }
+                }
 
-            if !still_open.is_empty() {
-                self.active_conns.lock().extend(still_open);
+                if !still_open.is_empty() {
+                    self.active_conns.lock().extend(still_open);
+                }
             }
         }
 
-        if panel_svc.is_access_log_enabled()
-            && !items.is_empty()
-            && let Err(e) = panel_svc.submit_access_log_items(&items).await
-        {
-            warn!("submit access log to soga_panel failed: {e:#}");
+        if panel_svc.is_access_log_enabled() && !items.is_empty() {
+            let chunk_size = SOGA_PANEL_MAX_BATCH_SIZE.max(1);
+            let mut offset = 0usize;
+            while offset < items.len() {
+                let end = (offset + chunk_size).min(items.len());
+                if let Err(e) = panel_svc.submit_access_log_items(&items[offset..end]).await {
+                    warn!("submit access log to soga_panel failed: {e:#}");
+                    if !force_close_all {
+                        self.requeue_panel_items(items.into_iter().skip(offset));
+                    }
+                    break;
+                }
+                offset = end;
+            }
         }
     }
 
@@ -803,6 +853,170 @@ mod tests {
         );
 
         drop(guards);
+        hub.shutdown().await;
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_panel_access_log_bounded_retry_queue_evicts_oldest_and_resends_in_order() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fail_mode = Arc::new(AtomicBool::new(true));
+        let fail_mode_srv = Arc::clone(&fail_mode);
+        let received_batches = Arc::new(Mutex::new(Vec::<DecodedAccessLogBatch>::new()));
+        let received_srv = Arc::clone(&received_batches);
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let should_fail = fail_mode_srv.load(Ordering::SeqCst);
+                let batches_out = Arc::clone(&received_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut chunk = [0u8; 512];
+                    let mut hpos_opt = None;
+                    let mut total_opt = None;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if total_opt.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            hpos_opt = Some(pos);
+                            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                            let clen = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            total_opt = Some(pos + 4 + clen);
+                        }
+                        if let Some(exp) = total_opt
+                            && buf.len() >= exp
+                        {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf);
+                    if head.starts_with("GET /soga/getConfig") {
+                        let body = r#"{"success":true,"data":{"access_log_enable":true}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if should_fail {
+                        let body = r#"{"success":false,"msg":"temporary upstream jitter"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        if let (Some(hpos), Some(total)) = (hpos_opt, total_opt)
+                            && let Ok(decoded) =
+                                decode_access_log_protobuf(&buf[hpos + 4..total])
+                        {
+                            batches_out.lock().push(decoded);
+                        }
+                        let body = r#"{"success":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let conf_str = format!(
+            "node_id=3\nwebapi_url=https://site.retry.test/\nsoga_panel_url=http://{addr}\nsoga_panel_key=k"
+        );
+        let conf = Arc::new(load_with_env(&CliArgs::default(), Some(&conf_str), &[]).unwrap());
+        let panel_svc = SogaPanelService::new(Arc::clone(&conf)).unwrap();
+        assert!(panel_svc.poll_config_once().await.unwrap());
+
+        let hub = AccessLogHub::new(conf, Some(panel_svc)).await.unwrap();
+        // Bound retry queue to 2 records to deterministically verify FIFO eviction of oldest entries
+        hub.panel_retry_cap.store(2, AtomicOrdering::Relaxed);
+
+        // Flush #1 while failing: user 101 & user 102 closed -> both buffered in retry queue (len = 2)
+        for uid in [101u32, 102u32] {
+            let g = hub
+                .open_tcp_session(
+                    3,
+                    uid,
+                    "203.0.113.1".parse().unwrap(),
+                    format!("u{uid}.example.com"),
+                    None,
+                    443,
+                )
+                .unwrap();
+            g.add_upload(u64::from(uid) * 10);
+            drop(g);
+        }
+        hub.flush_panel_snapshot(false).await;
+        assert_eq!(hub.panel_retry_queue.lock().len(), 2);
+
+        // Flush #2 while still failing: user 103 arrives -> total 3 > cap 2 -> oldest (user 101) evicted!
+        {
+            let g = hub
+                .open_tcp_session(
+                    3,
+                    103,
+                    "203.0.113.1".parse().unwrap(),
+                    "u103.example.com",
+                    None,
+                    443,
+                )
+                .unwrap();
+            g.add_upload(1030);
+            drop(g);
+        }
+        hub.flush_panel_snapshot(false).await;
+        assert_eq!(hub.panel_retry_queue.lock().len(), 2);
+
+        // Recover server and record user 104: cached [102, 103] MUST be sent BEFORE new [104]!
+        fail_mode.store(false, Ordering::SeqCst);
+        {
+            let g = hub
+                .open_tcp_session(
+                    3,
+                    104,
+                    "203.0.113.1".parse().unwrap(),
+                    "u104.example.com",
+                    None,
+                    443,
+                )
+                .unwrap();
+            g.add_upload(1040);
+            drop(g);
+        }
+        hub.flush_panel_snapshot(false).await;
+        assert!(hub.panel_retry_queue.lock().is_empty());
+
+        let delivered_uids: Vec<u32> = received_batches
+            .lock()
+            .iter()
+            .flat_map(|b| b.entries.iter().map(|e| e.user_id as u32))
+            .collect();
+        assert_eq!(delivered_uids, vec![102, 103, 104]);
+
         hub.shutdown().await;
         srv_task.abort();
     }

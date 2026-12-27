@@ -1,15 +1,17 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context as StdTaskContext, Poll as StdPoll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::task::noop_waker_ref;
+use parking_lot::Mutex as SyncMutex;
 use soga_config::{Conf, FallbackAddr, NodeSpec, ServerType};
 use soga_crypto::aead::evp_bytes_to_key_md5;
 use soga_panel::{MieruTransport as PanelMieruTransport, PanelNodeConfig, SimpleObfsMode as PanelSimpleObfsMode};
@@ -43,8 +45,8 @@ use soga_proxy::transport::simple_obfs::{
 use soga_proxy::transport::ssr_obfs::{SsrObfsInbound, SsrObfsInboundConfig, SsrObfsKind};
 use soga_proxy::transport::tcp::{TcpInboundListener, TcpSocketOptions};
 use soga_proxy::transport::tls::{
-    EchServerInterceptor, TlsInbound, TlsInboundConfig, ensure_rustls_crypto_provider,
-    ring_crypto_provider,
+    EchServerInterceptor, EchTls13Credentials, TlsInbound, TlsInboundConfig,
+    ensure_rustls_crypto_provider, register_ech_server_credentials, ring_crypto_provider,
 };
 use soga_proxy::transport::tunnel::{
     DEFAULT_QUIC_TUNNEL_ALPNS, TunnelAccepted, TunnelCipherMethod, TunnelInbound,
@@ -55,12 +57,12 @@ use soga_proxy::transport::ws::{WsInbound, WsInboundConfig};
 use soga_proxy::transport::xhttp::accept_xhttp_multiplexed;
 use soga_proxy::{
     BoxStream, ConnectionMeta, InboundOutcome, InboundProtocolHandler, InboundTransportLayer,
-    ProxyUser, RealityConfig, TargetAddr, TlsMode, TransportKind, XhttpConfig,
+    ProxyUser, RealityConfig, TargetAddr, TlsMode, TransportKind, XhttpConfig, canonical_ip,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 use crate::cert::ResolvedTlsMaterial;
 use crate::dispatch::Dispatcher;
@@ -68,14 +70,163 @@ use crate::udp::{ChannelInboundDatagram, UdpNatTable};
 
 const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActivePortClaim {
+    id: u64,
+    spec: NodeSpec,
+    ip: IpAddr,
+}
+
+static NEXT_PORT_CLAIM_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_NODE_PORTS: LazyLock<DashMap<(u16, &'static str), Vec<ActivePortClaim>>> =
+    LazyLock::new(DashMap::new);
+
+fn normalize_bound_ip(ip: IpAddr) -> IpAddr {
+    if ip.is_unspecified() {
+        ip
+    } else {
+        canonical_ip(ip)
+    }
+}
+
+fn bound_ips_overlap(a: IpAddr, b: IpAddr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (IpAddr::V4(v4_a), IpAddr::V4(v4_b)) => v4_a.is_unspecified() || v4_b.is_unspecified(),
+        (IpAddr::V6(v6_a), IpAddr::V6(v6_b)) => v6_a.is_unspecified() || v6_b.is_unspecified(),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct PortClaimsGuard {
+    claims: Vec<(u16, &'static str, u64)>,
+}
+
+impl PortClaimsGuard {
+    fn register(&mut self, spec: NodeSpec, bound_addr: SocketAddr, proto: &'static str) {
+        let port = bound_addr.port();
+        if port == 0 {
+            return;
+        }
+        let ip = normalize_bound_ip(bound_addr.ip());
+        let id = NEXT_PORT_CLAIM_ID.fetch_add(1, Ordering::Relaxed);
+        let mut conflicts = Vec::new();
+        {
+            let mut entry = ACTIVE_NODE_PORTS.entry((port, proto)).or_default();
+            for existing in entry.iter() {
+                if existing.spec != spec
+                    && bound_ips_overlap(existing.ip, ip)
+                    && !conflicts
+                        .iter()
+                        .any(|(s, i)| *s == existing.spec && *i == existing.ip)
+                {
+                    conflicts.push((existing.spec, existing.ip));
+                }
+            }
+            entry.push(ActivePortClaim { id, spec, ip });
+        }
+        for (other_spec, other_ip) in conflicts {
+            error!(
+                node = %spec,
+                conflicting_node = %other_spec,
+                protocol = proto,
+                addr = %bound_addr,
+                "{spec} bound {proto} {bound_addr} conflicts with active node {other_spec} on {other_ip}:{port} (SO_REUSEPORT sharing across distinct nodes causes traffic misrouting)"
+            );
+        }
+        self.claims.push((port, proto, id));
+    }
+
+    fn release_all(&mut self) {
+        for (port, proto, id) in self.claims.drain(..) {
+            let mut should_remove_key = false;
+            if let Some(mut list) = ACTIVE_NODE_PORTS.get_mut(&(port, proto)) {
+                list.retain(|c| c.id != id);
+                should_remove_key = list.is_empty();
+            }
+            if should_remove_key {
+                ACTIVE_NODE_PORTS.remove_if(&(port, proto), |_, list| list.is_empty());
+            }
+        }
+    }
+}
+
+impl Drop for PortClaimsGuard {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn has_active_port_conflict(port: u16, proto: &'static str) -> bool {
+    let Some(list) = ACTIVE_NODE_PORTS.get(&(port, proto)) else {
+        return false;
+    };
+    for (idx, a) in list.iter().enumerate() {
+        for b in list.iter().skip(idx + 1) {
+            if a.spec != b.spec && bound_ips_overlap(a.ip, b.ip) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn active_port_claim_specs(port: u16, proto: &'static str) -> Vec<NodeSpec> {
+    ACTIVE_NODE_PORTS
+        .get(&(port, proto))
+        .map(|list| list.iter().map(|c| c.spec).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct UdpListenerHolderTracker {
+    active: AtomicUsize,
+    idle_notify: tokio::sync::Notify,
+}
+
+impl UdpListenerHolderTracker {
+    fn track(self: &Arc<Self>) -> UdpListenerHolderGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        UdpListenerHolderGuard(Arc::clone(self))
+    }
+
+    async fn wait_all_released(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct UdpListenerHolderGuard(Arc<UdpListenerHolderTracker>);
+
+impl Drop for UdpListenerHolderGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle_notify.notify_waiters();
+        }
+    }
+}
+
 /// Live handle controlling all bound TCP/UDP/QUIC listeners and hot-updatable user/TLS state for a single node.
 pub struct RunningInbound {
     protocol_handler: Option<Arc<dyn InboundProtocolHandler>>,
     hy2_handler: Option<Arc<Hysteria2Inbound>>,
+    socks_inbound: Option<Arc<Socks5Inbound>>,
     tls_layer: Option<Arc<TlsInbound>>,
     _hy2_guards: Vec<Hysteria2ListenerGuard>,
     _mieru_guards: Vec<MieruListenerGuard>,
     tasks: Vec<JoinHandle<()>>,
+    udp_holder_tracker: Arc<UdpListenerHolderTracker>,
+    port_claims: PortClaimsGuard,
     cancel: CancellationToken,
 }
 
@@ -128,6 +279,10 @@ impl RunningInbound {
 
     pub async fn shutdown(&mut self) {
         self.cancel.cancel();
+        self.port_claims.release_all();
+        if let Some(ref socks) = self.socks_inbound {
+            socks.cancel_associations();
+        }
         for mut guard in self._hy2_guards.drain(..) {
             guard.shutdown().await;
         }
@@ -138,12 +293,21 @@ impl RunningInbound {
             task.abort();
             let _ = task.await;
         }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.udp_holder_tracker.wait_all_released(),
+        )
+        .await;
     }
 }
 
 impl Drop for RunningInbound {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.port_claims.release_all();
+        if let Some(ref socks) = self.socks_inbound {
+            socks.cancel_associations();
+        }
         for task in &self.tasks {
             task.abort();
         }
@@ -158,18 +322,28 @@ struct InboundBindRollbackGuard {
     tasks: Vec<JoinHandle<()>>,
     hy2_guards: Vec<Hysteria2ListenerGuard>,
     mieru_guards: Vec<MieruListenerGuard>,
+    socks_inbound: Option<Arc<Socks5Inbound>>,
+    udp_holder_tracker: Arc<UdpListenerHolderTracker>,
+    port_claims: PortClaimsGuard,
     armed: bool,
 }
 
 impl InboundBindRollbackGuard {
-    fn new(cancel: CancellationToken) -> Self {
+    fn new(cancel: CancellationToken, socks_inbound: Option<Arc<Socks5Inbound>>) -> Self {
         Self {
             cancel,
             tasks: Vec::new(),
             hy2_guards: Vec::new(),
             mieru_guards: Vec::new(),
+            socks_inbound,
+            udp_holder_tracker: Arc::new(UdpListenerHolderTracker::default()),
+            port_claims: PortClaimsGuard::default(),
             armed: true,
         }
+    }
+
+    fn register_bound_port(&mut self, spec: NodeSpec, bound_addr: SocketAddr, proto: &'static str) {
+        self.port_claims.register(spec, bound_addr, proto);
     }
 
     fn commit(
@@ -182,10 +356,13 @@ impl InboundBindRollbackGuard {
         RunningInbound {
             protocol_handler,
             hy2_handler,
+            socks_inbound: self.socks_inbound.take(),
             tls_layer,
             _hy2_guards: std::mem::take(&mut self.hy2_guards),
             _mieru_guards: std::mem::take(&mut self.mieru_guards),
             tasks: std::mem::take(&mut self.tasks),
+            udp_holder_tracker: Arc::clone(&self.udp_holder_tracker),
+            port_claims: std::mem::take(&mut self.port_claims),
             cancel: self.cancel.clone(),
         }
     }
@@ -195,6 +372,10 @@ impl Drop for InboundBindRollbackGuard {
     fn drop(&mut self) {
         if self.armed {
             self.cancel.cancel();
+            self.port_claims.release_all();
+            if let Some(ref socks) = self.socks_inbound {
+                socks.cancel_associations();
+            }
             for task in self.tasks.drain(..) {
                 task.abort();
             }
@@ -307,6 +488,10 @@ pub fn build_rustls_server_config(
     };
 
     let key_der = material.private_key_der()?;
+    let signing_key = provider
+        .key_provider
+        .load_private_key(key_der.clone_key())
+        .map_err(|e| anyhow!("invalid server TLS private key: {e}"))?;
     let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&effective_versions)
         .map_err(|e| anyhow!("invalid TLS protocol version configuration: {e}"))?
@@ -357,7 +542,16 @@ pub fn build_rustls_server_config(
         .map(|a| a.trim().as_bytes().to_vec())
         .collect();
 
-    Ok(Arc::new(server_cfg))
+    let arc_cfg = Arc::new(server_cfg);
+    register_ech_server_credentials(
+        &arc_cfg,
+        EchTls13Credentials {
+            cert_chain: material.certs.clone(),
+            signing_key,
+        },
+    );
+
+    Ok(arc_cfg)
 }
 
 fn parse_tls_version_bound(raw: &str, default_ver: u8, field_name: &str) -> Result<u8> {
@@ -557,26 +751,73 @@ fn build_tls_inbound_layer(
     )))
 }
 
-/// Builds and binds all TCP, UDP, and QUIC listeners for `(spec, panel_node)` across `listen_ips`.
-#[allow(clippy::too_many_arguments)]
-pub async fn start_node_inbound(
+/// Returns `true` when `(spec, conf, panel_node)` requires TLS certificate material to build its inbound listener.
+pub(crate) fn inbound_requires_tls_material(
+    spec: NodeSpec,
+    conf: &Conf,
+    panel_node: &PanelNodeConfig,
+) -> bool {
+    if spec.server_type == ServerType::Hysteria
+        || (!conf.tunnel.enable && panel_node.transport == TransportKind::Quic)
+    {
+        return true;
+    }
+    if conf.tunnel.enable {
+        return matches!(
+            TunnelType::from_name(&conf.tunnel.tunnel_type),
+            Ok(TunnelType::QuicTunnel | TunnelType::TlsTunnel | TunnelType::WsTlsTunnel)
+        );
+    }
+    !conf.tls.force_close_ssl
+        && (panel_node.tls_mode == TlsMode::Tls
+            || (panel_node.tls_mode == TlsMode::None && spec.server_type == ServerType::Anytls))
+}
+
+enum PreparedNodeInbound {
+    Hysteria2 {
+        ports: Vec<u16>,
+        hy_inbound: Arc<Hysteria2Inbound>,
+    },
+    MieruUdp {
+        ports: Vec<u16>,
+        mieru_in: Arc<MieruInbound>,
+    },
+    QuicTunnel {
+        ports: Vec<u16>,
+        protocol_handler: Arc<dyn InboundProtocolHandler>,
+        socks_inbound: Option<Arc<Socks5Inbound>>,
+        rustls_cfg: Arc<rustls::ServerConfig>,
+        pipeline: TunnelPipeline,
+    },
+    StreamTunnel {
+        ports: Vec<u16>,
+        protocol_handler: Arc<dyn InboundProtocolHandler>,
+        socks_inbound: Option<Arc<Socks5Inbound>>,
+        tls_layer_handle: Option<Arc<TlsInbound>>,
+        pipeline: TunnelPipeline,
+    },
+    Standard {
+        ports: Vec<u16>,
+        protocol_handler: Arc<dyn InboundProtocolHandler>,
+        socks_inbound: Option<Arc<Socks5Inbound>>,
+        native_udp_codec: Option<NativeUdpCodec>,
+        tls_layer_handle: Option<Arc<TlsInbound>>,
+        framing_mode: FramingMode,
+    },
+}
+
+/// Validates and constructs all protocol/transport layers in pure memory without binding any sockets.
+fn prepare_node_inbound_plan(
     spec: NodeSpec,
     conf: &Conf,
     panel_node: &PanelNodeConfig,
     initial_users: &[ProxyUser],
     tls_material: Option<&Arc<ResolvedTlsMaterial>>,
-    listen_ips: &[IpAddr],
     ip_cache: Arc<IpUserCache>,
-    dispatcher: Arc<Dispatcher>,
-    parent_cancel: CancellationToken,
-) -> Result<RunningInbound> {
-    let cancel = parent_cancel.child_token();
-    let mut bind_guard = InboundBindRollbackGuard::new(cancel);
+) -> Result<PreparedNodeInbound> {
     let ports = expand_node_ports(panel_node)?;
 
-    // -----------------------------------------------------------------------
     // Branch 1: Hysteria2 QUIC + HTTP/3 + Salamander Inbound
-    // -----------------------------------------------------------------------
     if spec.server_type == ServerType::Hysteria
         || (!conf.tunnel.enable && panel_node.transport == TransportKind::Quic)
     {
@@ -602,10 +843,6 @@ pub async fn start_node_inbound(
         {
             hy_cfg.obfs_password = Some(panel_node.password.trim().to_string());
         }
-        //  line 238305 (`_mm_shuffle_epi32(v1112, 78)`):
-        // `server_rx_bps` (advertised in `Hysteria-CC-RX`) = `panel_node.down_bps`,
-        // `server_tx_bps` (server->client Brutal TX rate) = `panel_node.up_bps`,
-        // and `up_bps == 0 && down_bps == 0` switches to BBR + `Hysteria-CC-RX: auto`.
         hy_cfg.server_rx_bps = panel_node.down_bps;
         hy_cfg.ignore_client_bandwidth = panel_node.up_bps == 0 && panel_node.down_bps == 0;
         hy_cfg.masquerade = MasqueradeConfig::NotFound;
@@ -618,168 +855,21 @@ pub async fn start_node_inbound(
             );
 
         let hy_inbound = Arc::new(Hysteria2Inbound::new(hy_cfg, initial_users));
-        let mut quic_addrs = Vec::new();
-        let has_explicit_unspec_v6 = listen_ips.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-
-        let register_hy2_listener =
-            |bg: &mut InboundBindRollbackGuard,
-             quic_addrs: &mut Vec<String>,
-             (bound_addr, mut rx, guard): (
-                 SocketAddr,
-                 mpsc::Receiver<InboundOutcome>,
-                 Hysteria2ListenerGuard,
-             )| {
-                quic_addrs.push(bound_addr.to_string());
-                bg.hy2_guards.push(guard);
-
-                let disp = Arc::clone(&dispatcher);
-                let c_tok = bg.cancel.child_token();
-                bg.tasks.push(tokio::spawn(async move {
-                    loop {
-                        let maybe_out = tokio::select! {
-                            _ = c_tok.cancelled() => None,
-                            item = rx.recv() => item,
-                        };
-                        let Some(outcome) = maybe_out else {
-                            break;
-                        };
-                        let d = Arc::clone(&disp);
-                        tokio::spawn(async move {
-                            d.dispatch(outcome).await;
-                        });
-                    }
-                }));
-            };
-
-        for &ip in listen_ips {
-            for &port in &ports {
-                if ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) && !has_explicit_unspec_v6 {
-                    let v6_sa = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-                    let v4_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-                    match hy_inbound.start_listener(v6_sa) {
-                        Ok(v6_started) => {
-                            register_hy2_listener(&mut bind_guard, &mut quic_addrs, v6_started);
-                            match hy_inbound.start_listener(v4_sa) {
-                                Ok(v4_started) => {
-                                    register_hy2_listener(&mut bind_guard, &mut quic_addrs, v4_started)
-                                }
-                                Err(err) if is_expected_dual_stack_v4_bind_err(&err) => {}
-                                Err(err) => {
-                                    return Err(err).with_context(|| {
-                                        format!("{spec} bind hysteria2 quic on {v4_sa} failed")
-                                    });
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            let v4_started = hy_inbound.start_listener(v4_sa).with_context(|| {
-                                format!("{spec} bind hysteria2 quic on {v4_sa} failed")
-                            })?;
-                            register_hy2_listener(&mut bind_guard, &mut quic_addrs, v4_started);
-                        }
-                    }
-                } else {
-                    let bind_sa = SocketAddr::new(ip, port);
-                    let started = hy_inbound
-                        .start_listener(bind_sa)
-                        .with_context(|| format!("{spec} bind hysteria2 quic on {bind_sa} failed"))?;
-                    register_hy2_listener(&mut bind_guard, &mut quic_addrs, started);
-                }
-            }
-        }
-        if !quic_addrs.is_empty() {
-            info!("{spec} listen quic on {}", quic_addrs.join(", "));
-        }
-
-        return Ok(bind_guard.commit(None, Some(hy_inbound), None));
+        return Ok(PreparedNodeInbound::Hysteria2 { ports, hy_inbound });
     }
 
-    // -----------------------------------------------------------------------
-    // Branch 2: Mieru v3 Native UDP Multi-Port Inbound (`PanelMieruTransport::Udp`)
-    //           (Mieru TCP falls through into Branch 3 unified `TcpInboundListener` + `InboundChain`!)
-    // -----------------------------------------------------------------------
+    // Branch 2: Mieru v3 Native UDP Multi-Port Inbound
     if spec.server_type == ServerType::Mieru && panel_node.mieru_transport == PanelMieruTransport::Udp
     {
         let mieru_in = build_mieru_inbound(conf, panel_node, initial_users, &ip_cache)?;
-        let mut udp_addrs = Vec::new();
-        let has_explicit_unspec_v6 = listen_ips.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-
-        let register_mieru_listener =
-            |bg: &mut InboundBindRollbackGuard,
-             udp_addrs: &mut Vec<String>,
-             (bound_addrs, mut rx, guard): (
-                 Vec<SocketAddr>,
-                 mpsc::Receiver<InboundOutcome>,
-                 MieruListenerGuard,
-             )| {
-                for addr in bound_addrs {
-                    udp_addrs.push(addr.to_string());
-                }
-                bg.mieru_guards.push(guard);
-
-                let disp = Arc::clone(&dispatcher);
-                let c_tok = bg.cancel.child_token();
-                bg.tasks.push(tokio::spawn(async move {
-                    loop {
-                        let maybe_out = tokio::select! {
-                            _ = c_tok.cancelled() => None,
-                            item = rx.recv() => item,
-                        };
-                        let Some(outcome) = maybe_out else {
-                            break;
-                        };
-                        let d = Arc::clone(&disp);
-                        tokio::spawn(async move {
-                            d.dispatch(outcome).await;
-                        });
-                    }
-                }));
-            };
-
-        for &ip in listen_ips {
-            if ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) && !has_explicit_unspec_v6 {
-                match mieru_in
-                    .start_udp_only_listeners(IpAddr::V6(Ipv6Addr::UNSPECIFIED), &ports)
-                    .await
-                {
-                    Ok(v6_started) => {
-                        register_mieru_listener(&mut bind_guard, &mut udp_addrs, v6_started);
-                        match mieru_in
-                            .start_udp_only_listeners(IpAddr::V4(Ipv4Addr::UNSPECIFIED), &ports)
-                            .await
-                        {
-                            Ok(v4_started) => {
-                                register_mieru_listener(&mut bind_guard, &mut udp_addrs, v4_started)
-                            }
-                            Err(err) if is_expected_dual_stack_v4_bind_err(&err) => {}
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    Err(_) => {
-                        let v4_started = mieru_in
-                            .start_udp_only_listeners(IpAddr::V4(Ipv4Addr::UNSPECIFIED), &ports)
-                            .await?;
-                        register_mieru_listener(&mut bind_guard, &mut udp_addrs, v4_started);
-                    }
-                }
-            } else {
-                let started = mieru_in.start_udp_only_listeners(ip, &ports).await?;
-                register_mieru_listener(&mut bind_guard, &mut udp_addrs, started);
-            }
-        }
-        if !udp_addrs.is_empty() {
-            info!("{spec} listen udp on {}", udp_addrs.join(", "));
-        }
-
-        return Ok(bind_guard.commit(Some(mieru_in), None, None));
+        return Ok(PreparedNodeInbound::MieruUdp { ports, mieru_in });
     }
 
-    // -----------------------------------------------------------------------
     // Branch 3: Composable Stream Pipeline (`InboundChain` / `Tunnel`) + Optional Native UDP Listeners
-    // -----------------------------------------------------------------------
-    let (protocol_handler, native_udp_codec): (
+    let (protocol_handler, native_udp_codec, socks_inbound): (
         Arc<dyn InboundProtocolHandler>,
         Option<NativeUdpCodec>,
+        Option<Arc<Socks5Inbound>>,
     ) = match spec.server_type {
         ServerType::Vmess => {
             let cfg = VmessInboundConfig {
@@ -791,7 +881,7 @@ pub async fn start_node_inbound(
                 ip_cache: Some(Arc::clone(&ip_cache)),
                 ..VmessInboundConfig::default()
             };
-            (Arc::new(VmessInbound::new(cfg, initial_users)), None)
+            (Arc::new(VmessInbound::new(cfg, initial_users)), None, None)
         }
         ServerType::Vless => {
             let vless = VlessInbound::from_decryption_str(
@@ -800,13 +890,13 @@ pub async fn start_node_inbound(
                 initial_users,
             )?
             .with_flow(&panel_node.flow)?;
-            (Arc::new(vless), None)
+            (Arc::new(vless), None, None)
         }
         ServerType::Trojan => {
             let cfg = TrojanInboundConfig {
                 fallback: resolve_fallback_addr(&conf.fallback.trojan_remote),
             };
-            (Arc::new(TrojanInbound::new(cfg, initial_users)), None)
+            (Arc::new(TrojanInbound::new(cfg, initial_users)), None, None)
         }
         ServerType::Anytls => {
             let padding_scheme = if panel_node.padding_scheme.is_empty() {
@@ -820,7 +910,7 @@ pub async fn start_node_inbound(
                 fallback_target: resolve_fallback_addr(&conf.fallback.anytls_fallback),
                 ..AnyTlsInboundConfig::default()
             };
-            (Arc::new(AnyTlsInbound::new(cfg, initial_users)), None)
+            (Arc::new(AnyTlsInbound::new(cfg, initial_users)), None, None)
         }
         ServerType::Ss => {
             let cipher_str = if !panel_node.cipher.trim().is_empty() {
@@ -843,7 +933,7 @@ pub async fn start_node_inbound(
                 initial_users,
             )?);
             let udp_codec = NativeUdpCodec::Shadowsocks(Arc::clone(&ss_in));
-            (ss_in, Some(udp_codec))
+            (ss_in, Some(udp_codec), None)
         }
         ServerType::Ssr => {
             let cipher_str = if !panel_node.method.trim().is_empty() {
@@ -864,7 +954,7 @@ pub async fn start_node_inbound(
                 .with_cid_limit(conf.ss_ssr.ssr_cid_limit);
             let ssr_in = Arc::new(SsrInbound::new(cfg, initial_users)?);
             let udp_codec = NativeUdpCodec::Ssr(Arc::clone(&ssr_in));
-            (ssr_in, Some(udp_codec))
+            (ssr_in, Some(udp_codec), None)
         }
         ServerType::Socks => {
             let cfg = Socks5InboundConfig {
@@ -874,21 +964,16 @@ pub async fn start_node_inbound(
             };
             let socks_in = Arc::new(Socks5Inbound::new(cfg, initial_users));
             let udp_codec = NativeUdpCodec::Socks(Arc::clone(&socks_in));
-            (socks_in, Some(udp_codec))
+            (Arc::clone(&socks_in) as Arc<dyn InboundProtocolHandler>, Some(udp_codec), Some(socks_in))
         }
         ServerType::Mieru => {
             let mieru_in = build_mieru_inbound(conf, panel_node, initial_users, &ip_cache)?;
-            (mieru_in, None)
+            (mieru_in, None, None)
         }
         ServerType::Hysteria => unreachable!(),
     };
 
-    //  (`H2`), (`gRPC`), and (`XHTTP`) unconditionally parse
-    // `X-Forwarded-For` / `X-Real-IP`, whereas (`WS`) and (`HTTP`) do not.
-
-    // -----------------------------------------------------------------------
-    // Branch 3A: Encrypted Relay Tunnel Mode (`conf.tunnel.enable == true`: 5 `TunnelType` variants)
-    // -----------------------------------------------------------------------
+    // Branch 3A: Encrypted Relay Tunnel Mode (`conf.tunnel.enable == true`)
     if conf.tunnel.enable {
         let tun_type = TunnelType::from_name(&conf.tunnel.tunnel_type)?;
         let method = TunnelCipherMethod::from_name(&conf.tunnel.method)?;
@@ -915,109 +1000,13 @@ pub async fn start_node_inbound(
                 tunnel: tun_inbound,
                 inner_chain,
             };
-
-            let mut quic_addrs = Vec::new();
-            let has_explicit_unspec_v6 = listen_ips.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-
-            let register_quic_tunnel =
-                |bg: &mut InboundBindRollbackGuard,
-                 quic_addrs: &mut Vec<String>,
-                 (bound_addr, mut rx, quic_task): (
-                     SocketAddr,
-                     mpsc::Receiver<(BoxStream, ConnectionMeta)>,
-                     JoinHandle<()>,
-                 )| {
-                    quic_addrs.push(bound_addr.to_string());
-                    bg.tasks.push(quic_task);
-
-                    let pipe = pipeline.clone();
-                    let disp = Arc::clone(&dispatcher);
-                    let c_tok = bg.cancel.child_token();
-                    bg.tasks.push(tokio::spawn(async move {
-                        loop {
-                            let maybe_pair = tokio::select! {
-                                _ = c_tok.cancelled() => None,
-                                item = rx.recv() => item,
-                            };
-                            let Some((quic_stream, quic_meta)) = maybe_pair else {
-                                break;
-                            };
-                            let pipe_c = pipe.clone();
-                            let disp_c = Arc::clone(&disp);
-                            tokio::spawn(async move {
-                                handle_accepted_tunnel_stream(
-                                    quic_stream,
-                                    quic_meta,
-                                    pipe_c,
-                                    disp_c,
-                                )
-                                .await;
-                            });
-                        }
-                    }));
-                };
-
-            for &ip in listen_ips {
-                for &port in &ports {
-                    if ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) && !has_explicit_unspec_v6 {
-                        let v6_sa = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-                        let v4_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-                        match spawn_quic_tunnel_listener(
-                            v6_sa,
-                            Arc::clone(&rustls_cfg),
-                            bind_guard.cancel.child_token(),
-                        ) {
-                            Ok(v6_started) => {
-                                register_quic_tunnel(&mut bind_guard, &mut quic_addrs, v6_started);
-                                match spawn_quic_tunnel_listener(
-                                    v4_sa,
-                                    Arc::clone(&rustls_cfg),
-                                    bind_guard.cancel.child_token(),
-                                ) {
-                                    Ok(v4_started) => {
-                                        register_quic_tunnel(
-                                            &mut bind_guard,
-                                            &mut quic_addrs,
-                                            v4_started,
-                                        )
-                                    }
-                                    Err(err) if is_expected_dual_stack_v4_bind_err(&err) => {}
-                                    Err(err) => {
-                                        return Err(err).with_context(|| {
-                                            format!("{spec} bind quic tunnel on {v4_sa} failed")
-                                        });
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                let v4_started = spawn_quic_tunnel_listener(
-                                    v4_sa,
-                                    Arc::clone(&rustls_cfg),
-                                    bind_guard.cancel.child_token(),
-                                )
-                                .with_context(|| {
-                                    format!("{spec} bind quic tunnel on {v4_sa} failed")
-                                })?;
-                                register_quic_tunnel(&mut bind_guard, &mut quic_addrs, v4_started);
-                            }
-                        }
-                    } else {
-                        let bind_sa = SocketAddr::new(ip, port);
-                        let started = spawn_quic_tunnel_listener(
-                            bind_sa,
-                            Arc::clone(&rustls_cfg),
-                            bind_guard.cancel.child_token(),
-                        )
-                        .with_context(|| format!("{spec} bind quic tunnel on {bind_sa} failed"))?;
-                        register_quic_tunnel(&mut bind_guard, &mut quic_addrs, started);
-                    }
-                }
-            }
-            if !quic_addrs.is_empty() {
-                info!("{spec} listen quic on {}", quic_addrs.join(", "));
-            }
-
-            return Ok(bind_guard.commit(Some(protocol_handler), None, None));
+            return Ok(PreparedNodeInbound::QuicTunnel {
+                ports,
+                protocol_handler,
+                socks_inbound,
+                rustls_cfg,
+                pipeline,
+            });
         }
 
         let mut outer_layers: Vec<Arc<dyn InboundTransportLayer>> = Vec::new();
@@ -1067,72 +1056,16 @@ pub async fn start_node_inbound(
             tunnel: tun_inbound,
             inner_chain,
         };
-
-        let mut tcp_opts = TcpSocketOptions::default();
-        tcp_opts.tfo = conf.listen.tfo;
-        tcp_opts.mptcp = conf.listen.mptcp;
-        let mut tcp_addrs = Vec::new();
-
-        for &ip in listen_ips {
-            for &port in &ports {
-                let bind_sa = SocketAddr::new(ip, port);
-                let tcp_listeners = if ip.is_unspecified() {
-                    TcpInboundListener::bind_dual_stack(bind_sa, &tcp_opts)
-                        .with_context(|| format!("{spec} bind TCP on {bind_sa} failed"))?
-                } else {
-                    vec![
-                        TcpInboundListener::bind(bind_sa, &tcp_opts)
-                            .with_context(|| format!("{spec} bind TCP on {bind_sa} failed"))?,
-                    ]
-                };
-
-                for tcp_listener in tcp_listeners {
-                    tcp_addrs.push(tcp_listener.local_addr().to_string());
-                    let pipe = pipeline.clone();
-                    let disp = Arc::clone(&dispatcher);
-                    let c_tok = bind_guard.cancel.child_token();
-
-                    bind_guard.tasks.push(tokio::spawn(async move {
-                        loop {
-                            let accepted = tokio::select! {
-                                _ = c_tok.cancelled() => break,
-                                res = tcp_listener.accept_boxed() => res,
-                            };
-                            let (stream, meta) = match accepted {
-                                Ok(pair) => pair,
-                                Err(err) => {
-                                    debug!(error = %err, "TCP listener accept transient error");
-                                    tokio::time::sleep(Duration::from_millis(20)).await;
-                                    continue;
-                                }
-                            };
-
-                            let pipe_c = pipe.clone();
-                            let disp_c = Arc::clone(&disp);
-                            tokio::spawn(async move {
-                                handle_accepted_tunnel_stream(
-                                    stream,
-                                    meta,
-                                    pipe_c,
-                                    disp_c,
-                                )
-                                .await;
-                            });
-                        }
-                    }));
-                }
-            }
-        }
-        if !tcp_addrs.is_empty() {
-            info!("{spec} listen tcp on {}", tcp_addrs.join(", "));
-        }
-
-        return Ok(bind_guard.commit(Some(protocol_handler), None, tls_layer_handle));
+        return Ok(PreparedNodeInbound::StreamTunnel {
+            ports,
+            protocol_handler,
+            socks_inbound,
+            tls_layer_handle,
+            pipeline,
+        });
     }
 
-    // -----------------------------------------------------------------------
     // Branch 3B: Standard Non-Tunnel Outer Transport Assembly
-    // -----------------------------------------------------------------------
     let mut pre_mux_layers: Vec<Arc<dyn InboundTransportLayer>> = Vec::new();
     let mut tls_layer_handle: Option<Arc<TlsInbound>> = None;
 
@@ -1288,121 +1221,534 @@ pub async fn start_node_inbound(
         }
     };
 
-    let mut tcp_opts = TcpSocketOptions::default();
-    tcp_opts.tfo = conf.listen.tfo;
-    tcp_opts.mptcp = conf.listen.mptcp;
+    Ok(PreparedNodeInbound::Standard {
+        ports,
+        protocol_handler,
+        socks_inbound,
+        native_udp_codec,
+        tls_layer_handle,
+        framing_mode,
+    })
+}
 
-    let udp_opts = UdpSocketOptions::default();
-    let mut tcp_addrs = Vec::new();
-    let mut udp_addrs = Vec::new();
+/// Validates all protocol, cipher, TLS/ECH/REALITY, and transport parameters in memory without binding ports.
+pub(crate) fn prevalidate_node_inbound_config(
+    spec: NodeSpec,
+    conf: &Conf,
+    panel_node: &PanelNodeConfig,
+    users: &[ProxyUser],
+    tls_material: Option<&Arc<ResolvedTlsMaterial>>,
+) -> Result<()> {
+    prepare_node_inbound_plan(
+        spec,
+        conf,
+        panel_node,
+        users,
+        tls_material,
+        Arc::new(IpUserCache::default()),
+    )
+    .map(|_| ())
+}
 
-    //  native UDP enablement:
-    // - `ServerType::Socks`: shared-port SOCKS5 `UDP_ASSOCIATE` (`case 8`, `v175 = 2`)
-    // - `ServerType::Ss`: enabled when `ss_obfs_udp` OR no `simple-obfs`
-    // - `ServerType::Ssr`: `((ss_obfs_udp | (single_port_mode ^ 1)) & 1) != 0` (`line 237909`)
-    let allow_native_udp = match spec.server_type {
-        ServerType::Socks => true,
-        ServerType::Ss => {
-            conf.ss_ssr.ss_obfs_udp || panel_node.ss_simple_obfs == PanelSimpleObfsMode::None
-        }
-        ServerType::Ssr => conf.ss_ssr.ss_obfs_udp || !panel_node.single_port_mode,
-        _ => false,
-    };
+/// Builds and binds all TCP, UDP, and QUIC listeners for `(spec, panel_node)` across `listen_ips`.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_node_inbound(
+    spec: NodeSpec,
+    conf: &Conf,
+    panel_node: &PanelNodeConfig,
+    initial_users: &[ProxyUser],
+    tls_material: Option<&Arc<ResolvedTlsMaterial>>,
+    listen_ips: &[IpAddr],
+    ip_cache: Arc<IpUserCache>,
+    dispatcher: Arc<Dispatcher>,
+    parent_cancel: CancellationToken,
+) -> Result<RunningInbound> {
+    let plan = prepare_node_inbound_plan(
+        spec,
+        conf,
+        panel_node,
+        initial_users,
+        tls_material,
+        ip_cache,
+    )?;
+    let cancel = parent_cancel.child_token();
 
-    for &ip in listen_ips {
-        for &port in &ports {
-            let bind_sa = SocketAddr::new(ip, port);
+    match plan {
+        PreparedNodeInbound::Hysteria2 { ports, hy_inbound } => {
+            let mut bind_guard = InboundBindRollbackGuard::new(cancel, None);
+            let mut quic_addrs = Vec::new();
+            let has_explicit_unspec_v6 = listen_ips.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED));
 
-            // 1. Bind TCP listener(s)
-            let tcp_listeners = if ip.is_unspecified() {
-                TcpInboundListener::bind_dual_stack(bind_sa, &tcp_opts)
-                    .with_context(|| format!("{spec} bind TCP on {bind_sa} failed"))?
-            } else {
-                vec![
-                    TcpInboundListener::bind(bind_sa, &tcp_opts)
-                        .with_context(|| format!("{spec} bind TCP on {bind_sa} failed"))?,
-                ]
-            };
+            let register_hy2_listener =
+                |bg: &mut InboundBindRollbackGuard,
+                 quic_addrs: &mut Vec<String>,
+                 (bound_addr, mut rx, guard): (
+                     SocketAddr,
+                     mpsc::Receiver<InboundOutcome>,
+                     Hysteria2ListenerGuard,
+                 )| {
+                    bg.register_bound_port(spec, bound_addr, "udp");
+                    quic_addrs.push(bound_addr.to_string());
+                    bg.hy2_guards.push(guard);
 
-            for tcp_listener in tcp_listeners {
-                tcp_addrs.push(tcp_listener.local_addr().to_string());
-                let mode = framing_mode.clone();
-                let disp = Arc::clone(&dispatcher);
-                let c_tok = bind_guard.cancel.child_token();
-
-                bind_guard.tasks.push(tokio::spawn(async move {
-                    loop {
-                        let accepted = tokio::select! {
-                            _ = c_tok.cancelled() => break,
-                            res = tcp_listener.accept_boxed() => res,
-                        };
-                        let (stream, meta) = match accepted {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                debug!(error = %err, "TCP listener accept transient error");
-                                tokio::time::sleep(Duration::from_millis(20)).await;
-                                continue;
-                            }
-                        };
-
-                        let mode_c = mode.clone();
-                        let disp_c = Arc::clone(&disp);
-
-                        tokio::spawn(async move {
-                            handle_accepted_tcp_stream(
-                                stream,
-                                meta,
-                                Some(mode_c),
-                                None,
-                                disp_c,
-                            )
-                            .await;
-                        });
-                    }
-                }));
-            }
-
-            // 2. Bind Zero-Idle Native UDP Listener(s) for Shadowsocks & ShadowsocksR
-            if allow_native_udp
-                && let Some(ref udp_codec) = native_udp_codec
-                && panel_node.transport == TransportKind::Tcp
-                && panel_node.tls_mode == TlsMode::None
-            {
-                let udp_listeners = if ip.is_unspecified() {
-                    ZeroIdleUdpListener::bind_dual_stack(bind_sa, &udp_opts)
-                        .with_context(|| format!("{spec} bind UDP on {bind_sa} failed"))?
-                } else {
-                    vec![
-                        ZeroIdleUdpListener::bind(bind_sa, &udp_opts)
-                            .with_context(|| format!("{spec} bind UDP on {bind_sa} failed"))?,
-                    ]
+                    let disp = Arc::clone(&dispatcher);
+                    let c_tok = bg.cancel.child_token();
+                    bg.tasks.push(tokio::spawn(async move {
+                        loop {
+                            let maybe_out = tokio::select! {
+                                _ = c_tok.cancelled() => None,
+                                item = rx.recv() => item,
+                            };
+                            let Some(outcome) = maybe_out else {
+                                break;
+                            };
+                            let d = Arc::clone(&disp);
+                            tokio::spawn(async move {
+                                d.dispatch(outcome).await;
+                            });
+                        }
+                    }));
                 };
 
-                for udp_listener in udp_listeners {
-                    udp_addrs.push(udp_listener.local_addr().to_string());
-                    bind_guard.tasks.push(spawn_native_udp_nat_loop(
-                        udp_listener,
-                        udp_codec.clone(),
-                        conf.listen.udp_proxy_protocol,
-                        conf.listen.force_proxy_protocol,
-                        Duration::from_secs((conf.listen.udp_timeout.max(1) as u64) * 60),
-                        Arc::clone(&dispatcher),
-                        bind_guard.cancel.child_token(),
-                    ));
+            for &ip in listen_ips {
+                for &port in &ports {
+                    if ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) && !has_explicit_unspec_v6 {
+                        let v6_sa = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+                        let v4_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+                        match hy_inbound.start_listener(v6_sa) {
+                            Ok(v6_started) => {
+                                register_hy2_listener(&mut bind_guard, &mut quic_addrs, v6_started);
+                                match hy_inbound.start_listener(v4_sa) {
+                                    Ok(v4_started) => {
+                                        register_hy2_listener(
+                                            &mut bind_guard,
+                                            &mut quic_addrs,
+                                            v4_started,
+                                        )
+                                    }
+                                    Err(err) if is_expected_dual_stack_v4_bind_err(&err) => {}
+                                    Err(err) => {
+                                        return Err(err).with_context(|| {
+                                            format!("{spec} bind hysteria2 quic on {v4_sa} failed")
+                                        });
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let v4_started =
+                                    hy_inbound.start_listener(v4_sa).with_context(|| {
+                                        format!("{spec} bind hysteria2 quic on {v4_sa} failed")
+                                    })?;
+                                register_hy2_listener(&mut bind_guard, &mut quic_addrs, v4_started);
+                            }
+                        }
+                    } else {
+                        let bind_sa = SocketAddr::new(ip, port);
+                        let started = hy_inbound.start_listener(bind_sa).with_context(|| {
+                            format!("{spec} bind hysteria2 quic on {bind_sa} failed")
+                        })?;
+                        register_hy2_listener(&mut bind_guard, &mut quic_addrs, started);
+                    }
                 }
             }
+            if !quic_addrs.is_empty() {
+                info!("{spec} listen quic on {}", quic_addrs.join(", "));
+            }
+
+            Ok(bind_guard.commit(None, Some(hy_inbound), None))
+        }
+
+        PreparedNodeInbound::MieruUdp { ports, mieru_in } => {
+            let mut bind_guard = InboundBindRollbackGuard::new(cancel, None);
+            let mut udp_addrs = Vec::new();
+            let has_explicit_unspec_v6 = listen_ips.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+
+            let register_mieru_listener =
+                |bg: &mut InboundBindRollbackGuard,
+                 udp_addrs: &mut Vec<String>,
+                 (bound_addrs, mut rx, guard): (
+                     Vec<SocketAddr>,
+                     mpsc::Receiver<InboundOutcome>,
+                     MieruListenerGuard,
+                 )| {
+                    for addr in bound_addrs {
+                        bg.register_bound_port(spec, addr, "udp");
+                        udp_addrs.push(addr.to_string());
+                    }
+                    bg.mieru_guards.push(guard);
+
+                    let disp = Arc::clone(&dispatcher);
+                    let c_tok = bg.cancel.child_token();
+                    bg.tasks.push(tokio::spawn(async move {
+                        loop {
+                            let maybe_out = tokio::select! {
+                                _ = c_tok.cancelled() => None,
+                                item = rx.recv() => item,
+                            };
+                            let Some(outcome) = maybe_out else {
+                                break;
+                            };
+                            let d = Arc::clone(&disp);
+                            tokio::spawn(async move {
+                                d.dispatch(outcome).await;
+                            });
+                        }
+                    }));
+                };
+
+            for &ip in listen_ips {
+                if ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) && !has_explicit_unspec_v6 {
+                    match mieru_in
+                        .start_udp_only_listeners(IpAddr::V6(Ipv6Addr::UNSPECIFIED), &ports)
+                        .await
+                    {
+                        Ok(v6_started) => {
+                            register_mieru_listener(&mut bind_guard, &mut udp_addrs, v6_started);
+                            match mieru_in
+                                .start_udp_only_listeners(
+                                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                                    &ports,
+                                )
+                                .await
+                            {
+                                Ok(v4_started) => register_mieru_listener(
+                                    &mut bind_guard,
+                                    &mut udp_addrs,
+                                    v4_started,
+                                ),
+                                Err(err) if is_expected_dual_stack_v4_bind_err(&err) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        Err(_) => {
+                            let v4_started = mieru_in
+                                .start_udp_only_listeners(
+                                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                                    &ports,
+                                )
+                                .await?;
+                            register_mieru_listener(&mut bind_guard, &mut udp_addrs, v4_started);
+                        }
+                    }
+                } else {
+                    let started = mieru_in.start_udp_only_listeners(ip, &ports).await?;
+                    register_mieru_listener(&mut bind_guard, &mut udp_addrs, started);
+                }
+            }
+            if !udp_addrs.is_empty() {
+                info!("{spec} listen udp on {}", udp_addrs.join(", "));
+            }
+
+            Ok(bind_guard.commit(Some(mieru_in), None, None))
+        }
+
+        PreparedNodeInbound::QuicTunnel {
+            ports,
+            protocol_handler,
+            socks_inbound,
+            rustls_cfg,
+            pipeline,
+        } => {
+            let mut bind_guard = InboundBindRollbackGuard::new(cancel, socks_inbound);
+            let mut quic_addrs = Vec::new();
+            let has_explicit_unspec_v6 = listen_ips.contains(&IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+
+            let register_quic_tunnel =
+                |bg: &mut InboundBindRollbackGuard,
+                 quic_addrs: &mut Vec<String>,
+                 (bound_addr, mut rx, quic_task): (
+                     SocketAddr,
+                     mpsc::Receiver<(BoxStream, ConnectionMeta)>,
+                     JoinHandle<()>,
+                 )| {
+                    bg.register_bound_port(spec, bound_addr, "udp");
+                    quic_addrs.push(bound_addr.to_string());
+                    bg.tasks.push(quic_task);
+
+                    let pipe = pipeline.clone();
+                    let disp = Arc::clone(&dispatcher);
+                    let c_tok = bg.cancel.child_token();
+                    bg.tasks.push(tokio::spawn(async move {
+                        loop {
+                            let maybe_pair = tokio::select! {
+                                _ = c_tok.cancelled() => None,
+                                item = rx.recv() => item,
+                            };
+                            let Some((quic_stream, quic_meta)) = maybe_pair else {
+                                break;
+                            };
+                            let pipe_c = pipe.clone();
+                            let disp_c = Arc::clone(&disp);
+                            tokio::spawn(async move {
+                                handle_accepted_tunnel_stream(
+                                    quic_stream,
+                                    quic_meta,
+                                    pipe_c,
+                                    disp_c,
+                                )
+                                .await;
+                            });
+                        }
+                    }));
+                };
+
+            for &ip in listen_ips {
+                for &port in &ports {
+                    if ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) && !has_explicit_unspec_v6 {
+                        let v6_sa = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+                        let v4_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+                        match spawn_quic_tunnel_listener(
+                            v6_sa,
+                            Arc::clone(&rustls_cfg),
+                            bind_guard.cancel.child_token(),
+                        ) {
+                            Ok(v6_started) => {
+                                register_quic_tunnel(&mut bind_guard, &mut quic_addrs, v6_started);
+                                match spawn_quic_tunnel_listener(
+                                    v4_sa,
+                                    Arc::clone(&rustls_cfg),
+                                    bind_guard.cancel.child_token(),
+                                ) {
+                                    Ok(v4_started) => register_quic_tunnel(
+                                        &mut bind_guard,
+                                        &mut quic_addrs,
+                                        v4_started,
+                                    ),
+                                    Err(err) if is_expected_dual_stack_v4_bind_err(&err) => {}
+                                    Err(err) => {
+                                        return Err(err).with_context(|| {
+                                            format!("{spec} bind quic tunnel on {v4_sa} failed")
+                                        });
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let v4_started = spawn_quic_tunnel_listener(
+                                    v4_sa,
+                                    Arc::clone(&rustls_cfg),
+                                    bind_guard.cancel.child_token(),
+                                )
+                                .with_context(|| {
+                                    format!("{spec} bind quic tunnel on {v4_sa} failed")
+                                })?;
+                                register_quic_tunnel(&mut bind_guard, &mut quic_addrs, v4_started);
+                            }
+                        }
+                    } else {
+                        let bind_sa = SocketAddr::new(ip, port);
+                        let started = spawn_quic_tunnel_listener(
+                            bind_sa,
+                            Arc::clone(&rustls_cfg),
+                            bind_guard.cancel.child_token(),
+                        )
+                        .with_context(|| format!("{spec} bind quic tunnel on {bind_sa} failed"))?;
+                        register_quic_tunnel(&mut bind_guard, &mut quic_addrs, started);
+                    }
+                }
+            }
+            if !quic_addrs.is_empty() {
+                info!("{spec} listen quic on {}", quic_addrs.join(", "));
+            }
+
+            Ok(bind_guard.commit(Some(protocol_handler), None, None))
+        }
+
+        PreparedNodeInbound::StreamTunnel {
+            ports,
+            protocol_handler,
+            socks_inbound,
+            tls_layer_handle,
+            pipeline,
+        } => {
+            let mut bind_guard = InboundBindRollbackGuard::new(cancel, socks_inbound);
+            let mut tcp_opts = TcpSocketOptions::default();
+            tcp_opts.tfo = conf.listen.tfo;
+            tcp_opts.mptcp = conf.listen.mptcp;
+            let mut tcp_addrs = Vec::new();
+
+            for &ip in listen_ips {
+                for &port in &ports {
+                    let bind_sa = SocketAddr::new(ip, port);
+                    let tcp_listeners = if ip.is_unspecified() {
+                        TcpInboundListener::bind_dual_stack(bind_sa, &tcp_opts)
+                            .with_context(|| format!("{spec} bind TCP on {bind_sa} failed"))?
+                    } else {
+                        vec![
+                            TcpInboundListener::bind(bind_sa, &tcp_opts)
+                                .with_context(|| format!("{spec} bind TCP on {bind_sa} failed"))?,
+                        ]
+                    };
+
+                    for tcp_listener in tcp_listeners {
+                        let actual_addr = tcp_listener.local_addr();
+                        bind_guard.register_bound_port(spec, actual_addr, "tcp");
+                        tcp_addrs.push(actual_addr.to_string());
+                        let pipe = pipeline.clone();
+                        let disp = Arc::clone(&dispatcher);
+                        let c_tok = bind_guard.cancel.child_token();
+
+                        bind_guard.tasks.push(tokio::spawn(async move {
+                            loop {
+                                let accepted = tokio::select! {
+                                    _ = c_tok.cancelled() => break,
+                                    res = tcp_listener.accept_boxed() => res,
+                                };
+                                let (stream, meta) = match accepted {
+                                    Ok(pair) => pair,
+                                    Err(err) => {
+                                        debug!(error = %err, "TCP listener accept transient error");
+                                        tokio::time::sleep(Duration::from_millis(20)).await;
+                                        continue;
+                                    }
+                                };
+
+                                let pipe_c = pipe.clone();
+                                let disp_c = Arc::clone(&disp);
+                                tokio::spawn(async move {
+                                    handle_accepted_tunnel_stream(stream, meta, pipe_c, disp_c)
+                                        .await;
+                                });
+                            }
+                        }));
+                    }
+                }
+            }
+            if !tcp_addrs.is_empty() {
+                info!("{spec} listen tcp on {}", tcp_addrs.join(", "));
+            }
+
+            Ok(bind_guard.commit(Some(protocol_handler), None, tls_layer_handle))
+        }
+
+        PreparedNodeInbound::Standard {
+            ports,
+            protocol_handler,
+            socks_inbound,
+            native_udp_codec,
+            tls_layer_handle,
+            framing_mode,
+        } => {
+            let mut bind_guard = InboundBindRollbackGuard::new(cancel, socks_inbound);
+            let mut tcp_opts = TcpSocketOptions::default();
+            tcp_opts.tfo = conf.listen.tfo;
+            tcp_opts.mptcp = conf.listen.mptcp;
+
+            let udp_opts = UdpSocketOptions::default();
+            let mut tcp_addrs = Vec::new();
+            let mut udp_addrs = Vec::new();
+
+            let allow_native_udp = match spec.server_type {
+                ServerType::Socks => true,
+                ServerType::Ss => {
+                    conf.ss_ssr.ss_obfs_udp
+                        || panel_node.ss_simple_obfs == PanelSimpleObfsMode::None
+                }
+                ServerType::Ssr => conf.ss_ssr.ss_obfs_udp || !panel_node.single_port_mode,
+                _ => false,
+            };
+
+            for &ip in listen_ips {
+                for &port in &ports {
+                    let bind_sa = SocketAddr::new(ip, port);
+
+                    // 1. Bind TCP listener(s)
+                    let tcp_listeners = if ip.is_unspecified() {
+                        TcpInboundListener::bind_dual_stack(bind_sa, &tcp_opts)
+                            .with_context(|| format!("{spec} bind TCP on {bind_sa} failed"))?
+                    } else {
+                        vec![
+                            TcpInboundListener::bind(bind_sa, &tcp_opts)
+                                .with_context(|| format!("{spec} bind TCP on {bind_sa} failed"))?,
+                        ]
+                    };
+
+                    for tcp_listener in tcp_listeners {
+                        let actual_addr = tcp_listener.local_addr();
+                        bind_guard.register_bound_port(spec, actual_addr, "tcp");
+                        tcp_addrs.push(actual_addr.to_string());
+                        let mode = framing_mode.clone();
+                        let disp = Arc::clone(&dispatcher);
+                        let c_tok = bind_guard.cancel.child_token();
+
+                        bind_guard.tasks.push(tokio::spawn(async move {
+                            loop {
+                                let accepted = tokio::select! {
+                                    _ = c_tok.cancelled() => break,
+                                    res = tcp_listener.accept_boxed() => res,
+                                };
+                                let (stream, meta) = match accepted {
+                                    Ok(pair) => pair,
+                                    Err(err) => {
+                                        debug!(error = %err, "TCP listener accept transient error");
+                                        tokio::time::sleep(Duration::from_millis(20)).await;
+                                        continue;
+                                    }
+                                };
+
+                                let mode_c = mode.clone();
+                                let disp_c = Arc::clone(&disp);
+
+                                tokio::spawn(async move {
+                                    handle_accepted_tcp_stream(
+                                        stream,
+                                        meta,
+                                        Some(mode_c),
+                                        None,
+                                        disp_c,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }));
+                    }
+
+                    // 2. Bind Zero-Idle Native UDP Listener(s) for Shadowsocks, ShadowsocksR & SOCKS5
+                    if allow_native_udp
+                        && let Some(ref udp_codec) = native_udp_codec
+                        && panel_node.transport == TransportKind::Tcp
+                        && panel_node.tls_mode == TlsMode::None
+                    {
+                        let udp_listeners = if ip.is_unspecified() {
+                            ZeroIdleUdpListener::bind_dual_stack(bind_sa, &udp_opts)
+                                .with_context(|| format!("{spec} bind UDP on {bind_sa} failed"))?
+                        } else {
+                            vec![
+                                ZeroIdleUdpListener::bind(bind_sa, &udp_opts).with_context(
+                                    || format!("{spec} bind UDP on {bind_sa} failed"),
+                                )?,
+                            ]
+                        };
+
+                        for udp_listener in udp_listeners {
+                            let actual_addr = udp_listener.local_addr();
+                            bind_guard.register_bound_port(spec, actual_addr, "udp");
+                            udp_addrs.push(actual_addr.to_string());
+                            bind_guard.tasks.push(spawn_native_udp_nat_loop(
+                                udp_listener,
+                                udp_codec.clone(),
+                                conf.listen.udp_proxy_protocol,
+                                conf.listen.force_proxy_protocol,
+                                Duration::from_secs((conf.listen.udp_timeout.max(1) as u64) * 60),
+                                Arc::clone(&dispatcher),
+                                Arc::clone(&bind_guard.udp_holder_tracker),
+                                bind_guard.cancel.child_token(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if !tcp_addrs.is_empty() && !udp_addrs.is_empty() {
+                info!("{spec} listen tcp+udp on {}", tcp_addrs.join(", "));
+            } else if !tcp_addrs.is_empty() {
+                info!("{spec} listen tcp on {}", tcp_addrs.join(", "));
+            } else if !udp_addrs.is_empty() {
+                info!("{spec} listen udp on {}", udp_addrs.join(", "));
+            }
+
+            Ok(bind_guard.commit(Some(protocol_handler), None, tls_layer_handle))
         }
     }
-
-    if !tcp_addrs.is_empty() && !udp_addrs.is_empty() {
-        info!("{spec} listen tcp+udp on {}", tcp_addrs.join(", "));
-    } else if !tcp_addrs.is_empty() {
-        info!("{spec} listen tcp on {}", tcp_addrs.join(", "));
-    } else if !udp_addrs.is_empty() {
-        info!("{spec} listen udp on {}", udp_addrs.join(", "));
-    }
-
-    Ok(bind_guard.commit(Some(protocol_handler), None, tls_layer_handle))
 }
 
 #[derive(Clone)]
@@ -1609,6 +1955,53 @@ async fn handle_accepted_tcp_stream(
 }
 
 const MAX_CONCURRENT_UDP_SLOW_DECRYPT: usize = 256;
+const UDP_PP_CACHE_CAPACITY: usize = 8192;
+const UDP_PP_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct UdpPpPeerCache {
+    entries: SyncMutex<HashMap<SocketAddr, (SocketAddr, Instant)>>,
+}
+
+impl UdpPpPeerCache {
+    fn record(&self, wire_peer: SocketAddr, real_peer: SocketAddr, now: Instant) {
+        let mut map = self.entries.lock();
+        if let Some(slot) = map.get_mut(&wire_peer) {
+            *slot = (real_peer, now);
+            return;
+        }
+        if map.len() >= UDP_PP_CACHE_CAPACITY {
+            map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= UDP_PP_CACHE_TTL);
+            if map.len() >= UDP_PP_CACHE_CAPACITY
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| *k)
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(wire_peer, (real_peer, now));
+    }
+
+    fn lookup(&self, wire_peer: &SocketAddr, now: Instant) -> Option<SocketAddr> {
+        let mut map = self.entries.lock();
+        if let Some((real_peer, ts)) = map.get_mut(wire_peer) {
+            if now.saturating_duration_since(*ts) <= UDP_PP_CACHE_TTL {
+                *ts = now;
+                return Some(*real_peer);
+            }
+            map.remove(wire_peer);
+        }
+        None
+    }
+
+    fn evict_expired(&self, now: Instant) {
+        self.entries
+            .lock()
+            .retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= UDP_PP_CACHE_TTL);
+    }
+}
 
 type NativeNatKey = (SocketAddr, Option<u32>);
 type NativeNatVal = (u64, mpsc::Sender<(Bytes, TargetAddr)>);
@@ -1621,6 +2014,8 @@ fn deliver_or_spawn_udp_nat_session(
     listener: &ZeroIdleUdpListener,
     codec: &NativeUdpCodec,
     dispatcher: &Arc<Dispatcher>,
+    holder_tracker: &Arc<UdpListenerHolderTracker>,
+    listener_cancel: &CancellationToken,
     local_addr: SocketAddr,
     wire_peer: SocketAddr,
     real_peer: SocketAddr,
@@ -1629,6 +2024,10 @@ fn deliver_or_spawn_udp_nat_session(
     plain_payload: Bytes,
     skip_accounting: bool,
 ) {
+    if listener_cancel.is_cancelled() {
+        return;
+    }
+
     let key: NativeNatKey = (wire_peer, uid);
     let (plain_payload, target) = if let Some(((sess_gen, tx), _)) = nat_table.get_and_touch(&key) {
         match tx.try_send((plain_payload, target)) {
@@ -1664,6 +2063,8 @@ fn deliver_or_spawn_udp_nat_session(
         *count = count.saturating_add(1);
     }
 
+    let holder_guard = holder_tracker.track();
+    let session_cancel = listener_cancel.child_token();
     let listener_reply = listener.clone();
     let codec_reply = codec.clone();
     let activity_reply = Arc::clone(&activity);
@@ -1692,11 +2093,14 @@ fn deliver_or_spawn_udp_nat_session(
     let nat_cleanup = Arc::clone(nat_table);
     let peers_cleanup = Arc::clone(peer_sessions);
     tokio::spawn(async move {
-        disp.dispatch(InboundOutcome::Datagram {
-            datagram: Box::new(channel_dgram),
-            meta,
-        })
-        .await;
+        tokio::select! {
+            biased;
+            _ = session_cancel.cancelled() => {}
+            _ = disp.dispatch(InboundOutcome::Datagram {
+                datagram: Box::new(channel_dgram),
+                meta,
+            }) => {}
+        }
         let _ = nat_cleanup.remove_if(&key, |(g, _)| *g == my_gen);
         let mut remove_peer = false;
         if let Some(mut c) = peers_cleanup.get_mut(&wire_peer) {
@@ -1708,9 +2112,11 @@ fn deliver_or_spawn_udp_nat_session(
         if remove_peer {
             peers_cleanup.remove_if(&wire_peer, |_, c| *c == 0);
         }
+        drop(holder_guard);
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_native_udp_nat_loop(
     listener: ZeroIdleUdpListener,
     codec: NativeUdpCodec,
@@ -1718,15 +2124,18 @@ fn spawn_native_udp_nat_loop(
     force_pp: bool,
     udp_timeout: Duration,
     dispatcher: Arc<Dispatcher>,
+    holder_tracker: Arc<UdpListenerHolderTracker>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     let nat_table = Arc::new(UdpNatTable::<NativeNatKey, NativeNatVal>::new());
     let peer_sessions = Arc::new(DashMap::<SocketAddr, usize>::new());
+    let pp_wire_to_peer = Arc::new(UdpPpPeerCache::default());
     let next_gen = Arc::new(AtomicU64::new(1));
     let slow_decrypt_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_SLOW_DECRYPT));
 
-    // Periodic SwissTable & SS2022 UDP session eviction sweep
+    // Periodic SwissTable, SS2022 UDP session, and UDP Proxy Protocol peer cache eviction sweep
     let nat_gc = Arc::clone(&nat_table);
+    let pp_gc = Arc::clone(&pp_wire_to_peer);
     let codec_gc = codec.clone();
     let cancel_gc = cancel.child_token();
     tokio::spawn(async move {
@@ -1739,6 +2148,7 @@ fn spawn_native_udp_nat_loop(
                 _ = ticker.tick() => {
                     let _ = nat_gc.evict_expired(udp_timeout);
                     codec_gc.evict_expired(udp_timeout);
+                    pp_gc.evict_expired(Instant::now());
                 }
             }
         }
@@ -1759,15 +2169,25 @@ fn spawn_native_udp_nat_loop(
             let mut real_peer = wire_peer;
             let mut pkt_slice: &[u8] = &raw_pkt;
             if udp_pp_enabled || force_pp {
+                let now = Instant::now();
                 match try_parse_proxy_header(pkt_slice) {
                     Ok(ParseStatus::Complete { header, consumed }) => {
                         if let Some(src) = header.source {
                             real_peer = src;
                         }
+                        pp_wire_to_peer.record(wire_peer, real_peer, now);
                         pkt_slice = &pkt_slice[consumed..];
+                        if pkt_slice.is_empty() {
+                            continue;
+                        }
                     }
-                    _ if force_pp => continue,
-                    _ => {}
+                    _ => {
+                        if let Some(cached_peer) = pp_wire_to_peer.lookup(&wire_peer, now) {
+                            real_peer = cached_peer;
+                        } else if force_pp {
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -1798,6 +2218,8 @@ fn spawn_native_udp_nat_loop(
                             &listener,
                             &codec,
                             &dispatcher,
+                            &holder_tracker,
+                            &cancel,
                             local_addr,
                             wire_peer,
                             real_peer,
@@ -1812,6 +2234,9 @@ fn spawn_native_udp_nat_loop(
                         let Ok(permit) = Arc::clone(&slow_decrypt_sem).try_acquire_owned() else {
                             continue;
                         };
+                        let holder_guard = holder_tracker.track();
+                        let tracker_c = Arc::clone(&holder_tracker);
+                        let decrypt_cancel = cancel.child_token();
                         let nat_c = Arc::clone(&nat_table);
                         let peers_c = Arc::clone(&peer_sessions);
                         let gen_c = Arc::clone(&next_gen);
@@ -1819,9 +2244,20 @@ fn spawn_native_udp_nat_loop(
                         let codec_c = codec.clone();
                         let disp_c = Arc::clone(&dispatcher);
                         tokio::spawn(async move {
-                            let res = dec_fut.await;
+                            let res = tokio::select! {
+                                biased;
+                                _ = decrypt_cancel.cancelled() => {
+                                    drop(permit);
+                                    drop(listener_c);
+                                    drop(holder_guard);
+                                    return;
+                                }
+                                r = dec_fut => r,
+                            };
                             drop(permit);
-                            if let Ok((uid, target, plain_payload, skip_accounting)) = res {
+                            if !decrypt_cancel.is_cancelled()
+                                && let Ok((uid, target, plain_payload, skip_accounting)) = res
+                            {
                                 deliver_or_spawn_udp_nat_session(
                                     &nat_c,
                                     &peers_c,
@@ -1829,6 +2265,8 @@ fn spawn_native_udp_nat_loop(
                                     &listener_c,
                                     &codec_c,
                                     &disp_c,
+                                    &tracker_c,
+                                    &decrypt_cancel,
                                     local_addr,
                                     wire_peer,
                                     real_peer,
@@ -1838,6 +2276,8 @@ fn spawn_native_udp_nat_loop(
                                     skip_accounting,
                                 );
                             }
+                            drop(listener_c);
+                            drop(holder_guard);
                         });
                     }
                 }
@@ -1845,6 +2285,9 @@ fn spawn_native_udp_nat_loop(
                 let Ok(permit) = Arc::clone(&slow_decrypt_sem).try_acquire_owned() else {
                     continue;
                 };
+                let holder_guard = holder_tracker.track();
+                let tracker_c = Arc::clone(&holder_tracker);
+                let decrypt_cancel = cancel.child_token();
                 let nat_c = Arc::clone(&nat_table);
                 let peers_c = Arc::clone(&peer_sessions);
                 let gen_c = Arc::clone(&next_gen);
@@ -1852,11 +2295,20 @@ fn spawn_native_udp_nat_loop(
                 let codec_c = codec.clone();
                 let disp_c = Arc::clone(&dispatcher);
                 tokio::spawn(async move {
-                    let res = codec_c
-                        .decrypt_async(pkt_bytes, wire_peer, real_peer.ip())
-                        .await;
+                    let res = tokio::select! {
+                        biased;
+                        _ = decrypt_cancel.cancelled() => {
+                            drop(permit);
+                            drop(listener_c);
+                            drop(holder_guard);
+                            return;
+                        }
+                        r = codec_c.decrypt_async(pkt_bytes, wire_peer, real_peer.ip()) => r,
+                    };
                     drop(permit);
-                    if let Ok((uid, target, plain_payload, skip_accounting)) = res {
+                    if !decrypt_cancel.is_cancelled()
+                        && let Ok((uid, target, plain_payload, skip_accounting)) = res
+                    {
                         deliver_or_spawn_udp_nat_session(
                             &nat_c,
                             &peers_c,
@@ -1864,6 +2316,8 @@ fn spawn_native_udp_nat_loop(
                             &listener_c,
                             &codec_c,
                             &disp_c,
+                            &tracker_c,
+                            &decrypt_cancel,
                             local_addr,
                             wire_peer,
                             real_peer,
@@ -1873,6 +2327,8 @@ fn spawn_native_udp_nat_loop(
                             skip_accounting,
                         );
                     }
+                    drop(listener_c);
+                    drop(holder_guard);
                 });
             }
         }
@@ -2887,5 +3343,78 @@ rules = ["port:1-65535"]
         upstream_task.await.unwrap();
         running.shutdown().await;
         services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_issue_90_cross_node_port_conflict_detection_and_deregistration() {
+        use tokio::net::TcpListener;
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shared_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=vless:901;vmess:902\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let listen_ips: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+
+        let spec_a = NodeSpec::new(901, ServerType::Vless);
+        let spec_b = NodeSpec::new(902, ServerType::Vmess);
+        let (services_a, disp_a) = make_test_dispatcher(&conf, spec_a).await;
+        let (services_b, disp_b) = make_test_dispatcher(&conf, spec_b).await;
+
+        let node_a = PanelNodeConfig::new(ServerType::Vless, shared_port);
+        let mut running_a = start_node_inbound(
+            spec_a,
+            &conf,
+            &node_a,
+            &[],
+            None,
+            &listen_ips,
+            Arc::new(IpUserCache::default()),
+            disp_a,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(!has_active_port_conflict(shared_port, "tcp"));
+        assert_eq!(active_port_claim_specs(shared_port, "tcp"), vec![spec_a]);
+
+        let node_b = PanelNodeConfig::new(ServerType::Vmess, shared_port);
+        let mut running_b = start_node_inbound(
+            spec_b,
+            &conf,
+            &node_b,
+            &[],
+            None,
+            &listen_ips,
+            Arc::new(IpUserCache::default()),
+            disp_b,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            has_active_port_conflict(shared_port, "tcp"),
+            "binding two distinct NodeSpecs on the same IP+port+proto must record active port conflict"
+        );
+        assert_eq!(active_port_claim_specs(shared_port, "tcp"), vec![spec_a, spec_b]);
+
+        running_a.shutdown().await;
+        assert!(!has_active_port_conflict(shared_port, "tcp"));
+        assert_eq!(active_port_claim_specs(shared_port, "tcp"), vec![spec_b]);
+
+        running_b.shutdown().await;
+        assert!(active_port_claim_specs(shared_port, "tcp").is_empty());
+
+        services_a.shutdown().await;
+        services_b.shutdown().await;
     }
 }

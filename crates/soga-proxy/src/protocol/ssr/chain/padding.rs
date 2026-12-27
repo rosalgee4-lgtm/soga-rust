@@ -36,14 +36,10 @@ impl XorShift128Plus {
         let mut buf = [0u8; 16];
         let copy_len = key.len().min(16);
         buf[..copy_len].copy_from_slice(&key[..copy_len]);
-        let mut rng = Self {
+        Self {
             v0: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
             v1: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
-        };
-        for _ in 0..4 {
-            let _ = rng.next_u64();
         }
-        rng
     }
 
     #[inline]
@@ -135,14 +131,14 @@ impl ChainPaddingShaper {
                 list_secondary.sort_unstable();
             }
             AuthChainVariant::ChainC => {
-                let len = ((rng.next_u64() % 16) + 12) as usize;
+                let len = ((rng.next_u64() % 24) + 12) as usize;
                 for _ in 0..len {
                     list_primary.push((rng.next_u64() % 2340 % 2040 % 1440) as u16);
                 }
                 list_primary.sort_unstable();
             }
             AuthChainVariant::ChainD | AuthChainVariant::ChainE | AuthChainVariant::ChainF => {
-                let mut len = ((rng.next_u64() % 16) + 12) as usize;
+                let mut len = ((rng.next_u64() % 24) + 12) as usize;
                 for _ in 0..len {
                     list_primary.push((rng.next_u64() % 2340 % 2040 % 1440) as u16);
                 }
@@ -187,23 +183,29 @@ impl ChainPaddingShaper {
         let total_pad = match self.variant {
             AuthChainVariant::ChainA => Self::base_random_len(data_len, &mut rng),
             AuthChainVariant::ChainB => {
-                let pos1 = self
-                    .list_primary
-                    .partition_point(|&x| usize::from(x) < other_len);
-                if pos1 < self.list_primary.len() {
-                    let pick = pos1
-                        + (rng.next_u64() as usize % (self.list_primary.len() - pos1));
-                    usize::from(self.list_primary[pick]).saturating_sub(other_len)
+                if data_len >= 1440 {
+                    0
                 } else {
-                    let pos2 = self
-                        .list_secondary
+                    let len1 = self.list_primary.len();
+                    let pos1 = self
+                        .list_primary
                         .partition_point(|&x| usize::from(x) < other_len);
-                    if pos2 < self.list_secondary.len() {
-                        let pick = pos2
-                            + (rng.next_u64() as usize % (self.list_secondary.len() - pos2));
-                        usize::from(self.list_secondary[pick]).saturating_sub(other_len)
+                    let final_pos1 = pos1 + (rng.next_u64() as usize % len1);
+                    if final_pos1 < len1 {
+                        usize::from(self.list_primary[final_pos1]) - other_len
                     } else {
-                        Self::base_random_len(other_len, &mut rng)
+                        let len2 = self.list_secondary.len();
+                        let pos2 = self
+                            .list_secondary
+                            .partition_point(|&x| usize::from(x) < other_len);
+                        let final_pos2 = pos2 + (rng.next_u64() as usize % len2);
+                        if final_pos2 < len2 {
+                            usize::from(self.list_secondary[final_pos2]) - other_len
+                        } else if final_pos2 < pos2 + len2 - 1 {
+                            0
+                        } else {
+                            Self::base_random_len(data_len, &mut rng)
+                        }
                     }
                 }
             }
@@ -244,8 +246,8 @@ impl ChainPaddingShaper {
             }
         };
 
-        let front_pad = if total_pad > 0 && data_len > 0 {
-            (rng.next_u64() as usize) % total_pad
+        let front_pad = if total_pad > 0 {
+            ((rng.next_u64() % 8_589_934_609) % (total_pad as u64)) as usize
         } else {
             0
         };

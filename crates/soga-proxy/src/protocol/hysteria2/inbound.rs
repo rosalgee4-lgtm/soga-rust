@@ -96,10 +96,10 @@ fn build_quic_crypto(
     }
     let quic_cfg = Arc::new(QuicServerConfig::try_from(tls)?);
     if let Some(ech_interceptor) = ech {
-        Ok(Arc::new(EchQuicServerConfig::new(
-            quic_cfg,
-            Arc::clone(ech_interceptor),
-        )))
+        Ok(Arc::new(
+            EchQuicServerConfig::new(quic_cfg, Arc::clone(ech_interceptor))
+                .with_tls_config(tls_config),
+        ))
     } else {
         Ok(quic_cfg)
     }
@@ -124,6 +124,8 @@ fn build_quinn_transport(
     }
     if let Some(rate_bps) = brutal_rate {
         transport.congestion_controller_factory(Arc::new(BrutalConfig::new(rate_bps)));
+    } else {
+        transport.congestion_controller_factory(BrutalConfig::bbr_fallback_factory());
     }
     transport
 }
@@ -262,7 +264,7 @@ impl Hysteria2Inbound {
         let server_rx_bps = self.config.server_rx_bps;
         let server_tx_bps = self.config.server_tx_bps;
         let ignore_client_bw = self.config.ignore_client_bandwidth;
-        let use_bbr_tx = ignore_client_bw || server_tx_bps == 0;
+        let use_bbr_tx = ignore_client_bw;
         let max_idle_timeout = self.config.max_idle_timeout;
         let crypto_for_loop = Arc::clone(&shared_quic_crypto);
 
@@ -280,14 +282,11 @@ impl Hysteria2Inbound {
                         Some(Arc::new(AtomicU64::new(0)))
                     };
                     let mut per_conn_cfg = quinn::ServerConfig::with_crypto(crypto_snap);
-                    let mut transport = build_quinn_transport(
+                    let transport = build_quinn_transport(
                         max_idle_timeout,
                         udp_enabled,
                         conn_rate_bps.clone(),
                     );
-                    if use_bbr_tx {
-                        transport.congestion_controller_factory(BrutalConfig::bbr_fallback_factory());
-                    }
                     per_conn_cfg.transport_config(Arc::new(transport));
                     let Ok(connecting) = incoming.accept_with(Arc::new(per_conn_cfg)) else {
                         return;

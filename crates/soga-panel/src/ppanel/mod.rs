@@ -13,7 +13,10 @@ use crate::ppanel::user::{
     PpanelPushPayload, PpanelStatusPayload, PpanelTrafficItem, build_ppanel_online_payload,
     check_ppanel_post, parse_full_pull,
 };
-use crate::{NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, validate_webapi_base};
+use crate::{
+    NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, join_panel_endpoint,
+    validate_webapi_base,
+};
 
 /// PPanel v3.1.0 hybrid `/v2/server/{id}` + `/v1/server/*` WebAPI client supporting **8/9** protocols.
 #[derive(Clone, Debug)]
@@ -60,7 +63,7 @@ impl PpanelPanel {
     /// `GET {webapi_url}v2/server/{node_id}?secret_key={webapi_key}`.
     pub fn build_v2_config_url(&self, node_id: u32, server_type: ServerType) -> Result<Url> {
         let _ = Self::protocol_param(server_type)?;
-        let mut url = self.base_url.join(&format!("v2/server/{node_id}"))?;
+        let mut url = join_panel_endpoint(&self.base_url, &format!("v2/server/{node_id}"))?;
         url.query_pairs_mut()
             .append_pair("secret_key", &self.webapi_key);
         Ok(url)
@@ -69,7 +72,7 @@ impl PpanelPanel {
     /// `{webapi_url}v1/server/{action}?protocol={proto}&server_id={node_id}&secret_key={key}`.
     pub fn build_v1_url(&self, node_id: u32, server_type: ServerType, action: &str) -> Result<Url> {
         let proto = Self::protocol_param(server_type)?;
-        let mut url = self.base_url.join(&format!("v1/server/{action}"))?;
+        let mut url = join_panel_endpoint(&self.base_url, &format!("v1/server/{action}"))?;
         url.query_pairs_mut()
             .append_pair("protocol", proto)
             .append_pair("server_id", &node_id.to_string())

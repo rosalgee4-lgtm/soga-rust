@@ -101,12 +101,53 @@ impl EffectiveCertMode {
                 domains,
                 cert_key_length,
                 dns_provider,
+                dns_env,
+                acme_email,
+                directory_url,
                 ..
-            } => format!(
-                "acme-dns:{}:{cert_key_length}:{}",
-                dns_provider.to_ascii_lowercase(),
-                domains.join(",")
-            ),
+            } => {
+                use sha2::{Digest, Sha256};
+                let mut sorted_env: Vec<(&str, &str)> = dns_env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                sorted_env.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+
+                let mut h = Sha256::new();
+                h.update((sorted_env.len() as u64).to_le_bytes());
+                for (k, v) in sorted_env {
+                    h.update((k.len() as u64).to_le_bytes());
+                    h.update(k.as_bytes());
+                    h.update((v.len() as u64).to_le_bytes());
+                    h.update(v.as_bytes());
+                }
+                match acme_email {
+                    Some(email) => {
+                        h.update([1u8]);
+                        h.update((email.len() as u64).to_le_bytes());
+                        h.update(email.as_bytes());
+                    }
+                    None => h.update([0u8]),
+                }
+                match directory_url {
+                    Some(dir_url) => {
+                        h.update([1u8]);
+                        h.update((dir_url.len() as u64).to_le_bytes());
+                        h.update(dir_url.as_bytes());
+                    }
+                    None => h.update([0u8]),
+                }
+                let digest = h.finalize();
+                let fp = u64::from_be_bytes([
+                    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
+                    digest[7],
+                ]);
+                format!(
+                    "acme-dns:{}:{cert_key_length}:{}:{fp:016x}",
+                    dns_provider.to_ascii_lowercase(),
+                    domains.join(",")
+                )
+            }
         }
     }
 }
@@ -231,8 +272,20 @@ pub fn resolve_node_cert_policy(
         bail!("cert_mode is content but cert_content or key_content is empty");
     }
 
-    let has_manual_files =
-        !conf.cert.cert_file.trim().is_empty() && !conf.cert.key_file.trim().is_empty();
+    let effective_cert_file = panel_node
+        .cert_file_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| conf.cert.cert_file.trim());
+    let effective_key_file = panel_node
+        .key_file_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| conf.cert.key_file.trim());
+
+    let has_manual_files = !effective_cert_file.is_empty() && !effective_key_file.is_empty();
     let has_explicit_panel_mode = panel_node
         .cert_mode_override
         .as_deref()
@@ -247,15 +300,17 @@ pub fn resolve_node_cert_policy(
                 return Ok(None);
             }
             bail!(
-                "cert_mode is '{}' but cert_file ('{}') or key_file ('{}') is empty",
+                "node {}:{} has cert_mode='{}', but panel cert_file/key_file overrides and local cert_file ('{}') / key_file ('{}') are empty",
+                spec.server_type,
+                spec.node_id,
                 raw_mode,
-                conf.cert.cert_file,
-                conf.cert.key_file
+                effective_cert_file,
+                effective_key_file
             );
         }
         return Ok(Some(EffectiveCertMode::ManualFile {
-            cert_file: PathBuf::from(conf.cert.cert_file.trim()),
-            key_file: PathBuf::from(conf.cert.key_file.trim()),
+            cert_file: PathBuf::from(effective_cert_file),
+            key_file: PathBuf::from(effective_key_file),
         }));
     }
 
@@ -274,8 +329,8 @@ pub fn resolve_node_cert_policy(
         "self" | "auto" | "self_signed" | "none" | "" => {
             if raw_mode == "none" && has_manual_files {
                 return Ok(Some(EffectiveCertMode::ManualFile {
-                    cert_file: PathBuf::from(conf.cert.cert_file.trim()),
-                    key_file: PathBuf::from(conf.cert.key_file.trim()),
+                    cert_file: PathBuf::from(effective_cert_file),
+                    key_file: PathBuf::from(effective_key_file),
                 }));
             }
             if raw_mode == "none" && !node_needs_tls {
@@ -295,8 +350,8 @@ pub fn resolve_node_cert_policy(
             // without any `cert_domain` / `panel_node.host`, check if manual files exist; otherwise require domain.
             if domains.is_empty() && has_manual_files {
                 return Ok(Some(EffectiveCertMode::ManualFile {
-                    cert_file: PathBuf::from(conf.cert.cert_file.trim()),
-                    key_file: PathBuf::from(conf.cert.key_file.trim()),
+                    cert_file: PathBuf::from(effective_cert_file),
+                    key_file: PathBuf::from(effective_key_file),
                 }));
             }
             if domains.is_empty() {
@@ -461,6 +516,126 @@ mod tests {
         assert_eq!(
             sanitize_domain_filename("*.中文.com"),
             "wildcard.xn--fiq228c.com"
+        );
+    }
+
+    #[test]
+    fn test_acme_dns01_cache_key_incorporates_sorted_dns_env_email_and_directory_url() {
+        let mut env_a = HashMap::new();
+        env_a.insert("CF_Token".to_owned(), "bad-token-1".to_owned());
+        env_a.insert("CF_Zone_ID".to_owned(), "zone-1".to_owned());
+
+        let mut env_a_reordered = HashMap::new();
+        env_a_reordered.insert("CF_Zone_ID".to_owned(), "zone-1".to_owned());
+        env_a_reordered.insert("CF_Token".to_owned(), "bad-token-1".to_owned());
+
+        let p1 = EffectiveCertMode::AcmeDns01 {
+            domains: vec!["node.example.com".to_owned()],
+            cert_key_length: "ec-256".to_owned(),
+            dns_provider: "dns_cf".to_owned(),
+            dns_env: env_a,
+            acme_email: Some("ops@example.com".to_owned()),
+            directory_url: None,
+            cert_dir: PathBuf::from("/etc/soga"),
+        };
+        let p1_same = EffectiveCertMode::AcmeDns01 {
+            domains: vec!["node.example.com".to_owned()],
+            cert_key_length: "ec-256".to_owned(),
+            dns_provider: "DNS_CF".to_owned(),
+            dns_env: env_a_reordered,
+            acme_email: Some("ops@example.com".to_owned()),
+            directory_url: None,
+            cert_dir: PathBuf::from("/etc/soga"),
+        };
+        assert_eq!(p1.cache_key(), p1_same.cache_key());
+
+        // Rotating DNS API token MUST produce a distinct cache_key to bypass stale 12m backoff
+        let mut env_b = HashMap::new();
+        env_b.insert("CF_Token".to_owned(), "fixed-token-2".to_owned());
+        env_b.insert("CF_Zone_ID".to_owned(), "zone-1".to_owned());
+        let p2 = EffectiveCertMode::AcmeDns01 {
+            domains: vec!["node.example.com".to_owned()],
+            cert_key_length: "ec-256".to_owned(),
+            dns_provider: "dns_cf".to_owned(),
+            dns_env: env_b.clone(),
+            acme_email: Some("ops@example.com".to_owned()),
+            directory_url: None,
+            cert_dir: PathBuf::from("/etc/soga"),
+        };
+        assert_ne!(p1.cache_key(), p2.cache_key());
+
+        // Changing acme_email or directory_url also produces a distinct cache_key
+        let p3 = EffectiveCertMode::AcmeDns01 {
+            domains: vec!["node.example.com".to_owned()],
+            cert_key_length: "ec-256".to_owned(),
+            dns_provider: "dns_cf".to_owned(),
+            dns_env: env_b.clone(),
+            acme_email: Some("new@example.com".to_owned()),
+            directory_url: None,
+            cert_dir: PathBuf::from("/etc/soga"),
+        };
+        let p4 = EffectiveCertMode::AcmeDns01 {
+            domains: vec!["node.example.com".to_owned()],
+            cert_key_length: "ec-256".to_owned(),
+            dns_provider: "dns_cf".to_owned(),
+            dns_env: env_b,
+            acme_email: Some("new@example.com".to_owned()),
+            directory_url: Some("https://acme-staging-v02.api.letsencrypt.org/directory".to_owned()),
+            cert_dir: PathBuf::from("/etc/soga"),
+        };
+        assert_ne!(p2.cache_key(), p3.cache_key());
+        assert_ne!(p3.cache_key(), p4.cache_key());
+    }
+
+    #[test]
+    fn test_panel_cert_file_and_key_file_overrides_with_local_fallback() {
+        let conf_with_local = load_with_env(
+            &CliArgs::default(),
+            Some("node_id=1\ncert_file=/etc/soga/local.crt\nkey_file=/etc/soga/local.key"),
+            &[],
+        )
+        .unwrap();
+        let spec = NodeSpec::new(1, ServerType::Trojan);
+
+        // 1. Panel overrides both cert_file and key_file under cert_mode=file
+        let mut pnode = PanelNodeConfig::new(ServerType::Trojan, 443);
+        pnode.tls_mode = TlsMode::Tls;
+        pnode.cert_mode_override = Some("file".to_owned());
+        pnode.cert_file_override = Some(" /etc/ssl/panel.crt ".to_owned());
+        pnode.key_file_override = Some(" /etc/ssl/panel.key ".to_owned());
+
+        let resolved = resolve_node_cert_policy(&conf_with_local, spec, &pnode)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved,
+            EffectiveCertMode::ManualFile {
+                cert_file: PathBuf::from("/etc/ssl/panel.crt"),
+                key_file: PathBuf::from("/etc/ssl/panel.key"),
+            }
+        );
+
+        // 2. Partial panel override falls back to local conf for the missing path
+        pnode.key_file_override = Some("   ".to_owned());
+        let resolved_partial = resolve_node_cert_policy(&conf_with_local, spec, &pnode)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved_partial,
+            EffectiveCertMode::ManualFile {
+                cert_file: PathBuf::from("/etc/ssl/panel.crt"),
+                key_file: PathBuf::from("/etc/soga/local.key"),
+            }
+        );
+
+        // 3. Empty paths on both panel and local conf under cert_mode=file returns clear error
+        let conf_empty = load_with_env(&CliArgs::default(), Some("node_id=1"), &[]).unwrap();
+        pnode.cert_file_override = None;
+        pnode.key_file_override = None;
+        let err = resolve_node_cert_policy(&conf_empty, spec, &pnode).unwrap_err();
+        assert!(
+            err.to_string().contains("cert_mode='file'") && err.to_string().contains("empty"),
+            "unexpected error: {err}"
         );
     }
 }

@@ -146,6 +146,8 @@ pub struct PanelNodeConfig {
     pub dns_routes: Vec<PanelDnsRoute>,
     pub panel_cert_pem: Option<String>,
     pub panel_key_pem: Option<String>,
+    pub cert_file_override: Option<String>,
+    pub key_file_override: Option<String>,
     pub cert_mode_override: Option<String>,
     pub cert_domain_override: Option<String>,
     pub cert_dns_provider: Option<String>,
@@ -203,6 +205,8 @@ impl PanelNodeConfig {
             dns_routes: Vec::new(),
             panel_cert_pem: None,
             panel_key_pem: None,
+            cert_file_override: None,
+            key_file_override: None,
             cert_mode_override: None,
             cert_domain_override: None,
             cert_dns_provider: None,
@@ -443,6 +447,52 @@ pub(crate) fn validate_webapi_base(conf: &Conf) -> Result<(Client, Url, String)>
     }
     let client = try_default_client()?;
     Ok((client, base_url, raw_key.to_owned()))
+}
+
+/// Join a relative panel endpoint path onto `base` while preserving any query parameters
+/// already present on `base` (unlike RFC 3986 [`Url::join`], which clears `base`'s query).
+pub(crate) fn join_panel_endpoint(base: &Url, rel_path: &str) -> Result<Url> {
+    let mut url = base.clone();
+    if url.cannot_be_a_base() {
+        bail!("invalid webapi_url '{}'", base);
+    }
+    let (rel_no_frag, frag) = match rel_path.split_once('#') {
+        Some((r, f)) => (r, Some(f)),
+        None => (rel_path, None),
+    };
+    let (rel_only_path, sub_query) = match rel_no_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rel_no_frag, None),
+    };
+
+    let base_prefix = base.path().trim_end_matches('/');
+    let rel_clean = rel_only_path.trim_start_matches('/');
+    let new_path = if rel_clean.is_empty() {
+        if base_prefix.is_empty() {
+            "/".to_owned()
+        } else if base.path().ends_with('/') || rel_only_path.ends_with('/') {
+            format!("{base_prefix}/")
+        } else {
+            base_prefix.to_owned()
+        }
+    } else {
+        format!("{base_prefix}/{rel_clean}")
+    };
+    url.set_path(&new_path);
+
+    if let Some(sq) = sub_query
+        && !sq.is_empty()
+    {
+        let combined = match url.query() {
+            Some(existing) if !existing.is_empty() => format!("{existing}&{sq}"),
+            _ => sq.to_owned(),
+        };
+        url.set_query(Some(&combined));
+    }
+    if let Some(f) = frag {
+        url.set_fragment(Some(f));
+    }
+    Ok(url)
 }
 
 /// Permissive JSON deserializers & protocol field normalization helpers shared across panel families.
@@ -4002,9 +4052,14 @@ mod tests {
     #[test]
     fn test_ppanel_ss2022_server_key_ssr_type_conflict_online_flatten_and_plugin_opts() {
         use base64::Engine;
-        use base64::engine::general_purpose::STANDARD;
+        use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+        use sha2::{Digest, Sha256};
 
-        // 1. `#7`: PPanel plaintext `server_key` on `2022-blake3-*` encoded to Base64 of `key_len` bytes
+        // 1. `#7`: PPanel plaintext UUID `server_key` on `2022-blake3-*` encodes full UTF-8 bytes
+        //    to Base64 so downstream `decode_ss2022_psk` derives `SHA-256(raw)[..key_len]`.
+        let uuid_raw = b"b831381d-6324-4d53-ad4f-8cda48b30811";
+        let uuid_sha256 = Sha256::digest(uuid_raw);
+
         let pp_ss128 = crate::ppanel::user::parse_v2_server_config(
             ServerType::Ss,
             "shadowsocks",
@@ -4025,12 +4080,11 @@ mod tests {
             }"#,
         )
         .expect("ppanel ss2022-128 plaintext server_key");
-        assert_eq!(pp_ss128.0.password, STANDARD.encode(b"b831381d-6324-4d"));
-        assert_eq!(
+        assert_eq!(pp_ss128.0.password, STANDARD.encode(uuid_raw));
+        let psk128 =
             soga_proxy::protocol::shadowsocks::decode_ss2022_psk(&pp_ss128.0.password, 16)
-                .expect("decode_ss2022_psk 16B"),
-            b"b831381d-6324-4d"
-        );
+                .expect("decode_ss2022_psk 16B");
+        assert_eq!(AsRef::<[u8]>::as_ref(&psk128), &uuid_sha256[..16]);
 
         let pp_ss256 = crate::ppanel::user::parse_v2_server_config(
             ServerType::Ss,
@@ -4052,21 +4106,55 @@ mod tests {
             }"#,
         )
         .expect("ppanel ss2022-256 plaintext server_key");
-        assert_eq!(
-            pp_ss256.0.password,
-            STANDARD.encode(b"b831381d-6324-4d53-ad4f-8cda48b3")
-        );
-        assert_eq!(
+        assert_eq!(pp_ss256.0.password, STANDARD.encode(uuid_raw));
+        let psk256 =
             soga_proxy::protocol::shadowsocks::decode_ss2022_psk(&pp_ss256.0.password, 32)
-                .expect("decode_ss2022_psk 32B"),
-            b"b831381d-6324-4d53-ad4f-8cda48b3"
-        );
+                .expect("decode_ss2022_psk 32B");
+        assert_eq!(AsRef::<[u8]>::as_ref(&psk256), &uuid_sha256[..32]);
 
-        // Already-valid Base64 `server_key` is preserved verbatim
+        // Exact 16-byte plaintext (whose accidental Base64 decode would only be 12B < 16B) encodes full 16B
+        let exact_plain_16 = crate::ppanel::user::normalize_ppanel_ss_server_key(
+            "2022-blake3-aes-128-gcm",
+            "0123456789abcdef",
+        );
+        assert_eq!(exact_plain_16, STANDARD.encode(b"0123456789abcdef"));
+        let psk_exact_16 =
+            soga_proxy::protocol::shadowsocks::decode_ss2022_psk(&exact_plain_16, 16)
+                .expect("decode_ss2022_psk exact 16B");
+        assert_eq!(AsRef::<[u8]>::as_ref(&psk_exact_16), b"0123456789abcdef");
+
+        // Already-valid 16B AND 32B Base64 `server_key` on 16B `2022-blake3-aes-128-gcm` are preserved verbatim
         let valid_b64_16 = STANDARD.encode([0x42u8; 16]);
-        let pp_b64_kept =
-            crate::ppanel::user::normalize_ppanel_ss_server_key("2022-blake3-aes-128-gcm", &valid_b64_16);
+        let pp_b64_kept = crate::ppanel::user::normalize_ppanel_ss_server_key(
+            "2022-blake3-aes-128-gcm",
+            &valid_b64_16,
+        );
         assert_eq!(pp_b64_kept, valid_b64_16);
+
+        let raw_32 = [0x55u8; 32];
+        let valid_b64_32 = STANDARD.encode(raw_32);
+        let valid_b64_32_nopad = STANDARD_NO_PAD.encode(raw_32);
+        assert_eq!(
+            crate::ppanel::user::normalize_ppanel_ss_server_key(
+                "2022-blake3-aes-128-gcm",
+                &valid_b64_32,
+            ),
+            valid_b64_32
+        );
+        assert_eq!(
+            crate::ppanel::user::normalize_ppanel_ss_server_key(
+                "2022-blake3-aes-128-gcm",
+                &valid_b64_32_nopad,
+            ),
+            valid_b64_32_nopad
+        );
+        let psk_from_32b_b64 =
+            soga_proxy::protocol::shadowsocks::decode_ss2022_psk(&valid_b64_32, 16)
+                .expect("decode_ss2022_psk 32B b64 on 16B cipher");
+        assert_eq!(
+            AsRef::<[u8]>::as_ref(&psk_from_32b_b64),
+            &Sha256::digest(raw_32)[..16]
+        );
 
         // 2. `#9` & `#123`: PPanel SSR `type` + `protocol` coexistence at index 0 MUST NOT error
         //    nor block subsequent VLESS / Hysteria2 (`obfs-password` alias) / SS protocols!
@@ -4371,6 +4459,60 @@ mod tests {
         assert_eq!(vm_grpc_tls.tls_mode, TlsMode::Tls);
         assert_eq!(vm_grpc_tls.service_name, "gun");
 
+        // `N11`: `host;443;0;tcp;<ws|h2|http|grpc>;...` where 4th segment `"tcp"` denotes non-TLS
+        let vm_tcp_ws = parse_sspanel_node(
+            ServerType::Vmess,
+            "host.example.com;443;0;tcp;ws;path=/ws|host=ws.example.com",
+            None,
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("vmess ;tcp;ws;path=/ws");
+        assert_eq!(vm_tcp_ws.port, 443);
+        assert_eq!(vm_tcp_ws.transport, TransportKind::Ws);
+        assert_eq!(vm_tcp_ws.tls_mode, TlsMode::None);
+        assert_eq!(vm_tcp_ws.path, "/ws");
+        assert_eq!(vm_tcp_ws.host, "ws.example.com");
+
+        let vm_tcp_h2 = parse_sspanel_node(
+            ServerType::Vmess,
+            "host.example.com;8080;0;tcp;h2;path=/h2",
+            None,
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("vmess ;tcp;h2");
+        assert_eq!(vm_tcp_h2.transport, TransportKind::H2);
+        assert_eq!(vm_tcp_h2.tls_mode, TlsMode::None);
+        assert_eq!(vm_tcp_h2.path, "/h2");
+
+        let vm_tcp_grpc = parse_sspanel_node(
+            ServerType::Vmess,
+            "host.example.com;8081;0;tcp;grpc;servicename=plain_gun",
+            None,
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("vmess ;tcp;grpc");
+        assert_eq!(vm_tcp_grpc.transport, TransportKind::Grpc);
+        assert_eq!(vm_tcp_grpc.tls_mode, TlsMode::None);
+        assert_eq!(vm_tcp_grpc.service_name, "plain_gun");
+
+        let vm_plain_tcp = parse_sspanel_node(
+            ServerType::Vmess,
+            "host.example.com;80;0;tcp",
+            None,
+            0.0,
+            1.0,
+            &[],
+        )
+        .expect("vmess 4-seg ;tcp");
+        assert_eq!(vm_plain_tcp.transport, TransportKind::Tcp);
+        assert_eq!(vm_plain_tcp.tls_mode, TlsMode::None);
+
         // 3. `#62`: Explicit `0.0` traffic rate preserved as free (`0`), while SQL `NULL` / `< 0` / `NaN` -> `1.0`
         let sample_traffic = vec![TrafficRecord {
             user_id: 1001,
@@ -4499,8 +4641,9 @@ mod tests {
             Some("zone_1")
         );
 
-        // `cert_mode` `"file"`, `"none"`, or unlisted values fall back to local `soga.conf` without error
-        for mode in ["file", "none", "local_custom"] {
+        // `cert_mode` `"none"` or unlisted values fall back to local `soga.conf` (`cert_mode_override = None`),
+        // whereas `"file"` / `"manual"` set `cert_mode_override = Some("file")` across all 3 panels (`#71`).
+        for mode in ["none", "local_custom"] {
             let body = format!(
                 r#"{{"protocol":"trojan","server_port":443,"tls":1,"tls_settings":{{"server_name":"a.example.com","cert_mode":"{mode}"}}}}"#
             );
@@ -4512,6 +4655,122 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("cert_mode={mode} should not bail: {e}"));
             assert_eq!(parsed.node.cert_mode_override, None);
+            assert_eq!(parsed.node.cert_file_override, None);
+            assert_eq!(parsed.node.key_file_override, None);
+        }
+
+        for mode in ["file", "manual"] {
+            // XiaoV2Board without paths -> cert_mode_override="file", file overrides None
+            let xiao_no_path = crate::xiaov2board::user::parse_config_and_users(
+                ServerType::Trojan,
+                true,
+                format!(
+                    r#"{{"protocol":"trojan","server_port":443,"tls":1,"tls_settings":{{"server_name":"a.example.com","cert_mode":"{mode}"}}}}"#
+                )
+                .as_bytes(),
+                br#"{"users":[]}"#,
+            )
+            .unwrap();
+            assert_eq!(xiao_no_path.node.cert_mode_override.as_deref(), Some("file"));
+            assert_eq!(xiao_no_path.node.cert_file_override, None);
+            assert_eq!(xiao_no_path.node.key_file_override, None);
+
+            // XiaoV2Board with certFile / keyFile aliases
+            let xiao_with_path = crate::xiaov2board::user::parse_config_and_users(
+                ServerType::Trojan,
+                true,
+                format!(
+                    r#"{{"protocol":"trojan","server_port":443,"tls":1,"tls_settings":{{"server_name":"a.example.com","cert_mode":"{mode}","certFile":"/etc/soga/xiao.crt","keyFile":"/etc/soga/xiao.key"}}}}"#
+                )
+                .as_bytes(),
+                br#"{"users":[]}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                xiao_with_path.node.cert_mode_override.as_deref(),
+                Some("file")
+            );
+            assert_eq!(
+                xiao_with_path.node.cert_file_override.as_deref(),
+                Some("/etc/soga/xiao.crt")
+            );
+            assert_eq!(
+                xiao_with_path.node.key_file_override.as_deref(),
+                Some("/etc/soga/xiao.key")
+            );
+
+            // Xboard with cert_path / key_path aliases and without paths
+            let xb_no_path = crate::xboard::user::parse_config_and_users(
+                ServerType::Trojan,
+                false,
+                format!(
+                    r#"{{"server_port":443,"tls":1,"cert_config":{{"cert_mode":"{mode}"}}}}"#
+                )
+                .as_bytes(),
+                br#"{"users":[]}"#,
+            )
+            .unwrap();
+            assert_eq!(xb_no_path.node.cert_mode_override.as_deref(), Some("file"));
+            assert_eq!(xb_no_path.node.cert_file_override, None);
+            assert_eq!(xb_no_path.node.key_file_override, None);
+
+            let xb_with_path = crate::xboard::user::parse_config_and_users(
+                ServerType::Trojan,
+                false,
+                format!(
+                    r#"{{"server_port":443,"tls":1,"cert_config":{{"cert_mode":"{mode}","cert_path":"/etc/soga/xb.pem","key_path":"/etc/soga/xb.key"}}}}"#
+                )
+                .as_bytes(),
+                br#"{"users":[]}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                xb_with_path.node.cert_mode_override.as_deref(),
+                Some("file")
+            );
+            assert_eq!(
+                xb_with_path.node.cert_file_override.as_deref(),
+                Some("/etc/soga/xb.pem")
+            );
+            assert_eq!(
+                xb_with_path.node.key_file_override.as_deref(),
+                Some("/etc/soga/xb.key")
+            );
+
+            // PPanel with cert_file / key_file and without paths
+            let (pp_no_path, _, _, _) = crate::ppanel::user::parse_v2_server_config(
+                ServerType::Trojan,
+                "trojan",
+                false,
+                format!(
+                    r#"{{"code":200,"data":{{"protocol":"trojan","enable":true,"port":443,"security":"tls","sni":"pp.example.com","cert_mode":"{mode}"}}}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(pp_no_path.cert_mode_override.as_deref(), Some("file"));
+            assert_eq!(pp_no_path.cert_file_override, None);
+            assert_eq!(pp_no_path.key_file_override, None);
+
+            let (pp_with_path, _, _, _) = crate::ppanel::user::parse_v2_server_config(
+                ServerType::Trojan,
+                "trojan",
+                false,
+                format!(
+                    r#"{{"code":200,"data":{{"protocol":"trojan","enable":true,"port":443,"security":"tls","sni":"pp.example.com","cert_mode":"{mode}","cert_file":"/etc/soga/pp.crt","key_file":"/etc/soga/pp.key"}}}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(pp_with_path.cert_mode_override.as_deref(), Some("file"));
+            assert_eq!(
+                pp_with_path.cert_file_override.as_deref(),
+                Some("/etc/soga/pp.crt")
+            );
+            assert_eq!(
+                pp_with_path.key_file_override.as_deref(),
+                Some("/etc/soga/pp.key")
+            );
         }
 
         // 2. `#78`: `parse_xhttp_extra_value` sessionID aliases & per-field fault tolerance
@@ -4544,5 +4803,192 @@ mod tests {
         assert_eq!(extra.uplink_http_method, "PUT");
         assert_eq!(extra.seq_key, "");
         assert_eq!(extra.server_max_header_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn test_all_9_webapi_panels_preserve_webapi_url_query_params() {
+        // 1. Direct `join_panel_endpoint` helper checks (including sub-query concatenation)
+        let base_q = Url::parse("https://gw.example.com/proxy/?gateway_token=xyz&env=prod").unwrap();
+        assert_eq!(
+            join_panel_endpoint(&base_q, "api/v1/node")
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/proxy/api/v1/node?gateway_token=xyz&env=prod"
+        );
+        assert_eq!(
+            join_panel_endpoint(&base_q, "/v1/server/user?extra=1")
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/proxy/v1/server/user?gateway_token=xyz&env=prod&extra=1"
+        );
+
+        // 2. All 9 WebAPI panels preserve `?gateway_token=xyz` on `webapi_url`
+        let sv1 = soga_v1::SogaV1Panel::new(&make_conf(
+            "type=soga-v1\napi=webapi\nwebapi_url=https://gw.example.com/sub?gateway_token=xyz\nwebapi_key=k1",
+        ))
+        .unwrap();
+        assert_eq!(
+            sv1.endpoint_url("node").unwrap().as_str(),
+            "https://gw.example.com/sub/api/v1/node?gateway_token=xyz"
+        );
+
+        let ppn = proxypanel::ProxypanelPanel::new(&make_conf(
+            "type=proxypanel\napi=webapi\nwebapi_url=https://gw.example.com/sub?gateway_token=xyz\nwebapi_key=k2",
+        ))
+        .unwrap();
+        assert_eq!(
+            ppn.build_url(3, ServerType::Trojan, "node")
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/sub/api/trojan/v1/node/3?gateway_token=xyz"
+        );
+
+        let xb = xboard::XboardPanel::new(&make_conf(
+            "type=xboard\napi=webapi\nwebapi_url=https://gw.example.com/sub?gateway_token=xyz\nwebapi_key=k3",
+        ))
+        .unwrap();
+        assert_eq!(
+            xb.build_url(5, ServerType::Vless, "config")
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/sub/api/v1/server/UniProxy/config?gateway_token=xyz&token=k3&node_id=5&node_type=vless"
+        );
+
+        let xiao = xiaov2board::Xiaov2boardPanel::new(&make_conf(
+            "type=xiaov2board\nsub_type=v2node\napi=webapi\nwebapi_url=https://gw.example.com/sub?gateway_token=xyz\nwebapi_key=k4",
+        ))
+        .unwrap();
+        assert_eq!(
+            xiao.build_url(6, ServerType::Vless, "config")
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/sub/api/v2/server/config?gateway_token=xyz&token=k4&node_id=6&node_type=v2node"
+        );
+
+        let v2b = v2board::V2boardPanel::new(&make_conf(
+            "type=v2board\napi=webapi\nwebapi_url=https://gw.example.com/sub?gateway_token=xyz\nwebapi_key=k5",
+        ))
+        .unwrap();
+        assert_eq!(
+            v2b.build_url(2, ServerType::Vmess, "user")
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/sub/api/v1/server/UniProxy/user?gateway_token=xyz&token=k5&node_id=2&node_type=v2ray"
+        );
+
+        let pp = ppanel::PpanelPanel::new(&make_conf(
+            "type=ppanel\napi=webapi\nwebapi_url=https://gw.example.com/sub?gateway_token=xyz\nwebapi_key=k6",
+        ))
+        .unwrap();
+        assert_eq!(
+            pp.build_v2_config_url(9, ServerType::Hysteria)
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/sub/v2/server/9?gateway_token=xyz&secret_key=k6"
+        );
+        assert_eq!(
+            pp.build_v1_url(9, ServerType::Hysteria, "user")
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/sub/v1/server/user?gateway_token=xyz&protocol=hysteria2&server_id=9&secret_key=k6"
+        );
+
+        let ssp = sspanel::webapi::SspanelWebapiPanel::new(&make_conf(
+            "type=sspanel-uim\napi=webapi\nwebapi_url=https://gw.example.com/sub?gateway_token=xyz\nwebapi_key=k7",
+        ))
+        .unwrap();
+        assert_eq!(
+            ssp.build_url("nodes/1/info", Some(1)).unwrap().as_str(),
+            "https://gw.example.com/sub/mod_mu/nodes/1/info?gateway_token=xyz&key=k7&node_id=1"
+        );
+
+        let whm = whmcs::webapi::WhmcsWebapiPanel::new(&make_conf(
+            "type=whmcs\napi=webapi\nwebapi_url=https://gw.example.com/sub?gateway_token=xyz\nwebapi_key=k8",
+        ))
+        .unwrap();
+        assert_eq!(
+            whm.build_url(4, ServerType::Trojan, "config")
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/sub/web_api/?gateway_token=xyz&token=k8&node_id=4&node_type=trojan&act=config"
+        );
+
+        let v2s = v2raysocks::V2raysocksPanel::new(&make_conf(
+            "type=v2raysocks\napi=webapi\nwebapi_url=https://gw.example.com/sub?gateway_token=xyz\nwebapi_key=k9",
+        ))
+        .unwrap();
+        assert_eq!(
+            v2s.build_url(8, ServerType::Vless, "user")
+                .unwrap()
+                .as_str(),
+            "https://gw.example.com/sub/modules/addons/v2raysocks_nodes/web_api.php/?gateway_token=xyz&token=k9&node_id=8&node_type=v2ray&act=user"
+        );
+
+        // 3. End-to-end wire verification for `soga_v1`, `proxypanel`, and `xboard` with `?gateway_token=xyz`
+        let (mock_base, recorded, _count_304, stop_tx) = spawn_etag_mock_server(|req| {
+            if req.target.starts_with("/gw/api/v1/node?") {
+                MockRouteResp {
+                    etag: None,
+                    body: r#"{"code":0,"data":{"config":{"port":443}}}"#.into(),
+                }
+            } else if req.target.starts_with("/gw/api/v1/users?")
+                || req.target.starts_with("/gw/api/v1/audit_rules?")
+                || req.target.starts_with("/gw/api/v1/white_list?")
+            {
+                MockRouteResp {
+                    etag: None,
+                    body: r#"{"code":0,"data":[]}"#.into(),
+                }
+            } else if req.target.starts_with("/gw/api/trojan/v1/node/1?") {
+                MockRouteResp {
+                    etag: None,
+                    body: r#"{"code":200,"data":{"port":443}}"#.into(),
+                }
+            } else if req.target.starts_with("/gw/api/trojan/v1/userList/1?")
+                || req.target.starts_with("/gw/api/trojan/v1/nodeRule/1?")
+            {
+                MockRouteResp {
+                    etag: None,
+                    body: r#"{"code":200,"data":[]}"#.into(),
+                }
+            } else if req.target.starts_with("/gw/api/v1/server/UniProxy/config?") {
+                MockRouteResp {
+                    etag: None,
+                    body: r#"{"server_port":443}"#.into(),
+                }
+            } else if req.target.starts_with("/gw/api/v1/server/UniProxy/user?") {
+                MockRouteResp {
+                    etag: None,
+                    body: r#"{"users":[]}"#.into(),
+                }
+            } else {
+                MockRouteResp {
+                    etag: None,
+                    body: r#"{"code":404}"#.into(),
+                }
+            }
+        })
+        .await;
+
+        let gw_url = format!("{mock_base}gw?gateway_token=xyz");
+        for ptype in ["soga-v1", "proxypanel", "xboard"] {
+            let panel = Panel::new(&make_conf(&format!(
+                "type={ptype}\napi=webapi\nwebapi_url={gw_url}\nwebapi_key=mk"
+            )))
+            .unwrap();
+            let pulled = panel
+                .pull(1, ServerType::Trojan)
+                .await
+                .unwrap_or_else(|e| panic!("{ptype} pull with gateway_token failed: {e}"));
+            assert_eq!(pulled.node.port, 443);
+        }
+
+        let reqs = recorded.lock();
+        assert!(
+            reqs.iter()
+                .all(|r| r.target.contains("gateway_token=xyz")),
+            "every HTTP request target must preserve gateway_token=xyz: {reqs:?}"
+        );
+        let _ = stop_tx.send(());
     }
 }

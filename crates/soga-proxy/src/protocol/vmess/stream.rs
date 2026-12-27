@@ -1,6 +1,6 @@
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
@@ -38,6 +38,7 @@ pub struct VmessStream<S> {
     server_pending_resp: Option<Vec<u8>>,
     write_wire_buf: BytesMut,
     write_offset: usize,
+    write_waker: Option<Waker>,
     eof_queued: bool,
     client_resp_state: ClientRespState,
 }
@@ -58,14 +59,24 @@ impl<S> VmessStream<S> {
             )?
         };
 
-        let reader = VmessBodyCodec::new(
+        let reader = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
             &req.body_key,
             &req.body_iv,
+            &req.body_key,
+            &req.body_iv,
             true,
         )?;
-        let writer = VmessBodyCodec::new(req.security, req.options, &resp_key, &resp_iv, false)?;
+        let writer = VmessBodyCodec::with_auth_len_keys(
+            req.security,
+            req.options,
+            &resp_key,
+            &resp_iv,
+            &req.body_key,
+            &req.body_iv,
+            false,
+        )?;
 
         let write_wire_buf = BytesMut::with_capacity(resp_hdr.len() + 4096);
 
@@ -79,6 +90,7 @@ impl<S> VmessStream<S> {
             server_pending_resp: Some(resp_hdr),
             write_wire_buf,
             write_offset: 0,
+            write_waker: None,
             eof_queued: false,
             client_resp_state: ClientRespState::Ready,
         })
@@ -87,14 +99,24 @@ impl<S> VmessStream<S> {
     /// Constructs a client-side `VmessStream` that parses the server's response header on first read.
     pub fn new_client_from_parts(inner: S, req: &VmessRequestHeader) -> Result<Self> {
         let (resp_key, resp_iv) = req.response_keys();
-        let writer = VmessBodyCodec::new(
+        let writer = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
             &req.body_key,
             &req.body_iv,
+            &req.body_key,
+            &req.body_iv,
             false,
         )?;
-        let reader = VmessBodyCodec::new(req.security, req.options, &resp_key, &resp_iv, true)?;
+        let reader = VmessBodyCodec::with_auth_len_keys(
+            req.security,
+            req.options,
+            &resp_key,
+            &resp_iv,
+            &req.body_key,
+            &req.body_iv,
+            true,
+        )?;
 
         Ok(Self {
             inner,
@@ -106,6 +128,7 @@ impl<S> VmessStream<S> {
             server_pending_resp: None,
             write_wire_buf: BytesMut::with_capacity(16 * 1024),
             write_offset: 0,
+            write_waker: None,
             eof_queued: false,
             client_resp_state: ClientRespState::Pending {
                 req_body_key: req.body_key,
@@ -115,6 +138,13 @@ impl<S> VmessStream<S> {
                 buf: SlidingReadBuf::with_capacity(64),
             },
         })
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
+        }
     }
 }
 
@@ -331,12 +361,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if !this.write_wire_buf.is_empty() {
-            if let Poll::Ready(Ok(())) = this.poll_drain_write_buf(cx) {
-                let _ = Pin::new(&mut this.inner).poll_flush(cx);
-            }
-        } else if !matches!(this.client_resp_state, ClientRespState::Ready) {
-            let _ = Pin::new(&mut this.inner).poll_flush(cx);
+        if (!this.write_wire_buf.is_empty() || this.server_pending_resp.is_some())
+            && let Some(waker) = &this.write_waker
+        {
+            waker.wake_by_ref();
         }
 
         if !matches!(this.client_resp_state, ClientRespState::Ready) {
@@ -406,12 +434,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
         if this.write_wire_buf.len() >= 32 * 1024 {
             match this.poll_drain_write_buf(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
             }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -420,12 +455,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
         }
 
         let take = buf.len().min(VMESS_MAX_CHUNK_PAYLOAD);
-        this.writer
+        if let Err(e) = this
+            .writer
             .encode_payload(&buf[..take], &mut this.write_wire_buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        {
+            this.write_waker = None;
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
+        }
 
         // Attempt immediate non-blocking drain
-        let _ = this.poll_drain_write_buf(cx)?;
+        if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx) {
+            this.write_waker = None;
+            return Poll::Ready(Err(e));
+        }
+        this.write_waker = None;
         Poll::Ready(Ok(take))
     }
 
@@ -435,9 +478,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
             this.write_wire_buf.extend_from_slice(&resp_hdr);
         }
         match this.poll_drain_write_buf(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => match Pin::new(&mut this.inner).poll_flush(cx) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            },
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
         }
     }
 
@@ -447,15 +505,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
             this.write_wire_buf.extend_from_slice(&resp_hdr);
         }
         if !this.eof_queued {
-            this.writer
-                .encode_eof(&mut this.write_wire_buf)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if let Err(e) = this.writer.encode_eof(&mut this.write_wire_buf) {
+                this.write_waker = None;
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
+            }
             this.eof_queued = true;
         }
         match this.poll_drain_write_buf(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => match Pin::new(&mut this.inner).poll_shutdown(cx) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            },
+            Poll::Ready(Err(e)) => {
+                this.write_waker = None;
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
         }
     }
 }
@@ -494,15 +568,24 @@ impl<S: AsyncStream + 'static> VmessUdpDatagram<S> {
                 req.options,
             )?
         };
-        let reader_codec = VmessBodyCodec::new(
+        let reader_codec = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
             &req.body_key,
             &req.body_iv,
+            &req.body_key,
+            &req.body_iv,
             true,
         )?;
-        let writer_codec =
-            VmessBodyCodec::new(req.security, req.options, &resp_key, &resp_iv, false)?;
+        let writer_codec = VmessBodyCodec::with_auth_len_keys(
+            req.security,
+            req.options,
+            &resp_key,
+            &resp_iv,
+            &req.body_key,
+            &req.body_iv,
+            false,
+        )?;
 
         let (rh, wh) = tokio::io::split(inner);
         let mut init_write_buf = BytesMut::with_capacity(resp_hdr.len() + 2048);
@@ -526,15 +609,24 @@ impl<S: AsyncStream + 'static> VmessUdpDatagram<S> {
 
     pub fn new_client(inner: S, req: &VmessRequestHeader) -> Result<Self> {
         let (resp_key, resp_iv) = req.response_keys();
-        let writer_codec = VmessBodyCodec::new(
+        let writer_codec = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
             &req.body_key,
             &req.body_iv,
+            &req.body_key,
+            &req.body_iv,
             false,
         )?;
-        let reader_codec =
-            VmessBodyCodec::new(req.security, req.options, &resp_key, &resp_iv, true)?;
+        let reader_codec = VmessBodyCodec::with_auth_len_keys(
+            req.security,
+            req.options,
+            &resp_key,
+            &resp_iv,
+            &req.body_key,
+            &req.body_iv,
+            true,
+        )?;
         let (rh, wh) = tokio::io::split(inner);
 
         Ok(Self {
@@ -653,5 +745,70 @@ impl<S: AsyncStream + 'static> AsyncDatagram for VmessUdpDatagram<S> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::protocol::vmess::{
+        OPT_AUTHENTICATED_LENGTH, OPT_CHUNK_MASKING, OPT_CHUNK_STREAM, VMESS_VERSION,
+        VmessCommand, VmessSecurity,
+    };
+
+    #[tokio::test]
+    async fn test_vmess_stream_split_duplex64_concurrent_read_never_clobbers_write_waker() {
+        let req = VmessRequestHeader {
+            version: VMESS_VERSION,
+            body_iv: [0x11u8; 16],
+            body_key: [0x22u8; 16],
+            resp_auth_v: 0x33,
+            options: OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_AUTHENTICATED_LENGTH,
+            security: VmessSecurity::Aes128Gcm,
+            command: VmessCommand::Tcp,
+            target: TargetAddr::new("waker.vmess.test", 443),
+            is_aead: true,
+        };
+
+        let (c_raw, s_raw) = tokio::io::duplex(64);
+        let mut cli = VmessStream::new_client_from_parts(c_raw, &req).unwrap();
+        let srv = VmessStream::new_server_from_parts(s_raw, &req).unwrap();
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+
+        let large = vec![0x4Au8; 8192];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut got = [0u8; 6];
+            srv_rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"uplink");
+        });
+        tokio::task::yield_now().await;
+
+        cli.write_all(b"uplink").await.unwrap();
+        cli.flush().await.unwrap();
+        r_task.await.unwrap();
+
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), cli.read_to_end(&mut downloaded))
+            .await
+            .expect("VmessStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        assert_eq!(downloaded, expected);
     }
 }

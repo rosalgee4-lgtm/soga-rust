@@ -83,7 +83,6 @@ pub fn build_ssr_http_200_response() -> String {
          Server: nginx\r\n\
          Date: {date}\r\n\
          Content-Type: text/html; charset=utf-8\r\n\
-         Transfer-Encoding: chunked\r\n\
          Connection: keep-alive\r\n\r\n"
     )
 }
@@ -506,6 +505,14 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn test_build_ssr_http_200_response_omits_fake_chunked_header() {
+        let resp = build_ssr_http_200_response();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!resp.to_ascii_lowercase().contains("transfer-encoding"));
+        assert!(resp.ends_with("Connection: keep-alive\r\n\r\n"));
+    }
 
     #[tokio::test]
     async fn test_ssr_http_server_and_client_split_duplex64_never_clobbers_write_waker() {

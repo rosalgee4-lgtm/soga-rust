@@ -168,6 +168,7 @@ pub struct WsStream<S = BoxStream> {
     control_outbox: BytesMut,
     pending_pong: Option<Bytes>,
     write_waker: Option<Waker>,
+    control_woke_writer: bool,
     read_eof: bool,
     close_sent: bool,
 }
@@ -188,6 +189,7 @@ impl<S> WsStream<S> {
             control_outbox: BytesMut::new(),
             pending_pong: None,
             write_waker: None,
+            control_woke_writer: false,
             read_eof: false,
             close_sent: false,
         }
@@ -197,7 +199,14 @@ impl<S> WsStream<S> {
     fn set_write_waker(&mut self, waker: &Waker) {
         if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
             self.write_waker = Some(waker.clone());
+            self.control_woke_writer = false;
         }
+    }
+
+    #[inline]
+    fn clear_write_waker(&mut self) {
+        self.write_waker = None;
+        self.control_woke_writer = false;
     }
 
     #[inline]
@@ -270,6 +279,7 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
             self.control_outbox.clear();
         }
 
+        self.control_woke_writer = false;
         Poll::Ready(Ok(()))
     }
 }
@@ -300,6 +310,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
+            let mut newly_queued_control = false;
             while let Some((opcode, _fin, payload)) = try_decode_ws_frame(&mut this.read_raw)? {
                 match opcode {
                     OPCODE_BINARY | OPCODE_TEXT | OPCODE_CONTINUATION => {
@@ -312,6 +323,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                         // `pending_pong` so Ping floods under slow/blocked writes consume O(1) RAM.
                         if !this.close_sent {
                             this.pending_pong = Some(payload);
+                            newly_queued_control = true;
                         }
                     }
                     OPCODE_PONG => {}
@@ -326,6 +338,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                                 this.is_client,
                                 &mut this.control_outbox,
                             );
+                            newly_queued_control = true;
                         }
                         break;
                     }
@@ -340,8 +353,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
 
             if this.has_pending_control() {
                 if let Some(ref w) = this.write_waker {
-                    // Never clobber an active suspended writer's waker on `inner`; wake the writer to flush Pong/Close.
-                    w.wake_by_ref();
+                    // Never clobber an active suspended writer's waker on `inner`, and never
+                    // self-wake when read and write share the same single-task waker.
+                    if newly_queued_control
+                        && !this.control_woke_writer
+                        && !w.will_wake(cx.waker())
+                    {
+                        this.control_woke_writer = true;
+                        w.wake_by_ref();
+                    }
                 } else if this.write_buf.is_empty() {
                     let _ = this.poll_drain_outboxes(cx);
                     let _ = Pin::new(&mut this.inner).poll_flush(cx);
@@ -392,7 +412,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
                     return Poll::Pending;
                 }
                 Poll::Ready(Err(e)) => {
-                    this.write_waker = None;
+                    this.clear_write_waker();
                     return Poll::Ready(Err(e));
                 }
                 Poll::Ready(Ok(())) => {}
@@ -400,7 +420,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         }
 
         if buf.is_empty() {
-            this.write_waker = None;
+            this.clear_write_waker();
             return Poll::Ready(Ok(0));
         }
 
@@ -413,10 +433,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         );
 
         if let Poll::Ready(Err(e)) = this.poll_drain_outboxes(cx) {
-            this.write_waker = None;
+            this.clear_write_waker();
             return Poll::Ready(Err(e));
         }
-        this.write_waker = None;
+        this.clear_write_waker();
         Poll::Ready(Ok(chunk_len))
     }
 
@@ -428,7 +448,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
                 return Poll::Pending;
             }
             Poll::Ready(Err(e)) => {
-                this.write_waker = None;
+                this.clear_write_waker();
                 return Poll::Ready(Err(e));
             }
             Poll::Ready(Ok(())) => {}
@@ -439,7 +459,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
                 Poll::Pending
             }
             Poll::Ready(res) => {
-                this.write_waker = None;
+                this.clear_write_waker();
                 Poll::Ready(res)
             }
         }
@@ -463,7 +483,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
                 return Poll::Pending;
             }
             Poll::Ready(Err(e)) => {
-                this.write_waker = None;
+                this.clear_write_waker();
                 return Poll::Ready(Err(e));
             }
             Poll::Ready(Ok(())) => {}
@@ -474,7 +494,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
                 Poll::Pending
             }
             Poll::Ready(res) => {
-                this.write_waker = None;
+                this.clear_write_waker();
                 Poll::Ready(res)
             }
         }
@@ -775,5 +795,80 @@ mod tests {
             .unwrap();
         writer_task.await.unwrap();
         assert_eq!(downloaded, expected);
+    }
+
+    #[tokio::test]
+    async fn test_ws_single_task_blocked_duplex64_ping_never_self_wakes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Wake, Waker};
+
+        struct CountingWake(AtomicUsize);
+
+        impl Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (mut cli_raw, srv_raw) = tokio::io::duplex(64);
+        let mut srv = WsStream::new(srv_raw, false, Bytes::new());
+
+        let wake_state = Arc::new(CountingWake(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_state));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. Fill the 64-byte duplex pipe from the server side and suspend `poll_write`,
+        // registering the single-task waker as `srv.write_waker`.
+        let chunk = [0x55u8; 256];
+        assert!(matches!(
+            Pin::new(&mut srv).poll_write(&mut cx, &chunk),
+            Poll::Ready(Ok(256))
+        ));
+        assert!(matches!(
+            Pin::new(&mut srv).poll_write(&mut cx, &chunk),
+            Poll::Pending
+        ));
+        assert!(srv.write_waker.is_some());
+        assert_eq!(wake_state.0.load(Ordering::SeqCst), 0);
+
+        // 2. Client stops reading downlink and sends a WebSocket PING frame.
+        let mut ping_wire = BytesMut::new();
+        encode_ws_frame(OPCODE_PING, b"ping-probe", true, &mut ping_wire);
+        cli_raw.write_all(&ping_wire).await.unwrap();
+        cli_raw.flush().await.unwrap();
+
+        // 3. Single-task relay polls BOTH `poll_write` and `poll_read` with the SAME `cx`
+        // across repeated polls: must return `Poll::Pending` with ZERO self-wakes!
+        for _ in 0..3 {
+            let wr_poll = Pin::new(&mut srv).poll_write(&mut cx, &chunk);
+            assert!(matches!(wr_poll, Poll::Pending));
+
+            let mut rbuf_mem = [0u8; 64];
+            let mut rb = ReadBuf::new(&mut rbuf_mem);
+            let rd_poll = Pin::new(&mut srv).poll_read(&mut cx, &mut rb);
+            assert!(matches!(rd_poll, Poll::Pending));
+            assert_eq!(rb.filled().len(), 0);
+            assert_eq!(
+                wake_state.0.load(Ordering::SeqCst),
+                0,
+                "single-task poll_read after PING under full write pipe must never self-wake"
+            );
+        }
+        assert!(srv.has_pending_control());
+
+        // 4. Once client resumes draining downlink, the single-task waker IS woken by the pipe
+        // and flushes both the queued binary frame and the coalesced PONG cleanly.
+        let mut drained_raw = [0u8; 512];
+        let n = cli_raw.read(&mut drained_raw).await.unwrap();
+        assert!(n > 0);
+        assert!(
+            wake_state.0.load(Ordering::SeqCst) >= 1,
+            "underlying pipe drain must wake the suspended single-task waker"
+        );
     }
 }

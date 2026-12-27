@@ -30,6 +30,7 @@ const GLOBAL_DEVICE_LIMIT_MSG: &str = "global device limit reached";
 struct ActiveSubnetEntry {
     refcount: u32,
     verified: bool,
+    needs_sync: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -288,6 +289,7 @@ pub struct RedisIpLimiter {
     v4_prefix: AtomicU8,
     v6_prefix: AtomicU8,
     active_subnets: DashMap<(u32, String), ActiveSubnetEntry>,
+    pending_ephemeral_seeds: DashMap<(u32, String), Instant>,
     short_cache: DashMap<u32, ShortCacheEntry>,
     hkeys_flight: SingleFlight<u32, Vec<String>>,
 }
@@ -302,6 +304,7 @@ impl RedisIpLimiter {
             v4_prefix: AtomicU8::new(v4_prefix.min(32)),
             v6_prefix: AtomicU8::new(v6_prefix.min(128)),
             active_subnets: DashMap::new(),
+            pending_ephemeral_seeds: DashMap::new(),
             short_cache: DashMap::new(),
             hkeys_flight: SingleFlight::new(),
         }))
@@ -342,7 +345,38 @@ impl RedisIpLimiter {
         }
     }
 
-    fn decrement_subnet(self: &Arc<Self>, user_id: u32, subnet: String) {
+    pub(crate) fn seed_active_member(&self, user_id: u32, member: String, count: u32) {
+        if user_id == 0 || count == 0 || member.is_empty() {
+            return;
+        }
+        let mut slot = self
+            .active_subnets
+            .entry((user_id, member))
+            .or_insert(ActiveSubnetEntry {
+                refcount: 0,
+                verified: false,
+                needs_sync: true,
+            });
+        slot.refcount = slot.refcount.saturating_add(count);
+        if !slot.verified {
+            slot.needs_sync = true;
+        }
+    }
+
+    pub(crate) fn seed_ephemeral_member(
+        &self,
+        user_id: u32,
+        member: String,
+        expires_at: Instant,
+    ) {
+        if user_id == 0 || member.is_empty() || Instant::now() >= expires_at {
+            return;
+        }
+        self.pending_ephemeral_seeds
+            .insert((user_id, member), expires_at);
+    }
+
+    pub(crate) fn decrement_subnet(&self, user_id: u32, subnet: String) {
         let key = (user_id, subnet);
         let mut became_zero = false;
         if let Some(mut entry) = self.active_subnets.get_mut(&key) {
@@ -378,12 +412,34 @@ impl RedisIpLimiter {
         device_limit: u32,
         ssr_cid: Option<u32>,
     ) -> BoxStream {
-        if user_id == 0 || device_limit == 0 || self.is_paused() {
+        if user_id == 0 || device_limit == 0 {
             return stream;
         }
 
         let member = self.device_member_str(client_ip, ssr_cid);
         let map_key = (user_id, member.clone());
+
+        if self.is_paused() {
+            let mut slot = self
+                .active_subnets
+                .entry(map_key)
+                .or_insert(ActiveSubnetEntry {
+                    refcount: 0,
+                    verified: false,
+                    needs_sync: true,
+                });
+            slot.refcount = slot.refcount.saturating_add(1);
+            if !slot.verified {
+                slot.needs_sync = true;
+            }
+            let lim = Arc::clone(self);
+            return RedisIpStream::new(
+                stream,
+                None,
+                Some(Box::new(move || lim.decrement_subnet(user_id, member))),
+            )
+            .into_boxed();
+        }
 
         // Fast path 1: already locally active and verified -> O(1) refcount increment, zero Redis I/O!
         {
@@ -393,6 +449,7 @@ impl RedisIpLimiter {
                 .or_insert(ActiveSubnetEntry {
                     refcount: 0,
                     verified: false,
+                    needs_sync: false,
                 });
             slot.refcount = slot.refcount.saturating_add(1);
             if slot.verified {
@@ -414,11 +471,17 @@ impl RedisIpLimiter {
         {
             if let Some(mut slot) = self.active_subnets.get_mut(&map_key) {
                 slot.verified = true;
+                slot.needs_sync = false;
             }
             let lim_reg = Arc::clone(self);
             let sub_reg = member.clone();
             tokio::spawn(async move {
-                let _ = lim_reg.register_single_subnet(user_id, &sub_reg).await;
+                if lim_reg.register_single_subnet(user_id, &sub_reg).await.is_err()
+                    && let Some(mut s) = lim_reg.active_subnets.get_mut(&(user_id, sub_reg))
+                    && s.refcount > 0
+                {
+                    s.needs_sync = true;
+                }
             });
 
             let lim_drop = Arc::clone(self);
@@ -475,12 +538,34 @@ impl RedisIpLimiter {
         device_limit: u32,
         ssr_cid: Option<u32>,
     ) -> BoxDatagram {
-        if user_id == 0 || device_limit == 0 || self.is_paused() {
+        if user_id == 0 || device_limit == 0 {
             return datagram;
         }
 
         let member = self.device_member_str(client_ip, ssr_cid);
         let map_key = (user_id, member.clone());
+
+        if self.is_paused() {
+            let mut slot = self
+                .active_subnets
+                .entry(map_key)
+                .or_insert(ActiveSubnetEntry {
+                    refcount: 0,
+                    verified: false,
+                    needs_sync: true,
+                });
+            slot.refcount = slot.refcount.saturating_add(1);
+            if !slot.verified {
+                slot.needs_sync = true;
+            }
+            let lim = Arc::clone(self);
+            return RedisIpDatagram::new(
+                datagram,
+                None,
+                Some(Box::new(move || lim.decrement_subnet(user_id, member))),
+            )
+            .into_boxed();
+        }
 
         // Fast path 1: already locally active and verified -> O(1) refcount increment, zero Redis I/O!
         {
@@ -490,6 +575,7 @@ impl RedisIpLimiter {
                 .or_insert(ActiveSubnetEntry {
                     refcount: 0,
                     verified: false,
+                    needs_sync: false,
                 });
             slot.refcount = slot.refcount.saturating_add(1);
             if slot.verified {
@@ -511,11 +597,17 @@ impl RedisIpLimiter {
         {
             if let Some(mut slot) = self.active_subnets.get_mut(&map_key) {
                 slot.verified = true;
+                slot.needs_sync = false;
             }
             let lim_reg = Arc::clone(self);
             let sub_reg = member.clone();
             tokio::spawn(async move {
-                let _ = lim_reg.register_single_subnet(user_id, &sub_reg).await;
+                if lim_reg.register_single_subnet(user_id, &sub_reg).await.is_err()
+                    && let Some(mut s) = lim_reg.active_subnets.get_mut(&(user_id, sub_reg))
+                    && s.refcount > 0
+                {
+                    s.needs_sync = true;
+                }
             });
 
             let lim_drop = Arc::clone(self);
@@ -597,10 +689,17 @@ impl RedisIpLimiter {
                 .query_async::<redis::Value>(&mut conn),
         )
         .await;
-        if res.is_err() || matches!(res, Ok(Err(_))) {
-            self.redis.invalidate_connection().await;
+        match res {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => {
+                self.redis.invalidate_connection().await;
+                Err(anyhow::Error::new(e))
+            }
+            Err(_) => {
+                self.redis.invalidate_connection().await;
+                anyhow::bail!("redis timeout")
+            }
         }
-        Ok(())
     }
 
     async fn verify_and_register_background(
@@ -611,6 +710,12 @@ impl RedisIpLimiter {
         cutoff_tx: CutoffTrigger,
     ) {
         if self.is_paused() {
+            if let Some(mut slot) = self.active_subnets.get_mut(&(user_id, subnet))
+                && slot.refcount > 0
+                && !slot.verified
+            {
+                slot.needs_sync = true;
+            }
             return;
         }
 
@@ -632,14 +737,31 @@ impl RedisIpLimiter {
             Err(err) => {
                 // suffix at (xref)
                 debug!("user {user_id} get redis alive ip failed: {err}");
+                if let Some(mut slot) = self.active_subnets.get_mut(&(user_id, subnet))
+                    && slot.refcount > 0
+                    && !slot.verified
+                {
+                    slot.needs_sync = true;
+                }
                 return;
             }
         };
 
+        let now = Instant::now();
         let mut distinct: HashSet<String> = remote_fields.into_iter().collect();
         for item in self.active_subnets.iter() {
             let (uid, ref sub) = *item.key();
-            if uid == user_id && item.value().verified && item.value().refcount > 0 {
+            if uid == user_id
+                && (item.value().verified || item.value().needs_sync)
+                && item.value().refcount > 0
+            {
+                distinct.insert(sub.clone());
+            }
+        }
+        self.pending_ephemeral_seeds.retain(|_, &mut exp| now < exp);
+        for item in self.pending_ephemeral_seeds.iter() {
+            let (uid, ref sub) = *item.key();
+            if uid == user_id && now < *item.value() {
                 distinct.insert(sub.clone());
             }
         }
@@ -669,29 +791,53 @@ impl RedisIpLimiter {
             && slot.refcount > 0
         {
             slot.verified = true;
+            slot.needs_sync = false;
             still_active = true;
         }
 
         if still_active
             && let Err(err) = self.register_single_subnet(user_id, &subnet).await
         {
+            if let Some(mut slot) = self.active_subnets.get_mut(&key)
+                && slot.refcount > 0
+            {
+                slot.needs_sync = true;
+            }
             // suffix at (xref)
             warn!("user {user_id} register redis alive ip failed: {err}");
         }
     }
 
     /// Executes one batch `redis::pipe()` heartbeat issuing multi-field `HSETEX soga_conn_{uid} EX {expiry} FIELDS {k}...`
-    /// for all active verified subnets. Never sends `HDEL`; expired fields age out via TTL.
+    /// for all active verified/pending-sync subnets (plus any unexpired hot-reload ephemeral seeds).
+    /// Never sends `HDEL`; expired fields age out via TTL.
     pub async fn run_heartbeat_batch_once(&self) -> Result<()> {
         if self.is_paused() {
             return Ok(());
         }
 
-        let mut active_by_user: HashMap<u32, Vec<String>> = HashMap::new();
+        let now = Instant::now();
+        self.pending_ephemeral_seeds.retain(|_, &mut exp| now < exp);
+
+        let mut active_by_user: HashMap<u32, HashSet<String>> = HashMap::new();
+        let mut synced_active_keys: Vec<(u32, String)> = Vec::new();
         for item in self.active_subnets.iter() {
             let (uid, ref sub) = *item.key();
-            if item.value().refcount > 0 && item.value().verified {
-                active_by_user.entry(uid).or_default().push(sub.clone());
+            let val = item.value();
+            if val.refcount > 0 && (val.verified || val.needs_sync) {
+                active_by_user.entry(uid).or_default().insert(sub.clone());
+                if val.needs_sync {
+                    synced_active_keys.push((uid, sub.clone()));
+                }
+            }
+        }
+
+        let mut synced_ephemeral_keys: Vec<(u32, String)> = Vec::new();
+        for item in self.pending_ephemeral_seeds.iter() {
+            let (uid, ref sub) = *item.key();
+            if now < *item.value() {
+                active_by_user.entry(uid).or_default().insert(sub.clone());
+                synced_ephemeral_keys.push((uid, sub.clone()));
             }
         }
 
@@ -732,7 +878,20 @@ impl RedisIpLimiter {
         .await;
 
         match res {
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(_)) => {
+                for key in synced_active_keys {
+                    if let Some(mut slot) = self.active_subnets.get_mut(&key)
+                        && slot.refcount > 0
+                    {
+                        slot.verified = true;
+                        slot.needs_sync = false;
+                    }
+                }
+                for key in synced_ephemeral_keys {
+                    self.pending_ephemeral_seeds.remove(&key);
+                }
+                Ok(())
+            }
             Ok(Err(e)) => {
                 self.redis.invalidate_connection().await;
                 // suffix at (xref)
@@ -757,14 +916,19 @@ impl RedisIpLimiter {
         let lim_ping = Arc::clone(self);
         let cancel_ping = cancel.clone();
         handles.push(tokio::spawn(async move {
-            let _ = lim_ping.redis.probe_hsetex("ip", PROBE_KEY_IP).await;
+            if lim_ping.redis.probe_hsetex("ip", PROBE_KEY_IP).await.is_ok() {
+                let _ = lim_ping.run_heartbeat_batch_once().await;
+            }
             let mut ticker = tokio::time::interval(REDIS_PING_INTERVAL);
             ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = cancel_ping.cancelled() => break,
                     _ = ticker.tick() => {
-                        let _ = lim_ping.redis.health_check_ping("ip", PROBE_KEY_IP).await;
+                        let was_paused = lim_ping.is_paused();
+                        if lim_ping.redis.health_check_ping("ip", PROBE_KEY_IP).await && was_paused {
+                            let _ = lim_ping.run_heartbeat_batch_once().await;
+                        }
                     }
                 }
             }
@@ -898,6 +1062,7 @@ mod tests {
             ActiveSubnetEntry {
                 refcount: 1,
                 verified: true,
+                needs_sync: false,
             },
         );
         lim.run_heartbeat_batch_once().await.unwrap();
@@ -1059,6 +1224,99 @@ mod tests {
         assert_eq!(send_err.kind(), io::ErrorKind::PermissionDenied);
 
         drop((d1, d2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_redis_ip_tracks_paused_outage_conns_and_backfills_hsetex_on_recovery() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (hsetex_tx, hsetex_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (rh, mut wh) = sock.into_split();
+            let mut reader = BufReader::new(rh);
+            let mut line = String::new();
+            let mut tx_opt = Some(hsetex_tx);
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let Some(argc_str) = line.trim().strip_prefix('*') else {
+                    line.clear();
+                    continue;
+                };
+                let argc: usize = argc_str.parse().unwrap();
+                let mut cmd = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    let blen: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
+                    let mut raw = vec![0u8; blen + 2];
+                    reader.read_exact(&mut raw).await.unwrap();
+                    cmd.push(String::from_utf8_lossy(&raw[..blen]).into_owned());
+                }
+                line.clear();
+                match cmd[0].to_ascii_uppercase().as_str() {
+                    "CLIENT" | "SELECT" => wh.write_all(b"+OK\r\n").await.unwrap(),
+                    "PING" => wh.write_all(b"+PONG\r\n").await.unwrap(),
+                    "HSETEX" => {
+                        if cmd[1] == "soga_conn_77"
+                            && let Some(tx) = tx_opt.take()
+                        {
+                            let _ = tx.send(cmd.clone());
+                        }
+                        wh.write_all(b":1\r\n").await.unwrap();
+                    }
+                    _ => wh.write_all(b"+OK\r\n").await.unwrap(),
+                }
+            }
+        });
+
+        let conf = RedisIpLimitConf {
+            enable: true,
+            addr: addr.to_string(),
+            password: String::new(),
+            db: 0,
+            tls: false,
+            expiry: 60,
+        };
+        let lim = RedisIpLimiter::new(&conf, 24, 64).unwrap();
+        lim.redis.set_paused(true);
+
+        // Open two streams while Redis is paused (`203.0.113.10` stays alive; `198.51.100.20` closes before recovery)
+        let (c1, _s1) = tokio::io::duplex(1024);
+        let (c2, _s2) = tokio::io::duplex(1024);
+        let alive_stream =
+            lim.wrap_stream(Box::new(c1), 77, "203.0.113.10".parse().unwrap(), 2);
+        let closed_stream =
+            lim.wrap_stream(Box::new(c2), 77, "198.51.100.20".parse().unwrap(), 2);
+        drop(closed_stream);
+
+        assert!(
+            lim.active_subnets
+                .get(&(77, "203.0.113.0".to_owned()))
+                .is_some_and(|e| e.refcount == 1 && e.needs_sync)
+        );
+        assert!(!lim.active_subnets.contains_key(&(77, "198.51.100.0".to_owned())));
+
+        // Recover Redis and execute heartbeat -> `203.0.113.0` is backfilled via HSETEX!
+        assert!(lim.redis.health_check_ping("ip", PROBE_KEY_IP).await);
+        lim.run_heartbeat_batch_once().await.unwrap();
+
+        let cmd = hsetex_rx.await.unwrap();
+        assert_eq!(cmd[1], "soga_conn_77");
+        assert_eq!(cmd[5], "1");
+        assert_eq!(cmd[6], "203.0.113.0");
+        assert!(
+            lim.active_subnets
+                .get(&(77, "203.0.113.0".to_owned()))
+                .is_some_and(|e| e.verified && !e.needs_sync)
+        );
+
+        drop(alive_stream);
+        assert!(lim.active_subnets.is_empty());
         server.abort();
     }
 }

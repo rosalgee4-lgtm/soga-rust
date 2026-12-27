@@ -11,7 +11,10 @@ use url::Url;
 use crate::v2raysocks::user::{
     V2raysocksOnlineItem, V2raysocksStatusPayload, V2raysocksTrafficItem, parse_full_pull,
 };
-use crate::{NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, validate_webapi_base};
+use crate::{
+    NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, join_panel_endpoint,
+    validate_webapi_base,
+};
 
 /// WHMCS V2RaySocks addon WebAPI client supporting **4/9** protocols (`vmess`, `vless`, `trojan`, `ss`).
 #[derive(Clone, Debug)]
@@ -53,9 +56,10 @@ impl V2raysocksPanel {
 
     pub fn build_url(&self, node_id: u32, server_type: ServerType, action: &str) -> Result<Url> {
         let node_type = Self::node_type_param(server_type)?;
-        let mut url = self
-            .base_url
-            .join("modules/addons/v2raysocks_nodes/web_api.php/")?;
+        let mut url = join_panel_endpoint(
+            &self.base_url,
+            "modules/addons/v2raysocks_nodes/web_api.php/",
+        )?;
         url.query_pairs_mut()
             .append_pair("token", &self.webapi_key)
             .append_pair("node_id", &node_id.to_string())

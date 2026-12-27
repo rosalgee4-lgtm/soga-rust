@@ -51,8 +51,8 @@ impl AuthChainCodec {
         chain_f_interval_secs: u64,
     ) -> Result<Self> {
         let shaper = ChainPaddingShaper::new(variant, node_key, overhead, chain_f_interval_secs);
-        // Standard SSR `auth_chain_a`..`f`: both uplink and downlink RC4 stream ciphers are
-        // derived from `Base64(user_key) + Base64(last_client_hash)` (`second_mac`), while
+        // SSR `auth_chain_a`..`f`: both uplink and downlink RC4 stream ciphers are
+        // derived from `Base64(user_key) + Base64(first_mac)` (`last_client_hash`), while
         // per-chunk length masking and padding PRNGs chain from `read_init_hash` / `write_init_hash`.
         let client_init_hash = if is_server {
             &read_init_hash
@@ -322,15 +322,15 @@ pub fn encode_chain_client_handshake(
     let second_mac = SsrMacKind::Md5.compute_16(user_key, &[&out[12..32]]);
     out.extend_from_slice(&second_mac[0..4]);
 
-    // Client reads server hash chain seeded with `first_mac`, writes client hash chain seeded
-    // with `second_mac`; both RC4 directions derive from `second_mac` (`last_client_hash`).
+    // Client reads server hash chain seeded with `second_mac` (`last_server_hash`), writes client
+    // hash chain seeded with `first_mac` (`last_client_hash`); both RC4 directions derive from `first_mac`.
     let mut codec = AuthChainCodec::new(
         false,
         variant,
         node_key,
         user_key,
-        first_mac,
         second_mac,
+        first_mac,
         overhead,
         tcp_mss,
         chain_f_interval_secs,
@@ -444,15 +444,15 @@ pub fn try_decode_chain_server_handshake_with_fallback(
         bail!("invalid ssr auth overhead");
     }
 
-    // Server reads client hash chain seeded with `second_mac`, writes server hash chain seeded
-    // with `first_mac`; both RC4 directions derive from `second_mac` (`last_client_hash`).
+    // Server reads client hash chain seeded with `first_mac` (`last_client_hash`), writes server
+    // hash chain seeded with `second_mac` (`last_server_hash`); both RC4 directions derive from `first_mac`.
     let codec = AuthChainCodec::new(
         true,
         variant,
         node_key,
         user_key,
-        second_mac,
         first_mac,
+        second_mac,
         auth_data.pack_or_overhead,
         tcp_mss,
         chain_f_interval_secs,

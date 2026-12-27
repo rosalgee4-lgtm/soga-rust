@@ -10,7 +10,10 @@ use soga_config::{Conf, ServerType};
 use url::Url;
 
 use crate::xboard::user::{XboardStatusPayload, XboardUsagePair, parse_config_and_users};
-use crate::{NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, validate_webapi_base};
+use crate::{
+    NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, join_panel_endpoint,
+    validate_webapi_base,
+};
 
 /// Xboard UniProxy WebAPI client supporting **8/9** protocols (all except `ssr`).
 #[derive(Clone, Debug)]
@@ -53,11 +56,17 @@ impl XboardPanel {
         }
     }
 
-    fn build_url(&self, node_id: u32, server_type: ServerType, action: &str) -> Result<Url> {
+    pub(crate) fn build_url(
+        &self,
+        node_id: u32,
+        server_type: ServerType,
+        action: &str,
+    ) -> Result<Url> {
         let node_type = Self::node_type_param(server_type)?;
-        let mut url = self
-            .base_url
-            .join(&format!("api/v1/server/UniProxy/{action}"))?;
+        let mut url = join_panel_endpoint(
+            &self.base_url,
+            &format!("api/v1/server/UniProxy/{action}"),
+        )?;
         url.query_pairs_mut()
             .append_pair("token", &self.webapi_key)
             .append_pair("node_id", &node_id.to_string())

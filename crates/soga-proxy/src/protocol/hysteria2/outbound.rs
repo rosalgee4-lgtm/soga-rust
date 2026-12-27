@@ -233,6 +233,8 @@ impl Hysteria2Outbound {
         transport.datagram_send_buffer_size(2 * 1024 * 1024);
         if let Some(rate) = brutal_rate {
             transport.congestion_controller_factory(Arc::new(BrutalConfig::new(rate)));
+        } else {
+            transport.congestion_controller_factory(BrutalConfig::bbr_fallback_factory());
         }
         client_cfg.transport_config(Arc::new(transport));
 
@@ -379,6 +381,12 @@ impl Hysteria2Outbound {
                 Err(err)
             }
         }
+    }
+
+    /// Probes upstream Hysteria2 node availability by establishing or reusing a QUIC session
+    /// authenticated via HTTP/3 `/auth` (status `233`), without requiring `Hysteria-UDP: true`.
+    pub async fn probe_auth_handshake(&self, _meta: &ConnectionMeta) -> Result<()> {
+        self.get_or_connect_session().await.map(|_| ())
     }
 
     #[cfg(test)]
@@ -646,41 +654,42 @@ mod tests {
     #[test]
     fn test_hysteria2_brutal_congestion_controller_window_loss_and_fallback() {
         use std::time::Instant;
-        use quinn::congestion::{Controller, ControllerFactory};
+        use quinn::congestion::{BbrConfig, Controller, ControllerFactory};
         use crate::protocol::hysteria2::brutal::{
             BrutalConfig, BrutalController, MAX_BRUTAL_WINDOW, negotiate_inbound_brutal_bps,
             negotiate_outbound_brutal_bps,
         };
 
-        // 1. Rate negotiation matrix (#38: either side == 0 disables Brutal -> returns 0)
+        // 1. Rate negotiation matrix (peer CC-RX = 0 means peer RX unlimited, not disabled!)
         assert_eq!(negotiate_inbound_brutal_bps(25_000_000, 10_000_000, false), 10_000_000);
         assert_eq!(negotiate_inbound_brutal_bps(10_000_000, 25_000_000, false), 10_000_000);
-        assert_eq!(negotiate_inbound_brutal_bps(0, 15_000_000, false), 0);
+        assert_eq!(negotiate_inbound_brutal_bps(0, 15_000_000, false), 15_000_000);
         assert_eq!(negotiate_inbound_brutal_bps(25_000_000, 0, false), 0);
         assert_eq!(negotiate_inbound_brutal_bps(25_000_000, 10_000_000, true), 0);
 
         assert_eq!(negotiate_outbound_brutal_bps(20_000_000, Some(12_000_000)), 12_000_000);
-        assert_eq!(negotiate_outbound_brutal_bps(12_000_000, Some(0)), 0);
+        assert_eq!(negotiate_outbound_brutal_bps(12_000_000, Some(0)), 12_000_000);
+        assert_eq!(negotiate_outbound_brutal_bps(0, Some(0)), 0);
         assert_eq!(negotiate_outbound_brutal_bps(0, Some(12_000_000)), 0);
         assert_eq!(negotiate_outbound_brutal_bps(20_000_000, None), 0);
 
-        // 2. Dynamic `AtomicU64` transition from fallback (`bps == 0`) to Brutal (`bps > 0`)
+        // 2. Dynamic `AtomicU64` transition from embedded BBR (`bps == 0`) to Brutal (`bps > 0`)
         let rate = Arc::new(AtomicU64::new(0));
         let factory = Arc::new(BrutalConfig::new(Arc::clone(&rate)));
         let t0 = Instant::now();
         let mut ctrl = factory.build(t0, 1200);
+        let ref_bbr = Arc::new(BbrConfig::default()).build(t0, 1200);
 
-        let init_fallback_win = ctrl.window();
-        assert_eq!(init_fallback_win, 12_000);
+        assert_eq!(ctrl.initial_window(), ref_bbr.initial_window());
+        assert_eq!(ctrl.window(), ref_bbr.window());
 
-        // Simulate QUIC packet send + ACK at 40ms RTT while `bps == 0`: slow-start grows window
+        // Simulate QUIC packet send + ACK at 40ms RTT while `bps == 0`
         ctrl.on_sent(t0, 4800, 1);
         let t_ack1 = t0 + Duration::from_millis(40);
         ctrl.on_end_acks(t_ack1, 0, false, Some(1));
-        assert_eq!(ctrl.window(), init_fallback_win + 4800);
 
         // Activate Brutal via `/auth` shared `AtomicU64`: `bps = 10_000_000` B/s, `rtt = 40ms`
-        // (#39) Expected base BDP window = `10_000_000 * 0.040 = 400_000` bytes!
+        // Expected base BDP window = `10_000_000 * 0.040 = 400_000` bytes!
         rate.store(10_000_000, Ordering::Release);
         assert_eq!(ctrl.window(), 400_000);
 
@@ -1055,5 +1064,85 @@ mod tests {
             "queued concurrent waiters must fast-fail instead of serializing N timeouts (elapsed={elapsed:?})"
         );
         drop(blackhole);
+    }
+
+    #[tokio::test]
+    async fn test_hysteria2_probe_auth_handshake_tcp_only_and_unlimited_cc_rx() {
+        let _ = ring_crypto_provider().install_default();
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+
+        let mut server_tls =
+            rustls::ServerConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+        let users = vec![ProxyUser {
+            id: 321,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("hy2-tcp-only-pw".to_string()),
+        }];
+
+        // TCP-only Hysteria2 server (`udp_enabled = false`) with unthrottled `server_rx_bps = 0` & `server_tx_bps = 0`
+        let mut in_cfg = Hysteria2InboundConfig::new(Arc::new(server_tls));
+        in_cfg.udp_enabled = false;
+        in_cfg.server_rx_bps = 0;
+        in_cfg.server_tx_bps = 0;
+        in_cfg.ignore_client_bandwidth = false;
+        let inbound = Hysteria2Inbound::new(in_cfg, &users);
+
+        let (bound_addr, _outcomes_rx, mut guard) = inbound
+            .start_listener("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+
+        let cmeta = ConnectionMeta::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53950),
+            "tcp",
+        );
+
+        // 1. Wrong password fails `probe_auth_handshake`
+        let mut bad_cfg =
+            Hysteria2OutboundConfig::new(TargetAddr::from(bound_addr), "321:bad-password");
+        bad_cfg.sni = Some("localhost".to_string());
+        bad_cfg.allow_insecure = true;
+        let bad_outbound = Hysteria2Outbound::new(bad_cfg).unwrap();
+        assert!(bad_outbound.probe_auth_handshake(&cmeta).await.is_err());
+
+        // 2. Valid TCP-only node passes `probe_auth_handshake` even though `connect_datagram` fails (`udp_enabled == false`),
+        //    and server `Hysteria-CC-RX: 0` negotiates full `client_tx_bps = 18_000_000` Brutal rate!
+        let mut ok_cfg =
+            Hysteria2OutboundConfig::new(TargetAddr::from(bound_addr), "321:hy2-tcp-only-pw")
+                .with_client_tx_bps(18_000_000);
+        ok_cfg.client_rx_bps = 24_000_000;
+        ok_cfg.sni = Some("localhost".to_string());
+        ok_cfg.allow_insecure = true;
+        let ok_outbound = Hysteria2Outbound::new(ok_cfg).unwrap();
+
+        ok_outbound
+            .probe_auth_handshake(&cmeta)
+            .await
+            .expect("probe_auth_handshake must succeed on TCP-only Hysteria2 nodes");
+        assert!(
+            ok_outbound.connect_datagram(&cmeta).await.is_err(),
+            "connect_datagram must still reject UDP when server advertised Hysteria-UDP: false"
+        );
+        assert_eq!(
+            ok_outbound.active_negotiated_brutal_bps().await,
+            Some(18_000_000),
+            "server CC-RX: 0 (unlimited) must negotiate client_tx_bps instead of disabling Brutal"
+        );
+
+        drop(bad_outbound);
+        drop(ok_outbound);
+        guard.shutdown().await;
     }
 }

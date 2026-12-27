@@ -64,9 +64,14 @@
 
 `routes.toml` 定义出站组与路由规则，支持按域名、IP、端口、协议、嗅探结果与节点标签匹配。出站类型覆盖直连、阻断与多种代理协议，并支持按权重/哈希/延迟等模式在多个出站之间均衡。
 
+当 `enable = true` 且定义了非空 `[[routes]]` 规则列表时，按 `soga v3.1.0` 路由语义，**未命中任何规则的流量会直接报 `no route matches` 并关闭连接，不会隐式回退 `direct`**。若需默认直连兜底，可在顶层配置 `default_out = "direct"`，或在 `[[routes]]` 末尾添加 `rules = ["*"]` + `out = "direct"`。
+
 示例：
 
 ```toml
+enable = true
+default_out = "direct"
+
 [[outs]]
 name = "proxy"
 type = "vless"
@@ -83,6 +88,10 @@ out = "proxy"
 
 [[routes]]
 rules = ["geoip:private"]
+out = "direct"
+
+[[routes]]
+rules = ["*"]
 out = "direct"
 ```
 

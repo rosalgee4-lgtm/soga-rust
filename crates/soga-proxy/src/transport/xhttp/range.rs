@@ -1,3 +1,6 @@
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use rand::Rng;
 
@@ -23,6 +26,157 @@ pub const DEFAULT_SC_STREAM_UP_SERVER_SECS: RangeParam = RangeParam {
     min: 20,
     max: 80,
 };
+
+/// Default per-request raw chunk size when `uplink_data_placement` is `"header"` (`4 KiB`).
+pub const DEFAULT_HEADER_UPLINK_CHUNK_SIZE: i64 = 4096;
+
+/// Default per-request raw chunk size when `uplink_data_placement` is `"cookie"` (`2 KiB`).
+pub const DEFAULT_COOKIE_UPLINK_CHUNK_SIZE: i64 = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UplinkDataPlacement {
+    Body,
+    Header,
+    Cookie,
+}
+
+impl UplinkDataPlacement {
+    pub fn from_extra(extra: &XhttpExtra) -> Self {
+        match extra.uplink_data_placement.trim().to_ascii_lowercase().as_str() {
+            "header" => Self::Header,
+            "cookie" => Self::Cookie,
+            _ => Self::Body,
+        }
+    }
+}
+
+/// Encodes a raw uplink data slice as unpadded Base64URL for HTTP Header or Cookie transport.
+#[inline]
+pub fn encode_xhttp_uplink_chunk(raw: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+/// Decodes an unpadded/padded Base64URL or standard Base64 uplink chunk from a Header or Cookie.
+pub fn decode_xhttp_uplink_chunk(encoded: &str) -> std::result::Result<Vec<u8>, &'static str> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| STANDARD.decode(trimmed))
+        .map_err(|_| "invalid base64 in XHTTP uplink header/cookie")
+}
+
+/// Encodes `payload` into `headers` according to `extra.uplink_data_placement` (`"header"` or `"cookie"`),
+/// returning `true` when header/cookie placement is active (so the HTTP body remains empty).
+pub fn apply_xhttp_uplink_data_to_headers(
+    payload: &[u8],
+    extra: &XhttpExtra,
+    headers: &mut HeaderMap,
+) -> bool {
+    match UplinkDataPlacement::from_extra(extra) {
+        UplinkDataPlacement::Body => false,
+        UplinkDataPlacement::Header => {
+            if !payload.is_empty() {
+                let b64 = encode_xhttp_uplink_chunk(payload);
+                let key = extra.uplink_data_key.trim();
+                let hname = HeaderName::from_bytes(if key.is_empty() {
+                    b"x-data"
+                } else {
+                    key.as_bytes()
+                })
+                .unwrap_or_else(|_| HeaderName::from_static("x-data"));
+                if let Ok(hv) = HeaderValue::from_str(&b64) {
+                    headers.append(hname, hv);
+                }
+            }
+            true
+        }
+        UplinkDataPlacement::Cookie => {
+            if !payload.is_empty() {
+                let b64 = encode_xhttp_uplink_chunk(payload);
+                let raw_key = extra.uplink_data_key.trim();
+                let key = if raw_key.is_empty() { "x_data" } else { raw_key };
+                let merged = match headers
+                    .get(http::header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(existing) => format!("{existing}; {key}={b64}"),
+                    None => format!("{key}={b64}"),
+                };
+                if let Ok(hv) = HeaderValue::from_str(&merged) {
+                    headers.insert(http::header::COOKIE, hv);
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Extracts and Base64-decodes uplink bytes from request Headers or `Cookie` when
+/// `extra.uplink_data_placement` is `"header"` or `"cookie"`.
+/// Returns `Ok(None)` when standard HTTP body uplink placement is used.
+pub fn extract_xhttp_uplink_data(
+    headers: &HeaderMap,
+    extra: &XhttpExtra,
+) -> std::result::Result<Option<Bytes>, &'static str> {
+    match UplinkDataPlacement::from_extra(extra) {
+        UplinkDataPlacement::Body => Ok(None),
+        UplinkDataPlacement::Header => {
+            let key = extra.uplink_data_key.trim();
+            let mut decoded = Vec::new();
+            for (hname, hval) in headers.iter() {
+                let name = hname.as_str();
+                let matched = if key.is_empty() {
+                    name.eq_ignore_ascii_case("x-data") || name.eq_ignore_ascii_case("x_data")
+                } else {
+                    name.eq_ignore_ascii_case(key)
+                };
+                if !matched {
+                    continue;
+                }
+                let val_str = hval
+                    .to_str()
+                    .map_err(|_| "non-ASCII XHTTP uplink data header")?;
+                for token in val_str.split(',') {
+                    let t = token.trim();
+                    if !t.is_empty() {
+                        decoded.extend_from_slice(&decode_xhttp_uplink_chunk(t)?);
+                    }
+                }
+            }
+            Ok(Some(Bytes::from(decoded)))
+        }
+        UplinkDataPlacement::Cookie => {
+            let key = extra.uplink_data_key.trim();
+            let mut decoded = Vec::new();
+            for hval in headers.get_all(http::header::COOKIE) {
+                let val_str = hval
+                    .to_str()
+                    .map_err(|_| "non-ASCII XHTTP Cookie header")?;
+                for pair in val_str.split(';') {
+                    if let Some((ck, cv)) = pair.trim().split_once('=') {
+                        let ck = ck.trim();
+                        let cv = cv.trim();
+                        let matched = if key.is_empty() {
+                            ck.eq_ignore_ascii_case("x_data") || ck.eq_ignore_ascii_case("x-data")
+                        } else {
+                            ck.eq_ignore_ascii_case(key)
+                        };
+                        if matched && !cv.is_empty() {
+                            decoded.extend_from_slice(&decode_xhttp_uplink_chunk(cv)?);
+                        }
+                    }
+                }
+            }
+            Ok(Some(Bytes::from(decoded)))
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataPlacement {
@@ -167,17 +321,30 @@ pub fn extract_xhttp_request_meta(
         extra.x_padding_header.as_str()
     };
 
-    // 1. Check URL Path segments: `/<base_path>/<session_id>[/<seq>]` with strict `/` boundary
+    let sess_place =
+        MetadataPlacement::from_config_str(&extra.session_placement, MetadataPlacement::Path);
+    let seq_place =
+        MetadataPlacement::from_config_str(&extra.seq_placement, MetadataPlacement::Path);
+
+    // 1. Check URL Path segments according to configured `session_placement` & `seq_placement`
     let rel = match_xhttp_base_path(base_path, path).unwrap_or("");
     if !rel.is_empty() {
         let mut segs = rel.split('/').filter(|s| !s.is_empty());
-        if let Some(first) = segs.next() {
-            out.session_id = Some(first.to_string());
-            if let Some(second) = segs.next()
-                && let Ok(parsed_seq) = second.parse::<u64>()
-            {
-                out.seq = Some(parsed_seq);
+        if sess_place == MetadataPlacement::Path {
+            if let Some(first) = segs.next() {
+                out.session_id = Some(first.to_string());
+                if seq_place == MetadataPlacement::Path
+                    && let Some(second) = segs.next()
+                    && let Ok(parsed_seq) = second.parse::<u64>()
+                {
+                    out.seq = Some(parsed_seq);
+                }
             }
+        } else if seq_place == MetadataPlacement::Path
+            && let Some(first) = segs.next()
+            && let Ok(parsed_seq) = first.parse::<u64>()
+        {
+            out.seq = Some(parsed_seq);
         }
     }
 

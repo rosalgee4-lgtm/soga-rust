@@ -146,14 +146,16 @@ impl InboundProtocolHandler for VlessInbound {
     ) -> BoxFuture<'a, Result<InboundOutcome>> {
         Box::pin(async move {
             let has_native_decryption = self.decryption.is_some();
+            // Always take any outer transport `VisionDirectControl` from `meta` so downstream
+            // relays never mutate it. When inner `vless_encryption` is enabled, ignore the outer
+            // TLS/REALITY controller (keeping outer TLS/REALITY encrypted end-to-end) and create
+            // an isolated `VisionDirectControl` shared exclusively between `VlessEncryptedStream`
+            // and `VisionStream`.
+            let outer_direct_ctrl = meta.vision_direct_control.take();
             let vision_direct_ctrl = if has_native_decryption {
-                Some(
-                    meta.vision_direct_control
-                        .take()
-                        .unwrap_or_else(VisionDirectControl::new),
-                )
+                Some(VisionDirectControl::new())
             } else {
-                meta.vision_direct_control.take()
+                outer_direct_ctrl
             };
             if let Some(dec) = &self.decryption {
                 stream = dec

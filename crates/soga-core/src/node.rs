@@ -15,7 +15,10 @@ use crate::audit::AuditEngine;
 use crate::cert::{CertManager, ResolvedTlsMaterial};
 use crate::dispatch::Dispatcher;
 use crate::dns::CompiledPanelDnsRoutes;
-use crate::inbound::{RunningInbound, start_node_inbound};
+use crate::inbound::{
+    RunningInbound, inbound_requires_tls_material, prevalidate_node_inbound_config,
+    start_node_inbound,
+};
 use crate::ip_cache::IpCacheManager;
 use crate::limit::NodeLimiters;
 use crate::services::Services;
@@ -397,15 +400,35 @@ impl NodeRuntime {
         } else {
             None
         };
+        let has_active_inbound = prev_active_state.is_some_and(|(has_active, _, _)| has_active);
 
         // 2. Resolve TLS certificate material if required by `(spec, panel_data.node)`.
-        //    When `existing` already has active listeners, a certificate resolution failure logs `warn!`
-        //    instead of immediately aborting user/limiter/audit/DNS hot updates!
+        //    When `existing` already has active listeners, `resolve_for_node_with_mode(..., true)`
+        //    never blocks on missing/expired certificates and retains existing TLS listeners across
+        //    user/limiter/audit/DNS hot updates!
         let mut cert_resolve_failed = None;
-        let tls_material = match services.cert.resolve_for_node(spec, &panel_data.node).await {
-            Ok(mat) => mat,
+        let tls_material = match services
+            .cert
+            .resolve_for_node_with_mode(spec, &panel_data.node, has_active_inbound)
+            .await
+        {
+            Ok(Some(mat)) => Some(mat),
+            Ok(None)
+                if has_active_inbound
+                    && prev_active_state.is_some_and(|(_, _, sha)| sha.is_some())
+                    && inbound_requires_tls_material(spec, &conf, &panel_data.node) =>
+            {
+                warn!(
+                    "{spec} certificate renewal pending in background; retaining existing TLS listeners if non-certificate topology is unchanged"
+                );
+                cert_resolve_failed = Some(anyhow::anyhow!(
+                    "{spec} certificate renewal pending in background"
+                ));
+                None
+            }
+            Ok(None) => None,
             Err(err) => {
-                if prev_active_state.is_some_and(|(has_active, _, _)| has_active) {
+                if has_active_inbound {
                     warn!(
                         "{spec} certificate resolution failed ({err:#}); retaining existing TLS listeners if non-certificate topology is unchanged"
                     );
@@ -478,8 +501,9 @@ impl NodeRuntime {
             return Err(cert_err);
         }
 
-        // 5. Rebind Path: Carry over user store, IP cache, limiters, audit engine, uncancelled `conn_cancel`,
-        //    and `Dispatcher` when replacing an existing generation so surviving multiplexed H2 / gRPC /
+        // 5. Rebind Path: Pre-validate all protocol/transport parameters in memory BEFORE tearing
+        //    down active listeners, then carry over user store, IP cache, limiters, audit engine,
+        //    uncancelled `conn_cancel`, and `Dispatcher` so surviving multiplexed H2 / gRPC /
         //    XHTTP / Tunnel connections continue opening and relaying new streams seamlessly!
         let (
             user_store,
@@ -490,6 +514,19 @@ impl NodeRuntime {
             retired_handlers,
             conn_cancel,
         ) = if let Some(prev) = existing {
+            if let Err(err) = prevalidate_node_inbound_config(
+                spec,
+                &conf,
+                &panel_data.node,
+                &users,
+                tls_material.as_ref(),
+            ) {
+                prev.apply_hot_policy_and_users(&conf, panel_data, &users, compiled_panel_dns);
+                if let Some(ref running) = *prev.inbound.lock().await {
+                    running.update_users(&users);
+                }
+                return Err(err);
+            }
             prev.shutdown_listeners_only().await;
             prev.apply_hot_policy_and_users(&conf, panel_data, &users, compiled_panel_dns);
 
@@ -909,22 +946,40 @@ mod tests {
             .unwrap();
         assert!(runtime1.inbound.lock().await.is_some());
 
-        // 1. Low-5: Simulate bad panel config (TlsMode::Reality with invalid empty private_key)
-        //    which triggers `prev.shutdown_listeners_only()` and then fails inside `start_node_inbound`!
+        // 1. #49: Bad in-memory panel config (TlsMode::Reality with invalid private_key)
+        //    MUST fail pre-validation BEFORE shutting down `runtime1`'s active listeners!
         let mut bad_panel = valid_panel.clone();
         bad_panel.node.tls_mode = TlsMode::Reality;
         bad_panel.node.private_key = "invalid_reality_key".to_string();
 
-        let failed =
+        let pre_rejected =
             NodeRuntime::spawn_or_reconcile(Some(&runtime1), spec, &bad_panel, &services).await;
-        assert!(failed.is_err());
+        assert!(pre_rejected.is_err());
         assert!(
-            runtime1.inbound.lock().await.is_none(),
-            "failed rebind already shut down prev listeners"
+            runtime1.inbound.lock().await.is_some(),
+            "prevalidation failure must keep existing listeners online"
         );
 
-        // 2. Revert panel config back to `valid_panel` (`next_topology == prev.topology`)!
-        //    Fast path MUST NOT return the listener-less `runtime1`; it must rebind and restore listeners!
+        // 2. Simulate genuine post-prevalidation OS bind failure (target port exclusively occupied
+        //    by a non-SO_REUSEPORT listener) which shuts down `runtime1`'s listeners and then fails `bind`,
+        //    and verify reverting back to `valid_panel` recovers listeners cleanly!
+        let occupied_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_port = occupied_listener.local_addr().unwrap().port();
+        let mut occupied_panel = valid_panel.clone();
+        occupied_panel.node.port = occupied_port;
+
+        let failed =
+            NodeRuntime::spawn_or_reconcile(Some(&runtime1), spec, &occupied_panel, &services)
+                .await;
+        assert!(failed.is_err());
+        drop(occupied_listener);
+        assert!(
+            runtime1.inbound.lock().await.is_none(),
+            "post-prevalidation OS bind failure already shut down prev listeners"
+        );
+
+        // Revert panel config back to `valid_panel` (`next_topology == prev.topology`)!
+        // Fast path MUST NOT return the listener-less `runtime1`; it must rebind and restore listeners!
         let recovered =
             NodeRuntime::spawn_or_reconcile(Some(&runtime1), spec, &valid_panel, &services)
                 .await
@@ -1621,6 +1676,641 @@ mod tests {
         assert_eq!(remaining[0].up + remaining[0].down, 30 * 1024);
 
         rt.shutdown().await;
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_issue_20_node_runtime_registers_ech_tls_and_hy2_credentials_across_hot_reload() {
+        use crate::cert::self_signed::generate_self_signed;
+        use crate::route::out::{CompiledOutbound, PortField, RawOut};
+        use crate::route::probe_outbound_once;
+        use soga_config::{CliArgs, ServerType, load_with_env};
+        use soga_proxy::transport::tls::inbound::ech::generate_ech_keypair;
+        use soga_proxy::{ConnectionMeta, OutboundConnector, PanelCredential, ProxyUser, TargetAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = target_listener.accept().await.unwrap();
+                let mut buf = [0u8; 64];
+                let n = sock.read(&mut buf).await.unwrap();
+                sock.write_all(&buf[..n]).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("soga_ech_node_{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let crt_path = dir.join("ech.crt");
+        let key_path = dir.join("ech.key");
+
+        let mat1 = generate_self_signed(&["ech-inner.example.com".to_owned()], "ec-256").unwrap();
+        tokio::fs::write(&crt_path, &mat1.cert_pem).await.unwrap();
+        tokio::fs::write(&key_path, &mat1.key_pem).await.unwrap();
+
+        let probe_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vless_port = probe_tcp.local_addr().unwrap().port();
+        drop(probe_tcp);
+
+        let probe_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hy_port = probe_udp.local_addr().unwrap().port();
+        drop(probe_udp);
+
+        let conf_str = format!(
+            "nodes=vless:210;hysteria:211\nlisten=127.0.0.1\nban_private_ip=false\nip_user_cache_save_enable=false\ncert_mode=file\ncert_file={}\nkey_file={}\n",
+            crt_path.display(),
+            key_path.display()
+        );
+        let conf = Arc::new(load_with_env(&CliArgs::default(), Some(&conf_str), &[]).unwrap());
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+
+        let (_ech_entry, ech_pem) = generate_ech_keypair(9, "ech-public.example.com");
+        let uuid_str = "b831381d-6324-4d53-ad4f-8cda48b30210";
+
+        let mut vless_node = PanelNodeConfig::new(ServerType::Vless, vless_port);
+        vless_node.tls_mode = TlsMode::Tls;
+        vless_node.host = "ech-inner.example.com".to_string();
+        vless_node.ech_key = ech_pem.clone();
+        let vless_panel = PanelData {
+            node: vless_node,
+            users: vec![ProxyUser {
+                id: 210,
+                speed_limit_bps: 0,
+                device_limit: 0,
+                tcp_limit: 0,
+                credential: PanelCredential::Uuid(uuid_str.to_string()),
+            }],
+            audit_rules: Vec::new(),
+            white_list: Vec::new(),
+            pull_interval_secs: None,
+            push_interval_secs: None,
+        };
+        let vless_spec = NodeSpec::new(210, ServerType::Vless);
+        let rt_vless1 =
+            NodeRuntime::spawn_or_reconcile(None, vless_spec, &vless_panel, &services)
+                .await
+                .unwrap();
+
+        let vless_client = CompiledOutbound::build(
+            &RawOut {
+                name: "vless-tls-ech-check".to_string(),
+                out_type: "vless".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: PortField::Single(vless_port),
+                uuid: uuid_str.to_string(),
+                tls: true,
+                sni: "ech-inner.example.com".to_string(),
+                skip_cert_verify: true,
+                ..RawOut::default()
+            },
+            0,
+            &conf,
+        )
+        .unwrap();
+
+        let meta = ConnectionMeta::new("127.0.0.1:52100".parse().unwrap(), "tcp");
+        let mut s1 = vless_client
+            .connect_stream(&TargetAddr::from(target_addr), &meta)
+            .await
+            .unwrap();
+        s1.write_all(b"ech-gen1-ok").await.unwrap();
+        s1.shutdown().await.unwrap();
+        let mut out1 = Vec::new();
+        s1.read_to_end(&mut out1).await.unwrap();
+        assert_eq!(out1, b"ech-gen1-ok");
+
+        // Rotate TLS certificate on disk and hot-reload in-place (`reload_tls_material` -> `register_ech_server_credentials`)
+        let mat2 = generate_self_signed(&["ech-inner.example.com".to_owned()], "ec-256").unwrap();
+        tokio::fs::write(&crt_path, &mat2.cert_pem).await.unwrap();
+        tokio::fs::write(&key_path, &mat2.key_pem).await.unwrap();
+        services.cert.remove_node(&vless_spec);
+
+        let rt_vless2 =
+            NodeRuntime::spawn_or_reconcile(Some(&rt_vless1), vless_spec, &vless_panel, &services)
+                .await
+                .unwrap();
+        assert!(Arc::ptr_eq(&rt_vless1, &rt_vless2));
+
+        let mut s2 = vless_client
+            .connect_stream(&TargetAddr::from(target_addr), &meta)
+            .await
+            .unwrap();
+        s2.write_all(b"ech-gen2-ok").await.unwrap();
+        s2.shutdown().await.unwrap();
+        let mut out2 = Vec::new();
+        s2.read_to_end(&mut out2).await.unwrap();
+        assert_eq!(out2, b"ech-gen2-ok");
+
+        // Hysteria2 QUIC + ECH via NodeRuntime + health probe + TCP relay
+        let mut hy_node = PanelNodeConfig::new(ServerType::Hysteria, hy_port);
+        hy_node.tls_mode = TlsMode::Tls;
+        hy_node.host = "ech-inner.example.com".to_string();
+        hy_node.ech_key = ech_pem;
+        let hy_panel = PanelData {
+            node: hy_node,
+            users: vec![ProxyUser {
+                id: 211,
+                speed_limit_bps: 0,
+                device_limit: 0,
+                tcp_limit: 0,
+                credential: PanelCredential::Password("hy2-ech-secret".to_string()),
+            }],
+            audit_rules: Vec::new(),
+            white_list: Vec::new(),
+            pull_interval_secs: None,
+            push_interval_secs: None,
+        };
+        let hy_spec = NodeSpec::new(211, ServerType::Hysteria);
+        let rt_hy = NodeRuntime::spawn_or_reconcile(None, hy_spec, &hy_panel, &services)
+            .await
+            .unwrap();
+
+        let hy_client = CompiledOutbound::build_with_dns(
+            &RawOut {
+                name: "hy2-ech-client".to_string(),
+                out_type: "hysteria2".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: PortField::Single(hy_port),
+                password: "hy2-ech-secret".to_string(),
+                sni: "ech-inner.example.com".to_string(),
+                skip_cert_verify: true,
+                ..RawOut::default()
+            },
+            1,
+            &conf,
+            Some(Arc::clone(&services.dns)),
+        )
+        .unwrap();
+        assert!(probe_outbound_once(&hy_client, &services.dns).await);
+
+        let mut s3 = hy_client
+            .connect_stream(&TargetAddr::from(target_addr), &meta)
+            .await
+            .unwrap();
+        s3.write_all(b"hy2-ech-ok").await.unwrap();
+        s3.shutdown().await.unwrap();
+        let mut out3 = Vec::new();
+        s3.read_to_end(&mut out3).await.unwrap();
+        assert_eq!(out3, b"hy2-ech-ok");
+
+        target_task.await.unwrap();
+        rt_vless2.shutdown().await;
+        rt_hy.shutdown().await;
+        services.shutdown().await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_n2_and_n21_same_port_rebind_cancels_old_native_udp_sessions_and_socks5_associations() {
+        use std::time::Duration;
+        use crate::route::out::{CompiledOutbound, PortField, RawOut};
+        use soga_config::{CliArgs, ServerType, load_with_env};
+        use soga_proxy::{ConnectionMeta, OutboundConnector, PanelCredential, ProxyUser, TargetAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+        // 1. N2: Native UDP echo target + same-port Shadowsocks listener rebind
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_addr = udp_echo.local_addr().unwrap();
+        let echo_cancel = CancellationToken::new();
+        let echo_cancel_srv = echo_cancel.clone();
+        let udp_echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let recv = tokio::select! {
+                    _ = echo_cancel_srv.cancelled() => break,
+                    r = udp_echo.recv_from(&mut buf) => r,
+                };
+                if let Ok((n, peer)) = recv {
+                    let _ = udp_echo.send_to(&buf[..n], peer).await;
+                }
+            }
+        });
+
+        let ss_port = loop {
+            let t = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p = t.local_addr().unwrap().port();
+            if let Ok(u) = UdpSocket::bind(("127.0.0.1", p)).await {
+                drop(u);
+                drop(t);
+                break p;
+            }
+        };
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=ss:212;socks:213\nlisten=127.0.0.1\nban_private_ip=false\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+
+        let ss_spec = NodeSpec::new(212, ServerType::Ss);
+        let mut ss_node = PanelNodeConfig::new(ServerType::Ss, ss_port);
+        ss_node.cipher = "aes-256-gcm".to_string();
+        let mut ss_panel = PanelData {
+            node: ss_node,
+            users: vec![ProxyUser {
+                id: 212,
+                speed_limit_bps: 0,
+                device_limit: 0,
+                tcp_limit: 0,
+                credential: PanelCredential::Password("ss-n2-pw".to_string()),
+            }],
+            audit_rules: Vec::new(),
+            white_list: Vec::new(),
+            pull_interval_secs: None,
+            push_interval_secs: None,
+        };
+
+        let rt_ss1 = NodeRuntime::spawn_or_reconcile(None, ss_spec, &ss_panel, &services)
+            .await
+            .unwrap();
+
+        let ss_out = CompiledOutbound::build(
+            &RawOut {
+                name: "ss-n2-client".to_string(),
+                out_type: "ss".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: PortField::Single(ss_port),
+                cipher: "aes-256-gcm".to_string(),
+                password: "ss-n2-pw".to_string(),
+                ..RawOut::default()
+            },
+            0,
+            &conf,
+        )
+        .unwrap();
+
+        // Spawn 4 active generation-1 server-side UDP NAT sessions holding the old ZeroIdleUdpListener
+        let mut pre_rebind_dgrams = Vec::new();
+        for i in 0..4u8 {
+            let m = ConnectionMeta::new(
+                format!("127.0.0.1:{}", 53000 + u16::from(i)).parse().unwrap(),
+                "udp",
+            );
+            let dg = ss_out.connect_datagram(&m).await.unwrap();
+            dg.send_to(&[b'G', b'1', i], &TargetAddr::from(udp_echo_addr))
+                .await
+                .unwrap();
+            let (rep, _) = tokio::time::timeout(Duration::from_secs(2), dg.recv_from())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rep.as_ref(), &[b'G', b'1', i]);
+            pre_rebind_dgrams.push(dg);
+        }
+
+        // Trigger listener rebind on the EXACT SAME `ss_port` by changing `host` in `NodeTopologyKey`!
+        ss_panel.node.host = "rebound-same-port.example.com".to_string();
+        let rt_ss2 = NodeRuntime::spawn_or_reconcile(Some(&rt_ss1), ss_spec, &ss_panel, &services)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&rt_ss1, &rt_ss2));
+        drop(rt_ss1);
+
+        // Send 24 UDP datagrams from 24 fresh client ephemeral sockets: 100% MUST succeed with zero SO_REUSEPORT loss!
+        for seq in 0..24u8 {
+            let m = ConnectionMeta::new(
+                format!("127.0.0.1:{}", 53100 + u16::from(seq)).parse().unwrap(),
+                "udp",
+            );
+            let dg = ss_out.connect_datagram(&m).await.unwrap();
+            let msg = [b'G', b'2', seq];
+            dg.send_to(&msg, &TargetAddr::from(udp_echo_addr))
+                .await
+                .unwrap();
+            let (rep, _) = tokio::time::timeout(Duration::from_millis(800), dg.recv_from())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("post-rebind UDP packet #{seq} lost to leaked generation-1 SO_REUSEPORT socket")
+                })
+                .unwrap();
+            assert_eq!(rep.as_ref(), &msg);
+        }
+        drop(pre_rebind_dgrams);
+        rt_ss2.shutdown().await;
+        echo_cancel.cancel();
+        let _ = udp_echo_task.await;
+
+        // 2. N21: SOCKS5 listener rebind immediately closes active `UDP_ASSOCIATE` TCP control connection
+        let socks_port = loop {
+            let t = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p = t.local_addr().unwrap().port();
+            if let Ok(u) = UdpSocket::bind(("127.0.0.1", p)).await {
+                drop(u);
+                drop(t);
+                break p;
+            }
+        };
+        let socks_spec = NodeSpec::new(213, ServerType::Socks);
+        let mut socks_panel = PanelData {
+            node: PanelNodeConfig::new(ServerType::Socks, socks_port),
+            users: vec![ProxyUser {
+                id: 213,
+                speed_limit_bps: 0,
+                device_limit: 0,
+                tcp_limit: 0,
+                credential: PanelCredential::UserPass {
+                    username: "u213".to_string(),
+                    password: "p213".to_string(),
+                },
+            }],
+            audit_rules: Vec::new(),
+            white_list: Vec::new(),
+            pull_interval_secs: None,
+            push_interval_secs: None,
+        };
+        let rt_socks1 =
+            NodeRuntime::spawn_or_reconcile(None, socks_spec, &socks_panel, &services)
+                .await
+                .unwrap();
+
+        let mut ctrl = TcpStream::connect(("127.0.0.1", socks_port)).await.unwrap();
+        // Greeting offering User/Pass auth (method 2)
+        ctrl.write_all(&[5, 1, 2]).await.unwrap();
+        let mut m_resp = [0u8; 2];
+        ctrl.read_exact(&mut m_resp).await.unwrap();
+        assert_eq!(m_resp, [5, 2]);
+        // RFC 1929 User/Pass subnegotiation
+        ctrl.write_all(b"\x01\x04u213\x04p213").await.unwrap();
+        let mut a_resp = [0u8; 2];
+        ctrl.read_exact(&mut a_resp).await.unwrap();
+        assert_eq!(a_resp, [1, 0]);
+        // SOCKS5 CMD_UDP_ASSOCIATE (3) for 0.0.0.0:0
+        ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut assoc_reply = [0u8; 10];
+        ctrl.read_exact(&mut assoc_reply).await.unwrap();
+        assert_eq!(assoc_reply[0], 5);
+        assert_eq!(assoc_reply[1], 0);
+
+        // Trigger same-port rebind on SOCKS5 node -> `cancel_associations()` MUST close `ctrl` promptly!
+        socks_panel.node.host = "rebound-socks.example.com".to_string();
+        let rt_socks2 =
+            NodeRuntime::spawn_or_reconcile(Some(&rt_socks1), socks_spec, &socks_panel, &services)
+                .await
+                .unwrap();
+        assert!(!Arc::ptr_eq(&rt_socks1, &rt_socks2));
+
+        let mut eof_buf = [0u8; 8];
+        let n_after = tokio::time::timeout(Duration::from_secs(2), ctrl.read(&mut eof_buf))
+            .await
+            .expect("SOCKS5 UDP_ASSOCIATE TCP control connection must close promptly on rebind")
+            .unwrap_or(0);
+        assert_eq!(n_after, 0);
+
+        rt_socks2.shutdown().await;
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_issue_116_native_udp_force_proxy_protocol_caches_first_packet_mapping() {
+        use std::time::Duration;
+        use crate::route::out::{CompiledOutbound, PortField, RawOut};
+        use soga_config::{CliArgs, ServerType, load_with_env};
+        use soga_proxy::{ConnectionMeta, OutboundConnector, PanelCredential, ProxyUser, TargetAddr};
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_echo_addr = udp_echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            for _ in 0..5 {
+                let (n, peer) = udp_echo.recv_from(&mut buf).await.unwrap();
+                udp_echo.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+
+        let ss_port = loop {
+            let t = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p = t.local_addr().unwrap().port();
+            if let Ok(u) = UdpSocket::bind(("127.0.0.1", p)).await {
+                drop(u);
+                drop(t);
+                break p;
+            }
+        };
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(
+                    "nodes=ss:214\nlisten=127.0.0.1\nban_private_ip=false\nip_user_cache_save_enable=false\nudp_proxy_protocol=true\nforce_proxy_protocol=true",
+                ),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let spec = NodeSpec::new(214, ServerType::Ss);
+
+        let mut ss_node = PanelNodeConfig::new(ServerType::Ss, ss_port);
+        ss_node.cipher = "aes-256-gcm".to_string();
+        let panel_data = PanelData {
+            node: ss_node,
+            users: vec![ProxyUser {
+                id: 214,
+                speed_limit_bps: 0,
+                device_limit: 0,
+                tcp_limit: 0,
+                credential: PanelCredential::Password("ss-pp-pw".to_string()),
+            }],
+            audit_rules: Vec::new(),
+            white_list: Vec::new(),
+            pull_interval_secs: None,
+            push_interval_secs: None,
+        };
+
+        let rt = NodeRuntime::spawn_or_reconcile(None, spec, &panel_data, &services)
+            .await
+            .unwrap();
+
+        // 1. Bare UDP client without Proxy Protocol header MUST be strictly dropped by `force_proxy_protocol=true`
+        let bare_ss = CompiledOutbound::build(
+            &RawOut {
+                name: "ss-bare".to_string(),
+                out_type: "ss".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: PortField::Single(ss_port),
+                cipher: "aes-256-gcm".to_string(),
+                password: "ss-pp-pw".to_string(),
+                send_udp_proxy_protocol: false,
+                ..RawOut::default()
+            },
+            0,
+            &conf,
+        )
+        .unwrap();
+        let bare_meta = ConnectionMeta::new("198.51.100.11:50000".parse().unwrap(), "udp");
+        let bare_dgram = bare_ss.connect_datagram(&bare_meta).await.unwrap();
+        bare_dgram
+            .send_to(b"must-be-dropped", &TargetAddr::from(udp_echo_addr))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), bare_dgram.recv_from())
+                .await
+                .is_err(),
+            "unauthenticated bare UDP datagram without PP header must be dropped when force_proxy_protocol=true"
+        );
+
+        // 2. Client with `send_udp_proxy_protocol = true` sends PPv2 ONLY on Packet 1 and raw non-PP UDP on Packets 2..=5!
+        let pp_ss = CompiledOutbound::build(
+            &RawOut {
+                name: "ss-ppv2".to_string(),
+                out_type: "ss".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: PortField::Single(ss_port),
+                cipher: "aes-256-gcm".to_string(),
+                password: "ss-pp-pw".to_string(),
+                send_udp_proxy_protocol: true,
+                ..RawOut::default()
+            },
+            1,
+            &conf,
+        )
+        .unwrap();
+        let mut pp_meta = ConnectionMeta::new("127.0.0.1:50001".parse().unwrap(), "udp");
+        pp_meta.real_peer_addr = "198.51.100.88:54321".parse().unwrap();
+        let pp_dgram = pp_ss.connect_datagram(&pp_meta).await.unwrap();
+
+        for seq in 0..5u8 {
+            let payload = [b'P', b'P', seq];
+            pp_dgram
+                .send_to(&payload, &TargetAddr::from(udp_echo_addr))
+                .await
+                .unwrap();
+            let (rep, src) = tokio::time::timeout(Duration::from_secs(2), pp_dgram.recv_from())
+                .await
+                .expect("subsequent raw UDP packets from PP-cached wire_peer must pass under force_proxy_protocol")
+                .unwrap();
+            assert_eq!(rep.as_ref(), &payload);
+            assert_eq!(src, TargetAddr::from(udp_echo_addr));
+        }
+
+        echo_task.await.unwrap();
+        drop(pp_dgram);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let batch = rt.drain_submit_batch(true);
+        assert!(
+            batch
+                .alive_ips
+                .iter()
+                .any(|a| a.user_id == 214 && a.ips.iter().any(|ip| ip == "198.51.100.88")),
+            "restored real_peer IP 198.51.100.88 from first-packet PPv2 must be recorded in alive_ips"
+        );
+
+        rt.shutdown().await;
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_issue_49_bad_rebind_config_preserves_running_listeners_and_applies_user_updates() {
+        use soga_config::{CliArgs, ServerType, load_with_env};
+        use soga_proxy::protocol::shadowsocks::{
+            ShadowsocksMethod, ShadowsocksOutbound, ShadowsocksOutboundConfig,
+        };
+        use soga_proxy::{ConnectionMeta, OutboundConnector, PanelCredential, ProxyUser, TargetAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_task = tokio::spawn(async move {
+            let (mut sock, _) = target_listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(&buf[..n]).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let ss_port = loop {
+            let t = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let p = t.local_addr().unwrap().port();
+            if let Ok(u) = UdpSocket::bind(("127.0.0.1", p)).await {
+                drop(u);
+                drop(t);
+                break p;
+            }
+        };
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=ss:215\nlisten=127.0.0.1\nban_private_ip=false\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let spec = NodeSpec::new(215, ServerType::Ss);
+
+        let user1 = ProxyUser {
+            id: 601,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("u601-secret".to_string()),
+        };
+        let user2 = ProxyUser {
+            id: 602,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("u602-secret".to_string()),
+        };
+
+        let mut ss_node = PanelNodeConfig::new(ServerType::Ss, ss_port);
+        ss_node.cipher = "aes-256-gcm".to_string();
+        let valid_panel = PanelData {
+            node: ss_node,
+            users: vec![user1],
+            audit_rules: Vec::new(),
+            white_list: Vec::new(),
+            pull_interval_secs: None,
+            push_interval_secs: None,
+        };
+
+        let rt1 = NodeRuntime::spawn_or_reconcile(None, spec, &valid_panel, &services)
+            .await
+            .unwrap();
+
+        // Panel sends invalid cipher alongside newly added `user2`:
+        // Prevalidation MUST fail BEFORE shutting down `rt1`'s TCP/UDP listeners, while still hot-loading `user2`!
+        let mut bad_panel = valid_panel.clone();
+        bad_panel.node.cipher = "broken-nonexistent-cipher".to_string();
+        bad_panel.users.push(user2);
+
+        let res = NodeRuntime::spawn_or_reconcile(Some(&rt1), spec, &bad_panel, &services).await;
+        assert!(res.is_err());
+        assert!(rt1.inbound.lock().await.is_some());
+
+        // Verify newly added `user2` can connect immediately over the preserved `aes-256-gcm` listener!
+        let ss_out_u2 = ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
+            server_addr: TargetAddr::new("127.0.0.1", ss_port),
+            method: ShadowsocksMethod::from_name("aes-256-gcm").unwrap(),
+            password: "u602-secret".to_string(),
+        })
+        .unwrap();
+        let meta = ConnectionMeta::new("127.0.0.1:52150".parse().unwrap(), "tcp");
+        let mut stream = ss_out_u2
+            .connect_stream(&TargetAddr::from(target_addr), &meta)
+            .await
+            .expect("preserved listener must remain online and accept newly added user2");
+        stream.write_all(b"prevalidate-kept-listener").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        stream.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, b"prevalidate-kept-listener");
+
+        target_task.await.unwrap();
+        rt1.shutdown().await;
         services.shutdown().await;
     }
 }

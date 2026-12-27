@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
 use md5::{Digest as Md5Digest, Md5};
 use sha1::Sha1;
+use smallvec::SmallVec;
 use soga_crypto::aead::evp_bytes_to_key_md5;
 use soga_crypto::stream::{StreamCipher, StreamCipherKind};
 
@@ -74,12 +75,29 @@ pub fn ssr_unix_now_u64() -> u64 {
     unix_timestamp_secs()
 }
 
-/// Computes the 16-byte MD5 user key used by SSR `auth_aes128_*` (`MD5(user_password)`).
+/// Computes the 16-byte MD5 user key used by SSR `auth_aes128_md5` (`MD5(user_password)`).
 pub fn md5_user_key(password: &str) -> [u8; 16] {
     let digest = Md5::digest(password.as_bytes());
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest);
     out
+}
+
+/// Computes the 20-byte SHA-1 user key used by SSR `auth_aes128_sha1` (`SHA1(user_password)`).
+pub fn sha1_user_key(password: &str) -> [u8; 20] {
+    let digest = Sha1::digest(password.as_bytes());
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Computes the protocol-appropriate SSR `auth_aes128_*` user key:
+/// 16-byte `MD5(password)` for `SsrMacKind::Md5`, 20-byte `SHA1(password)` for `SsrMacKind::Sha1`.
+pub fn aes128_user_key(mac_kind: SsrMacKind, password: &str) -> SmallVec<[u8; 20]> {
+    match mac_kind {
+        SsrMacKind::Md5 => SmallVec::from_slice(&md5_user_key(password)),
+        SsrMacKind::Sha1 => SmallVec::from_slice(&sha1_user_key(password)),
+    }
 }
 
 /// Derives the 16-byte AES-128 key for SSR `auth_aes128_*` and `auth_chain_*`:

@@ -36,6 +36,10 @@ pub struct XiaoTlsSettings {
     pub private_key: String,
     #[serde(deserialize_with = "de_str")]
     pub cert_mode: String,
+    #[serde(alias = "certFile", alias = "cert_path", deserialize_with = "de_str")]
+    pub cert_file: String,
+    #[serde(alias = "keyFile", alias = "key_path", deserialize_with = "de_str")]
+    pub key_file: String,
     #[serde(deserialize_with = "de_str")]
     pub tls_cert: String,
     #[serde(deserialize_with = "de_str")]
@@ -283,6 +287,15 @@ pub fn parse_config_and_users(
                     node.cert_domain_override = Some(eff_sni);
                 }
             }
+            "file" | "manual" => {
+                node.cert_mode_override = Some("file".to_owned());
+                if !ts.cert_file.trim().is_empty() {
+                    node.cert_file_override = Some(ts.cert_file.trim().to_owned());
+                }
+                if !ts.key_file.trim().is_empty() {
+                    node.key_file_override = Some(ts.key_file.trim().to_owned());
+                }
+            }
             "self" => {
                 node.cert_mode_override = Some("self".to_owned());
                 if !eff_sni.is_empty() {
@@ -302,7 +315,7 @@ pub fn parse_config_and_users(
                     node.cert_dns_env = ts.dns_env.clone();
                 }
             }
-            // `"file"`, `"none"`, `""`, and any other unlisted `cert_mode` fall back to local `soga.conf`.
+            // `"none"`, `""`, and any other unlisted `cert_mode` fall back to local `soga.conf`.
             _ => {}
         }
     }

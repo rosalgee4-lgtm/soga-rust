@@ -1,7 +1,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use bytes::{BufMut, BytesMut};
 use rand::{Rng, RngCore};
@@ -368,6 +368,7 @@ pub struct VisionStream<S> {
     read_wire_buf: PooledBuf,
     write_wire_buf: BytesMut,
     write_offset: usize,
+    write_waker: Option<Waker>,
 }
 
 impl<S> VisionStream<S> {
@@ -391,6 +392,14 @@ impl<S> VisionStream<S> {
             read_wire_buf: PooledBuf::acquire(16 * 1024),
             write_wire_buf: BytesMut::with_capacity(16 * 1024),
             write_offset: 0,
+            write_waker: None,
+        }
+    }
+
+    #[inline]
+    fn set_write_waker(&mut self, waker: &Waker) {
+        if !self.write_waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            self.write_waker = Some(waker.clone());
         }
     }
 
@@ -537,13 +546,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if !this.write_wire_buf.is_empty() || this.pending_enable_write_direct {
-            let was_direct_pending = this.pending_enable_write_direct;
-            if let Poll::Ready(Ok(())) = this.poll_drain_and_complete_direct(cx)
-                && !was_direct_pending
-            {
-                let _ = Pin::new(&mut this.inner).poll_flush(cx);
-            }
+        if (!this.write_wire_buf.is_empty() || this.pending_enable_write_direct)
+            && let Some(waker) = &this.write_waker
+        {
+            waker.wake_by_ref();
         }
 
         loop {
@@ -707,17 +713,33 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         if !this.write_wire_buf.is_empty() || this.pending_enable_write_direct {
             match this.poll_drain_and_complete_direct(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
             }
         }
 
         if buf.is_empty() {
+            this.write_waker = None;
             return Poll::Ready(Ok(0));
         }
 
         match this.write_phase {
-            WritePhase::Passthrough { .. } => Pin::new(&mut this.inner).poll_write(cx, buf),
+            WritePhase::Passthrough { .. } => match Pin::new(&mut this.inner).poll_write(cx, buf) {
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    Poll::Pending
+                }
+                Poll::Ready(res) => {
+                    this.write_waker = None;
+                    Poll::Ready(res)
+                }
+            },
             WritePhase::Filtering { first_frame } => {
                 let (take, cmd) = this.sniffer.plan_outbound(buf);
                 this.encode_vision_chunks(first_frame, cmd, &buf[..take]);
@@ -725,24 +747,34 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
                 match cmd {
                     VISION_CMD_CONTINUE => {
                         this.write_phase = WritePhase::Filtering { first_frame: false };
-                        let _ = this.poll_drain_write_buf(cx)?;
+                        if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx) {
+                            this.write_waker = None;
+                            return Poll::Ready(Err(e));
+                        }
                     }
                     VISION_CMD_END => {
                         this.write_phase = WritePhase::Passthrough {
                             direct_splice: false,
                         };
-                        let _ = this.poll_drain_write_buf(cx)?;
+                        if let Poll::Ready(Err(e)) = this.poll_drain_write_buf(cx) {
+                            this.write_waker = None;
+                            return Poll::Ready(Err(e));
+                        }
                     }
                     VISION_CMD_DIRECT => {
                         this.write_phase = WritePhase::Passthrough {
                             direct_splice: true,
                         };
                         this.pending_enable_write_direct = true;
-                        let _ = this.poll_drain_and_complete_direct(cx)?;
+                        if let Poll::Ready(Err(e)) = this.poll_drain_and_complete_direct(cx) {
+                            this.write_waker = None;
+                            return Poll::Ready(Err(e));
+                        }
                     }
                     _ => unreachable!(),
                 }
 
+                this.write_waker = None;
                 Poll::Ready(Ok(take))
             }
         }
@@ -753,11 +785,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         if !this.write_wire_buf.is_empty() || this.pending_enable_write_direct {
             match this.poll_drain_and_complete_direct(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
             }
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -765,10 +812,79 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         if !this.write_wire_buf.is_empty() || this.pending_enable_write_direct {
             match this.poll_drain_and_complete_direct(cx) {
                 Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    this.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {
+                    this.set_write_waker(cx.waker());
+                    return Poll::Pending;
+                }
             }
         }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this.set_write_waker(cx.waker());
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.write_waker = None;
+                Poll::Ready(res)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_vision_stream_split_duplex64_concurrent_read_never_clobbers_write_waker() {
+        let uuid = [0x89u8; 16];
+        let (c_raw, s_raw) = tokio::io::duplex(64);
+        let mut cli = VisionStream::new(c_raw, uuid);
+        let srv = VisionStream::new(s_raw, uuid);
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv);
+
+        let large = vec![0xA7u8; 8192];
+        let expected = large.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let w_task = tokio::spawn(async move {
+            let _ = tx.send(());
+            srv_wr.write_all(&large).await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr.shutdown().await.unwrap();
+        });
+        rx.await.unwrap();
+        tokio::task::yield_now().await;
+
+        let r_task = tokio::spawn(async move {
+            let mut got = [0u8; 6];
+            srv_rd.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"uplink");
+            let mut tail = Vec::new();
+            srv_rd.read_to_end(&mut tail).await.unwrap();
+            assert!(tail.is_empty());
+        });
+        tokio::task::yield_now().await;
+
+        cli.write_all(b"uplink").await.unwrap();
+        cli.flush().await.unwrap();
+        cli.shutdown().await.unwrap();
+        r_task.await.unwrap();
+
+        let mut downloaded = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), cli.read_to_end(&mut downloaded))
+            .await
+            .expect("VisionStream split write task deadlocked on clobbered write_waker")
+            .unwrap();
+        w_task.await.unwrap();
+        assert_eq!(downloaded, expected);
     }
 }

@@ -262,8 +262,9 @@ pub fn build_ticket_server_hello(master_key: &[u8], session_id: &[u8; 32]) -> By
     out
 }
 
-/// Verifies the server's `ServerHello + ChangeCipherSpec + Finished` flight on the client side,
-/// strictly validating the trailing 10-byte `HMAC-SHA1(master_key || session_id, flight[..len - 10])[..10]`.
+/// Verifies the server's `ServerHello (+ optional intermediate 0x16 records) + ChangeCipherSpec + Finished`
+/// flight on the client side, strictly validating the trailing 10-byte
+/// `HMAC-SHA1(master_key || session_id, flight[..len - 10])[..10]`.
 pub fn verify_ticket_server_hello_flight(
     flight: &[u8],
     master_key: &[u8],
@@ -276,12 +277,22 @@ pub fn verify_ticket_server_hello_flight(
     if sh_len < 38 || flight.len() < 5 + sh_len + 11 || flight[5] != 0x02 {
         bail!("tls1.2_ticket_auth server hello mismatch");
     }
-    let ccs_off = 5 + sh_len;
-    let ccs = &flight[ccs_off..ccs_off + 6];
+    let mut cursor = 5 + sh_len;
+    while cursor + 5 <= flight.len() && flight[cursor] == 0x16 && flight[cursor + 1] == 0x03 {
+        let mid_len = u16::from_be_bytes([flight[cursor + 3], flight[cursor + 4]]) as usize;
+        if cursor + 5 + mid_len + 11 > flight.len() {
+            bail!("tls1.2_ticket_auth intermediate handshake record truncated");
+        }
+        cursor += 5 + mid_len;
+    }
+    if cursor + 6 + 5 > flight.len() {
+        bail!("tls1.2_ticket_auth server ChangeCipherSpec truncated");
+    }
+    let ccs = &flight[cursor..cursor + 6];
     if ccs[0] != 0x14 || ccs[1] != 0x03 || ccs[3] != 0x00 || ccs[4] != 0x01 || ccs[5] != 0x01 {
         bail!("tls1.2_ticket_auth server ChangeCipherSpec mismatch");
     }
-    let fin_off = ccs_off + 6;
+    let fin_off = cursor + 6;
     if flight[fin_off] != 0x16 || flight[fin_off + 1] != 0x03 {
         bail!("tls1.2_ticket_auth server Finished header mismatch");
     }
@@ -702,6 +713,20 @@ mod tests {
         let last = srv_flight.len() - 1;
         srv_flight[last] ^= 0x01;
         assert!(verify_ticket_server_hello_flight(&srv_flight, &master_key, &sid).is_err());
+
+        // 1b. ServerHello + intermediate 0x16 NewSessionTicket + CCS + Finished flight is accepted and HMAC-checked over entire flight
+        let sh_len = u16::from_be_bytes([srv_flight[3], srv_flight[4]]) as usize;
+        let mut with_nst = BytesMut::new();
+        with_nst.extend_from_slice(&srv_flight[..5 + sh_len]);
+        with_nst.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x0A, 0x04, 0, 0, 6, 1, 2, 3, 4, 5, 6]);
+        with_nst.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        with_nst.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x20]);
+        with_nst.extend_from_slice(&[0x42u8; 22]);
+        let mac10 = compute_ticket_hmac10(&master_key, &sid, &with_nst);
+        with_nst.extend_from_slice(&mac10);
+        verify_ticket_server_hello_flight(&with_nst, &master_key, &sid).unwrap();
+        with_nst[5 + sh_len + 8] ^= 0x01; // tamper inside NewSessionTicket
+        assert!(verify_ticket_server_hello_flight(&with_nst, &master_key, &sid).is_err());
 
         // 2. Client 43B CCS + Finished carries exact trailing 10-byte HMAC-SHA1 and server rejects tampered tag
         let mut cli_ccs_fin = build_ticket_client_ccs_finished(&master_key, &sid);

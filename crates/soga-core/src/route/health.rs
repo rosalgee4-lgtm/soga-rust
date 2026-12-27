@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use soga_proxy::TargetHost;
-use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -67,10 +66,10 @@ pub async fn probe_outbound_once(out: &CompiledOutbound, dns: &DnsResolver) -> b
     }
 
     for sa in candidates {
-        if let Ok(Ok(stream)) =
-            tokio::time::timeout(HEALTH_CHECK_PROBE_TIMEOUT, TcpStream::connect(sa)).await
-        {
-            drop(stream);
+        if matches!(
+            tokio::time::timeout(HEALTH_CHECK_PROBE_TIMEOUT, out.probe_tcp_socket(sa)).await,
+            Ok(Ok(()))
+        ) {
             return true;
         }
     }
@@ -206,5 +205,88 @@ mod tests {
         );
 
         guard.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_probe_hysteria2_outbound_uses_auth_handshake_and_tcp_probe_uses_dialer() {
+        use crate::cert::self_signed::generate_self_signed;
+        use crate::inbound::build_rustls_server_config;
+        use soga_config::ServerType;
+        use soga_panel::PanelNodeConfig;
+        use soga_proxy::protocol::hysteria2::{Hysteria2Inbound, Hysteria2InboundConfig};
+        use tokio::net::TcpListener;
+
+        let conf = load_with_env(&CliArgs::default(), Some("nodes=hysteria:1"), &[]).unwrap();
+        let geo = GeoStore::from_in_memory(None, None).unwrap();
+        let dns = DnsResolver::new(&conf, geo);
+
+        let mat = generate_self_signed(&["hy2-probe.example.com".to_string()], "ec-256").unwrap();
+        let panel_node = PanelNodeConfig::new(ServerType::Hysteria, 8443);
+        let rustls_cfg = build_rustls_server_config(&conf, &panel_node, &mat).unwrap();
+        let users = vec![ProxyUser {
+            id: 7,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("hy2-valid-pw".to_string()),
+        }];
+        let hy_in = Arc::new(Hysteria2Inbound::new(
+            Hysteria2InboundConfig::new(rustls_cfg),
+            &users,
+        ));
+        let (bound_addr, mut _rx, mut hy_guard) = hy_in
+            .start_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .unwrap();
+
+        let valid_hy_raw = RawOut {
+            name: "hy2-auth-ok".to_string(),
+            out_type: "hysteria2".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: PortField::Single(bound_addr.port()),
+            password: "hy2-valid-pw".to_string(),
+            sni: "hy2-probe.example.com".to_string(),
+            skip_cert_verify: true,
+            ..RawOut::default()
+        };
+        let valid_hy =
+            CompiledOutbound::build_with_dns(&valid_hy_raw, 0, &conf, Some(Arc::clone(&dns)))
+                .unwrap();
+        assert!(
+            probe_outbound_once(&valid_hy, &dns).await,
+            "Hysteria2 auth handshake returning 233 must pass health check"
+        );
+
+        let bad_pw_raw = RawOut {
+            name: "hy2-auth-fail".to_string(),
+            password: "wrong-password".to_string(),
+            ..valid_hy_raw
+        };
+        let bad_pw_hy =
+            CompiledOutbound::build_with_dns(&bad_pw_raw, 1, &conf, Some(Arc::clone(&dns)))
+                .unwrap();
+        assert!(
+            !probe_outbound_once(&bad_pw_hy, &dns).await,
+            "Hysteria2 auth handshake with rejected credentials must fail health check"
+        );
+        hy_guard.shutdown().await;
+
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_srv.local_addr().unwrap().port();
+        let tcp_accept = tokio::spawn(async move {
+            let _ = tcp_srv.accept().await.unwrap();
+        });
+        let tcp_out_raw = RawOut {
+            name: "tcp-dialer-probe".to_string(),
+            out_type: "socks".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: PortField::Single(tcp_port),
+            listen: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ..RawOut::default()
+        };
+        let tcp_out =
+            CompiledOutbound::build_with_dns(&tcp_out_raw, 2, &conf, Some(Arc::clone(&dns)))
+                .unwrap();
+        assert!(probe_outbound_once(&tcp_out, &dns).await);
+        tcp_accept.await.unwrap();
     }
 }

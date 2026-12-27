@@ -12,7 +12,10 @@ use anyhow::{Result, bail};
 use soga_crypto::aead::AeadCipherKind;
 use soga_crypto::stream::StreamCipherKind;
 
-pub use self::auth::{SsrAuthData, SsrMacKind, derive_ssr_auth_aes128_key, md5_user_key};
+pub use self::auth::{
+    SsrAuthData, SsrMacKind, aes128_user_key, derive_ssr_auth_aes128_key, md5_user_key,
+    sha1_user_key,
+};
 pub use self::chain::AuthChainCodec;
 pub use self::chain::padding::{AuthChainVariant, ChainPaddingShaper, XorShift128Plus};
 pub use self::inbound::{SsrInbound, SsrInboundConfig, parse_ssr_protocol_param};
@@ -204,6 +207,7 @@ pub struct SsrUser {
     pub uid: u32,
     pub raw_password: String,
     pub md5_password: [u8; 16],
+    pub sha1_password: [u8; 20],
 }
 
 impl SsrUser {
@@ -212,6 +216,15 @@ impl SsrUser {
             uid,
             raw_password: password.to_string(),
             md5_password: md5_user_key(password),
+            sha1_password: sha1_user_key(password),
+        }
+    }
+
+    #[inline]
+    pub fn aes128_user_key(&self, mac_kind: SsrMacKind) -> &[u8] {
+        match mac_kind {
+            SsrMacKind::Md5 => &self.md5_password,
+            SsrMacKind::Sha1 => &self.sha1_password,
         }
     }
 }
@@ -1320,7 +1333,8 @@ mod tests {
 
     #[test]
     fn test_ssr_auth_aes128_standard_wire_format_conformance() {
-        use bytes::BytesMut;
+        use bytes::{BufMut, BytesMut};
+        use crate::buffer::SlidingReadBuf;
         use super::aes128::{
             AuthAes128Codec, decode_aes128_udp_client, decode_aes128_udp_server,
             encode_aes128_udp_client, encode_aes128_udp_server, encode_client_first_frame,
@@ -1333,12 +1347,26 @@ mod tests {
         let uid: u32 = 0x1234_5678;
         let user_pass = "standard-ssr-user-pass";
         let user_md5 = md5_user_key(user_pass);
+        let user_sha1 = sha1_user_key(user_pass);
+
+        let user_obj = Arc::new(SsrUser::new(uid, user_pass));
+        assert_eq!(user_obj.md5_password, user_md5);
+        assert_eq!(user_obj.sha1_password, user_sha1);
 
         let mut users_map = HashMap::new();
-        users_map.insert(uid, Arc::new(SsrUser::new(uid, user_pass)));
+        users_map.insert(uid, Arc::clone(&user_obj));
 
         for mac_kind in [SsrMacKind::Md5, SsrMacKind::Sha1] {
-            let (mut first_wire, derived_md5) = encode_client_first_frame(
+            let expected_user_key: &[u8] = match mac_kind {
+                SsrMacKind::Md5 => &user_md5,
+                SsrMacKind::Sha1 => &user_sha1,
+            };
+            assert_eq!(
+                expected_user_key.len(),
+                if mac_kind == SsrMacKind::Md5 { 16 } else { 20 }
+            );
+
+            let (mut first_wire, derived_key) = encode_client_first_frame(
                 mac_kind,
                 &client_iv,
                 node_key,
@@ -1349,7 +1377,7 @@ mod tests {
                 b"hello-standard-ssr",
             )
             .unwrap();
-            assert_eq!(derived_md5, user_md5);
+            assert_eq!(&derived_key[..], expected_user_key);
 
             // 1. Part 2 bytes [7..11] MUST be plaintext little-endian UID (no XOR mask).
             assert_eq!(&first_wire[7..11], &uid.to_le_bytes());
@@ -1362,8 +1390,8 @@ mod tests {
             let expected_part2_mac = mac_kind.compute(&iv_plus_node, &[&first_wire[7..27]]);
             assert_eq!(&first_wire[27..31], &expected_part2_mac[0..4]);
 
-            // 3. First packet tail 4B MAC MUST use `user_key || 0u32.to_le_bytes()` (no IV).
-            let mut pack0_key = Vec::from(&user_md5[..]);
+            // 3. First packet tail 4B MAC MUST use `user_key || 0u32.to_le_bytes()` (16B MD5 or 20B SHA1).
+            let mut pack0_key = Vec::from(expected_user_key);
             pack0_key.extend_from_slice(&0u32.to_le_bytes());
             let pack_len = first_wire.len();
             let expected_tail0 = mac_kind.compute(&pack0_key, &[&first_wire[..pack_len - 4]]);
@@ -1380,15 +1408,17 @@ mod tests {
             .expect("valid first frame");
             assert_eq!(decoded.uid, uid);
             assert_eq!(decoded.client_id, 0xAABB_CCDD);
+            assert_eq!(&decoded.user_key[..], expected_user_key);
             assert_eq!(&decoded.initial_payload[..], b"hello-standard-ssr");
 
-            // 4. Post-handshake chunks (`pack_id >= 1`) MUST use `user_key || pack_id.to_le_bytes()` without IV.
+            // 4. Post-handshake chunks (`pack_id >= 1`) MUST use `user_key || pack_id.to_le_bytes()`,
+            //    and accept single-byte padding `1..=254` while treating `255` (`0xFF`) as extended `u16 LE` padding.
             let mut enc_codec =
-                AuthAes128Codec::new(mac_kind, &server_iv, &client_iv, &user_md5, 1, 1);
+                AuthAes128Codec::new(mac_kind, &server_iv, &client_iv, expected_user_key, 1, 1);
             let mut chunk_wire = BytesMut::new();
             enc_codec.encode_chunk(b"chunk-1-body", &mut chunk_wire).unwrap();
 
-            let mut pack1_key = Vec::from(&user_md5[..]);
+            let mut pack1_key = Vec::from(expected_user_key);
             pack1_key.extend_from_slice(&1u32.to_le_bytes());
             let expected_head1 = mac_kind.compute(&pack1_key, &[&chunk_wire[0..2]]);
             assert_eq!(&chunk_wire[2..4], &expected_head1[0..2]);
@@ -1396,15 +1426,61 @@ mod tests {
             let expected_tail1 = mac_kind.compute(&pack1_key, &[&chunk_wire[..clen - 4]]);
             assert_eq!(&chunk_wire[clen - 4..], &expected_tail1[0..4]);
 
-            let mut dec_codec = AuthAes128Codec::new(mac_kind, &[], &[], &user_md5, 1, 1);
+            let mut dec_codec = AuthAes128Codec::new(mac_kind, &[], &[], expected_user_key, 1, 1);
             let out_chunk = dec_codec.decode_next_chunk(&mut chunk_wire).unwrap().unwrap();
             assert_eq!(&out_chunk[..], b"chunk-1-body");
+
+            // Craft chunk 2 with single-byte padding `rand_first = 200` (`128..=254`) and chunk 3 with `0xFF` + `u16 LE = 300`.
+            let craft_padded_chunk = |pack_id: u32, pad_spec: (u8, usize), payload: &[u8]| -> BytesMut {
+                let (marker, rand_total) = pad_spec;
+                let total_sz = 4 + rand_total + payload.len() + 4;
+                let mut pkey = Vec::from(expected_user_key);
+                pkey.extend_from_slice(&pack_id.to_le_bytes());
+                let sz_bytes = (total_sz as u16).to_le_bytes();
+                let hmac_h = mac_kind.compute(&pkey, &[&sz_bytes]);
+                let mut f = BytesMut::with_capacity(total_sz);
+                f.extend_from_slice(&sz_bytes);
+                f.extend_from_slice(&hmac_h[..2]);
+                f.put_u8(marker);
+                if marker == 0xFF {
+                    f.put_u16_le(rand_total as u16);
+                    f.extend_from_slice(&vec![0xAA; rand_total - 3]);
+                } else {
+                    f.extend_from_slice(&vec![0xBB; rand_total - 1]);
+                }
+                f.extend_from_slice(payload);
+                let hmac_t = mac_kind.compute(&pkey, &[&f[..]]);
+                f.extend_from_slice(&hmac_t[..4]);
+                f
+            };
+
+            let mut c2 = craft_padded_chunk(2, (200, 200), b"single-byte-pad-200");
+            let mut c3 = craft_padded_chunk(3, (0xFF, 300), b"ext-pad-300");
+
+            let mut sliding_in = SlidingReadBuf::with_capacity(1024);
+            sliding_in.extend_from_slice(&c2);
+            sliding_in.extend_from_slice(&c3);
+            let mut sliding_out = SlidingReadBuf::with_capacity(256);
+            let mut sliding_dec = AuthAes128Codec::new(mac_kind, &[], &[], expected_user_key, 2, 1);
+            assert!(sliding_dec.decode_next_from_sliding(&mut sliding_in, &mut sliding_out).unwrap());
+            assert!(sliding_dec.decode_next_from_sliding(&mut sliding_in, &mut sliding_out).unwrap());
+            assert_eq!(sliding_out.as_slice(), b"single-byte-pad-200ext-pad-300");
+
+            assert_eq!(
+                &dec_codec.decode_next_chunk(&mut c2).unwrap().unwrap()[..],
+                b"single-byte-pad-200"
+            );
+            assert_eq!(
+                &dec_codec.decode_next_chunk(&mut c3).unwrap().unwrap()[..],
+                b"ext-pad-300"
+            );
 
             // 5. Client->Server UDP layout MUST be `[TargetAddr][Payload][UID_LE(4B)][HMAC(4B)]` keyed by `user_key`,
             //    and Server->Client UDP layout MUST be `[TargetAddr][Payload][HMAC(4B)]` keyed by `node_key`.
             let target = TargetAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
             let udp_c2s =
-                encode_aes128_udp_client(mac_kind, uid, &user_md5, &target, b"dns-q").unwrap();
+                encode_aes128_udp_client(mac_kind, uid, expected_user_key, &target, b"dns-q")
+                    .unwrap();
             let mut expected_addr = BytesMut::new();
             target.encode_socks5(&mut expected_addr).unwrap();
             assert_eq!(&udp_c2s[..expected_addr.len()], &expected_addr[..]);
@@ -1414,7 +1490,7 @@ mod tests {
             );
             let ulen = udp_c2s.len();
             assert_eq!(&udp_c2s[ulen - 8..ulen - 4], &uid.to_le_bytes());
-            let expected_udp_mac = mac_kind.compute(&user_md5, &[&udp_c2s[..ulen - 4]]);
+            let expected_udp_mac = mac_kind.compute(expected_user_key, &[&udp_c2s[..ulen - 4]]);
             assert_eq!(&udp_c2s[ulen - 4..], &expected_udp_mac[0..4]);
 
             let (dec_uid, dec_addr, dec_payload) =
@@ -1435,28 +1511,24 @@ mod tests {
     }
 
     #[test]
-    fn test_ssr_auth_chain_downlink_rc4_uses_client_hash_and_prng_4x_warmup() {
+    fn test_ssr_auth_chain_seeds_rc4_and_xorshift128plus_warmup_rules() {
         use bytes::BytesMut;
         use super::auth::derive_ssr_chain_rc4;
         use super::chain::{
             encode_chain_client_handshake, try_decode_chain_server_handshake,
         };
 
-        // 1. Verify `XorShift128Plus::from_key_bytes` performs 4 warm-up iterations matching standard SSR `init_from_bin`.
+        // 1. Verify `XorShift128Plus::from_key_bytes` performs 0 warm-up rounds (`init_from_bin`),
+        //    while `from_hash_and_data_len` performs 4 warm-up rounds (`init_from_bin_len`).
         let key16 = [
             0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
             0x32, 0x10,
         ];
-        let mut warmed = XorShift128Plus::from_key_bytes(&key16);
+        let mut raw_rng = XorShift128Plus::from_key_bytes(&key16);
         let mut from_hash = XorShift128Plus::from_hash_only(&key16);
-        let first_val = warmed.next_u64();
-        assert_eq!(
-            first_val,
-            from_hash.next_u64(),
-            "from_key_bytes and from_hash_only must both perform exactly 4 warm-up iterations"
-        );
+        let first_val = raw_rng.next_u64();
+        assert_eq!(first_val, from_hash.next_u64());
 
-        // Manually simulate raw un-warmed XorShift128+ + 4 warm-ups to verify exact match:
         let mut v0 = u64::from_le_bytes(key16[0..8].try_into().unwrap());
         let mut v1 = u64::from_le_bytes(key16[8..16].try_into().unwrap());
         let mut step = || {
@@ -1467,20 +1539,48 @@ mod tests {
             v1 = x ^ y ^ (x >> 17) ^ (y >> 26);
             v1.wrapping_add(y)
         };
-        for _ in 0..4 {
-            let _ = step();
-        }
-        let expected_5th = step();
-        assert_eq!(first_val, expected_5th);
+        let expected_1st_no_warmup = step();
+        assert_eq!(
+            first_val, expected_1st_no_warmup,
+            "from_key_bytes must perform 0 warm-up iterations"
+        );
 
-        // 2. Verify server->client downlink RC4 cipher in `auth_chain_*` is keyed from `second_mac` (`last_client_hash`),
-        //    NOT `first_mac` (`last_server_hash`), while frame size mask & padding use `first_mac`.
+        let data_len: u16 = 0x0123;
+        let mut v0_len = (u64::from_le_bytes(key16[0..8].try_into().unwrap())
+            & 0xFFFF_FFFF_FFFF_0000)
+            | u64::from(data_len);
+        let mut v1_len = u64::from_le_bytes(key16[8..16].try_into().unwrap());
+        let mut step_len = || {
+            let mut x = v0_len;
+            let y = v1_len;
+            v0_len = y;
+            x ^= x << 23;
+            v1_len = x ^ y ^ (x >> 17) ^ (y >> 26);
+            v1_len.wrapping_add(y)
+        };
+        for _ in 0..4 {
+            let _ = step_len();
+        }
+        let expected_5th_len = step_len();
+        let mut warmed_len_rng = XorShift128Plus::from_hash_and_data_len(&key16, data_len);
+        assert_eq!(
+            warmed_len_rng.next_u64(),
+            expected_5th_len,
+            "from_hash_and_data_len must perform 4 warm-up iterations"
+        );
+
+        // 2. Verify `first_mac` seeds C2S chain + BOTH RC4 ciphers, while `second_mac` seeds S2C chain,
+        //    and `ChainB` returns `(0, 0)` when `data_len >= 1440`.
         let client_iv = [0x11u8; 16];
         let node_key = b"chain-node-key16";
         let uid = 707u32;
         let user_pass = "chain-user-secret";
         let mut users_map = HashMap::new();
         users_map.insert(uid, Arc::new(SsrUser::new(uid, user_pass)));
+
+        let shaper_b = ChainPaddingShaper::new(AuthChainVariant::ChainB, node_key, 4, 86_400);
+        assert_eq!(shaper_b.compute_frame_padding(&key16, 1440), (0, 0));
+        assert_eq!(shaper_b.compute_frame_padding(&key16, 2000), (0, 0));
 
         let (mut hs_wire, mut cli_codec) = encode_chain_client_handshake(
             AuthChainVariant::ChainB,
@@ -1498,7 +1598,6 @@ mod tests {
         .unwrap();
         assert_eq!(hs_wire.len(), 36);
 
-        // Recompute `first_mac` and `second_mac` directly from the 36-byte handshake wire header:
         let mut node_mac_key = Vec::from(&client_iv[..]);
         node_mac_key.extend_from_slice(node_key);
         let first_mac = SsrMacKind::Md5.compute_16(&node_mac_key, &[&hs_wire[0..4]]);
@@ -1518,25 +1617,44 @@ mod tests {
         .expect("valid chain handshake");
         assert_eq!(got_uid, uid);
 
+        // Verify Client -> Server chunk 1 uses `first_mac` for length/padding AND `first_mac` for RC4
+        let mut uplink_wire = BytesMut::new();
+        cli_codec
+            .encode_payload(b"uplink-from-client", &mut uplink_wire)
+            .unwrap();
+        let up_wire_len = u16::from_le_bytes([uplink_wire[0], uplink_wire[1]]);
+        let up_mask = u16::from_le_bytes([first_mac[14], first_mac[15]]);
+        let up_data_len = usize::from(up_wire_len ^ up_mask);
+        assert_eq!(up_data_len, b"uplink-from-client".len());
+        let (_up_tpad, up_fpad) = shaper_b.compute_frame_padding(&first_mac, up_data_len);
+        let mut up_enc = uplink_wire[2 + up_fpad..2 + up_fpad + up_data_len].to_vec();
+        let mut indep_up_rc4 = derive_ssr_chain_rc4(user_pass.as_bytes(), &first_mac).unwrap();
+        indep_up_rc4.try_apply(&mut up_enc).unwrap();
+        assert_eq!(&up_enc[..], b"uplink-from-client");
+        assert_eq!(
+            &srv_codec.decode_next_chunk(&mut uplink_wire).unwrap().unwrap()[..],
+            b"uplink-from-client"
+        );
+
+        // Verify Server -> Client chunk 1 uses `second_mac` for length/padding AND `first_mac` for RC4!
         let mut downlink_wire = BytesMut::new();
         srv_codec
             .encode_payload(b"downlink-from-server", &mut downlink_wire)
             .unwrap();
-
-        // Independently decrypt the server's first chunk using `first_mac` for length/padding and `second_mac` for RC4!
-        let shaper = ChainPaddingShaper::new(AuthChainVariant::ChainB, node_key, 4, 86_400);
         let wire_len_u16 = u16::from_le_bytes([downlink_wire[0], downlink_wire[1]]);
-        let mask_u16 = u16::from_le_bytes([first_mac[14], first_mac[15]]);
+        let mask_u16 = u16::from_le_bytes([second_mac[14], second_mac[15]]);
         let data_len = usize::from(wire_len_u16 ^ mask_u16);
         assert_eq!(data_len, 2 + b"downlink-from-server".len());
-        let (_total_pad, front_pad) = shaper.compute_frame_padding(&first_mac, data_len);
+        let (_total_pad, front_pad) = shaper_b.compute_frame_padding(&second_mac, data_len);
         let mut encrypted_slice = downlink_wire[2 + front_pad..2 + front_pad + data_len].to_vec();
-        let mut indep_rc4 = derive_ssr_chain_rc4(user_pass.as_bytes(), &second_mac).unwrap();
+        let mut indep_rc4 = derive_ssr_chain_rc4(user_pass.as_bytes(), &first_mac).unwrap();
         indep_rc4.try_apply(&mut encrypted_slice).unwrap();
-        assert_eq!(u16::from_le_bytes([encrypted_slice[0], encrypted_slice[1]]), 1460);
+        assert_eq!(
+            u16::from_le_bytes([encrypted_slice[0], encrypted_slice[1]]),
+            1460
+        );
         assert_eq!(&encrypted_slice[2..], b"downlink-from-server");
 
-        // And verify `cli_codec` decodes the exact same frame cleanly:
         let cli_plain = cli_codec.decode_next_chunk(&mut downlink_wire).unwrap().unwrap();
         assert_eq!(&cli_plain[..], b"downlink-from-server");
     }

@@ -15,7 +15,8 @@ use crate::sspanel::node::{
 };
 use crate::sspanel::user::{RawSspanelUser, convert_sspanel_users, expand_mu_obfs_host};
 use crate::{
-    NodeEtagCaches, NodeStatusReport, PanelAuditRule, PanelData, SubmitBatch, validate_webapi_base,
+    NodeEtagCaches, NodeStatusReport, PanelAuditRule, PanelData, SubmitBatch, join_panel_endpoint,
+    validate_webapi_base,
 };
 
 #[derive(Debug, Deserialize)]
@@ -158,8 +159,8 @@ impl SspanelWebapiPanel {
         )
     }
 
-    fn build_url(&self, sub_path: &str, node_id: Option<u32>) -> Result<Url> {
-        let mut url = self.base_url.join(&format!("mod_mu/{sub_path}"))?;
+    pub(crate) fn build_url(&self, sub_path: &str, node_id: Option<u32>) -> Result<Url> {
+        let mut url = join_panel_endpoint(&self.base_url, &format!("mod_mu/{sub_path}"))?;
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("key", &self.webapi_key);

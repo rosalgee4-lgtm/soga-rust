@@ -5,11 +5,14 @@ pub mod range;
 use anyhow::{Result, bail};
 
 pub use inbound::upload::{PacketReorderQueue, XhttpUploadStream};
-pub use inbound::{XhttpInbound, XhttpSessionHub, accept_xhttp_multiplexed};
+pub use inbound::{
+    MAX_TOTAL_XHTTP_SESSIONS, XhttpInbound, XhttpSessionHub, accept_xhttp_multiplexed,
+};
 pub use outbound::{XhttpOutbound, XmuxPoolConfig};
 pub use range::{
-    MetadataPlacement, ParsedXhttpRequestMeta, apply_xhttp_downlink_headers,
-    apply_xhttp_request_meta, extract_xhttp_request_meta, generate_x_padding,
+    MetadataPlacement, ParsedXhttpRequestMeta, UplinkDataPlacement, apply_xhttp_downlink_headers,
+    apply_xhttp_request_meta, apply_xhttp_uplink_data_to_headers, extract_xhttp_request_meta,
+    extract_xhttp_uplink_data, generate_x_padding,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

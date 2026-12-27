@@ -14,7 +14,7 @@
 
 set -o pipefail
 
-SCRIPT_VERSION="0.0.9"
+SCRIPT_VERSION="0.0.10"
 
 SOGA_REPO="${SOGA_REPO:-rosalgee4-lgtm/soga-rust}"
 SOGA_BRANCH="${SOGA_BRANCH:-main}"
@@ -1335,15 +1335,27 @@ instance_new() {
 
 # apply_kv <name> k=v ...
 apply_kv() {
-    local n="$1" f kv k
+    local n="$1" f kv k touch_node=0 has_nodes=0 old_nodes=""
     shift
     f="$(conf_path "$n")"
     [[ -f "$f" ]] || fail "实例 $n 的 soga.conf 不存在" || return 1
     [[ -r "$f" ]] || fail "读取实例 $n 配置失败: permission denied" || return 1
     for kv in "$@"; do
         trim_to k "${kv%%=*}"
+        case "$k" in
+            node_id | server_type) touch_node=1 ;;
+            nodes) has_nodes=1 ;;
+        esac
         conf_set "$f" "$k" "${kv#*=}" || fail "写入实例 $n 配置失败: $f" || return 1
     done
+    if ((touch_node && !has_nodes)); then
+        old_nodes="$(conf_get "$f" nodes 2>/dev/null || true)"
+        trim_to old_nodes "$old_nodes"
+        if [[ -n "$old_nodes" ]]; then
+            conf_set "$f" nodes "" || fail "写入实例 $n 配置失败: $f" || return 1
+            printf_color "$YELLOW" "提示: 检测到原配置存在非空 nodes=%s，已自动清空 nodes= 以使 node_id/server_type 生效" "$old_nodes"
+        fi
+    fi
 }
 
 # instance_remove <name...>：结果 REMOVED 为成功移除的实例
@@ -1766,7 +1778,7 @@ im_disable() {
 }
 
 im_quick_config() {
-    local f tmp k
+    local f tmp k old_nodes=""
     printf_color "$YELLOW" "快速配置将只更新 %s 中的基础对接配置项" "$(menu_conf_path "$CUR_INSTANCE")"
     confirm "是否继续？" n || return 0
     load_parsed "$CUR_INSTANCE" || load_parsed default
@@ -1778,12 +1790,24 @@ im_quick_config() {
         for k in "${SC_KEYS[@]}"; do
             conf_set "$tmp" "$k" "${SC[$k]:-}"
         done
+        old_nodes="$(conf_get "$tmp" nodes 2>/dev/null || true)"
+        trim_to old_nodes "$old_nodes"
+        if [[ -n "$old_nodes" ]]; then
+            if ! conf_set "$tmp" nodes ""; then
+                rm -f "$tmp"
+                fail "写入 $f 失败"
+                return 1
+            fi
+        fi
         if ! cat "$tmp" >"$f"; then
             rm -f "$tmp"
             fail "写入 $f 失败"
             return 1
         fi
         rm -f "$tmp"
+        if [[ -n "$old_nodes" ]]; then
+            printf_color "$YELLOW" "提示: 检测到原配置存在非空 nodes=%s，已自动清空 nodes= 以使 node_id/server_type 生效" "$old_nodes"
+        fi
     else
         if ! mkdir -p "$(conf_dir "$CUR_INSTANCE")" || ! format_conf "$(conf_dir "$CUR_INSTANCE")" >"$f"; then
             fail "写入 $f 失败"
@@ -1959,6 +1983,9 @@ mm_switch_channel() {
         CHANNEL="dev"
         label="开发版"
     fi
+    UC_SET=1
+    UC_LAST=0
+    UC_SOGA=""
     store_save || return 1
     printf_color "$GREEN" "已切换到%s" "$label"
     confirm "是否立即按新分支更新 soga？" y || return 0
@@ -1972,7 +1999,7 @@ mm_self_update() {
 }
 
 mm_add_instance() {
-    local n i tmp
+    local n i tmp k target_conf
     if ! bin_exists; then
         println_color "$YELLOW" "soga 程序未安装，请先安装"
         confirm "是否安装 soga？" y || fail "需要先安装 soga 才能新增实例" || return 1
@@ -1989,17 +2016,52 @@ mm_add_instance() {
     load_parsed default
     wizard_run || return 1
     tmp="$(mktemp)" || return 1
-    format_conf "$(conf_dir "$n")" >"$tmp"
-    if ! store_add_instance "$n"; then
-        rm -f "$tmp"
-        fail "实例已存在"
-        return 1
+    if [[ -f "$CONF_ROOT/soga.conf" ]]; then
+        if ! cat "$CONF_ROOT/soga.conf" >"$tmp" || ! set_instance_dir "$tmp" "$(conf_dir "$n")"; then
+            rm -f "$tmp"
+            fail "生成实例配置失败"
+            return 1
+        fi
+        if conf_get "$tmp" nodes >/dev/null; then
+            if ! conf_set "$tmp" nodes ""; then
+                rm -f "$tmp"
+                fail "生成实例配置失败"
+                return 1
+            fi
+        fi
+        for k in "${SC_KEYS[@]}"; do
+            if ! conf_set "$tmp" "$k" "${SC[$k]:-}"; then
+                rm -f "$tmp"
+                fail "生成实例配置失败"
+                return 1
+            fi
+        done
+    else
+        if ! format_conf "$(conf_dir "$n")" >"$tmp"; then
+            rm -f "$tmp"
+            fail "生成实例配置失败"
+            return 1
+        fi
     fi
-    if ! store_save || ! instance_create "$n" "$tmp"; then
+    target_conf="$(conf_path "$n")"
+    if [[ -e "$target_conf" ]]; then
+        if ! mkdir -p "$(conf_dir "$n")" || ! cat "$tmp" >"$target_conf"; then
+            rm -f "$tmp"
+            fail "写入 $target_conf 失败"
+            return 1
+        fi
+        chmod 644 "$target_conf" 2>/dev/null
+    fi
+    if ! instance_create "$n" "$tmp"; then
         rm -f "$tmp"
         return 1
     fi
     rm -f "$tmp"
+    if ! store_add_instance "$n"; then
+        fail "实例已存在"
+        return 1
+    fi
+    store_save || return 1
     println_color "$GREEN" "已添加实例 $n"
 }
 
@@ -2025,10 +2087,10 @@ mm_print_instances() {
 
 main_menu() {
     local inc i cur notice channel_label resolver
-    store_load || return 1
-    refresh_cached_async
     MENU_QUIT=0
     while true; do
+        store_load || return 1
+        refresh_cached_async
         echo
         inc=0
         bin_exists && inc=1

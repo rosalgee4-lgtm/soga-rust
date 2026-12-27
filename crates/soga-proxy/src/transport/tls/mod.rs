@@ -10,21 +10,42 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 pub use direct::{DirectTlsStream, VisionDirectControl};
-pub use inbound::ech::{EchConfigEntry, EchServerInterceptor, generate_ech_keypair};
+pub use inbound::ech::{
+    EchConfigEntry, EchQuicServerConfig, EchServerInterceptor, generate_ech_keypair,
+};
 pub use inbound::{TlsInbound, TlsInboundConfig};
 pub use outbound::{TlsOutbound, TlsOutboundConfig};
 
-/// Certificate chain DER + loaded `SigningKey` used by [`TlsInbound`] to execute native
-/// RFC 9849 TLS 1.3 ECH handshakes with authentic `ServerHello.random[24..32]` `accept_confirmation`.
+/// Certificate chain DER + loaded `SigningKey` used by [`TlsInbound`] and [`EchQuicServerConfig`]
+/// to execute native RFC 9849 TLS 1.3 ECH handshakes with authentic `ServerHello.random[24..32]`
+/// `accept_confirmation`.
 #[derive(Clone, Debug)]
 pub struct EchTls13Credentials {
     pub cert_chain: Vec<CertificateDer<'static>>,
     pub signing_key: Arc<dyn rustls::sign::SigningKey>,
 }
 
-static ECH_CRED_REGISTRY: OnceLock<
-    Mutex<Vec<(Weak<rustls::ServerConfig>, EchTls13Credentials)>>,
-> = OnceLock::new();
+struct RegisteredEchCred {
+    cfg_weak: Weak<rustls::ServerConfig>,
+    resolver_weak: Weak<dyn rustls::server::ResolvesServerCert>,
+    resolver_addr: usize,
+    alpn_protocols: Vec<Vec<u8>>,
+    creds: EchTls13Credentials,
+}
+
+impl RegisteredEchCred {
+    #[inline]
+    fn is_alive(&self) -> bool {
+        self.cfg_weak.strong_count() > 0 || self.resolver_weak.strong_count() > 0
+    }
+}
+
+static ECH_CRED_REGISTRY: OnceLock<Mutex<Vec<RegisteredEchCred>>> = OnceLock::new();
+
+#[inline]
+fn cert_resolver_addr(cfg: &rustls::ServerConfig) -> usize {
+    Arc::as_ptr(&cfg.cert_resolver) as *const () as usize
+}
 
 pub fn register_ech_server_credentials(
     cfg: &Arc<rustls::ServerConfig>,
@@ -32,8 +53,35 @@ pub fn register_ech_server_credentials(
 ) {
     let reg = ECH_CRED_REGISTRY.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = reg.lock();
-    guard.retain(|(w, _)| w.strong_count() > 0);
-    guard.push((Arc::downgrade(cfg), creds));
+    guard.retain(RegisteredEchCred::is_alive);
+    guard.push(RegisteredEchCred {
+        cfg_weak: Arc::downgrade(cfg),
+        resolver_weak: Arc::downgrade(&cfg.cert_resolver),
+        resolver_addr: cert_resolver_addr(cfg),
+        alpn_protocols: cfg.alpn_protocols.clone(),
+        creds,
+    });
+}
+
+/// Convenience helper loading `key` via the `ring` provider and registering `(certs, signing_key)`
+/// against `cfg` for both TCP TLS and QUIC RFC 9849 ECH handshakes.
+pub fn register_ech_credentials_for_config(
+    cfg: &Arc<rustls::ServerConfig>,
+    certs: Vec<CertificateDer<'static>>,
+    key: &PrivateKeyDer<'static>,
+) {
+    if let Ok(signing_key) = ring_crypto_provider()
+        .key_provider
+        .load_private_key(key.clone_key())
+    {
+        register_ech_server_credentials(
+            cfg,
+            EchTls13Credentials {
+                cert_chain: certs,
+                signing_key,
+            },
+        );
+    }
 }
 
 pub fn lookup_ech_server_credentials(
@@ -41,15 +89,81 @@ pub fn lookup_ech_server_credentials(
 ) -> Option<EchTls13Credentials> {
     let reg = ECH_CRED_REGISTRY.get()?;
     let mut guard = reg.lock();
-    guard.retain(|(w, _)| w.strong_count() > 0);
-    for (w, creds) in guard.iter() {
-        if let Some(strong) = w.upgrade()
+    guard.retain(RegisteredEchCred::is_alive);
+    for entry in guard.iter().rev() {
+        if let Some(strong) = entry.cfg_weak.upgrade()
             && Arc::ptr_eq(&strong, cfg)
         {
-            return Some(creds.clone());
+            return Some(entry.creds.clone());
+        }
+    }
+    let target_resolver = cert_resolver_addr(cfg);
+    for entry in guard.iter().rev() {
+        if entry.resolver_weak.strong_count() > 0 && entry.resolver_addr == target_resolver {
+            return Some(entry.creds.clone());
         }
     }
     None
+}
+
+/// Looks up [`EchTls13Credentials`] matching `tls_cfg.cert_resolver` (surviving `ServerConfig::clone()`).
+pub fn lookup_ech_credentials_for_tls_config(
+    tls_cfg: &rustls::ServerConfig,
+) -> Option<EchTls13Credentials> {
+    let reg = ECH_CRED_REGISTRY.get()?;
+    let mut guard = reg.lock();
+    guard.retain(RegisteredEchCred::is_alive);
+    let target_resolver = cert_resolver_addr(tls_cfg);
+    for entry in guard.iter().rev() {
+        if entry.resolver_weak.strong_count() > 0 && entry.resolver_addr == target_resolver {
+            return Some(entry.creds.clone());
+        }
+    }
+    None
+}
+
+pub(crate) fn lookup_ech_credentials_by_leaf_cert_or_latest(
+    leaf_cert_der: Option<&[u8]>,
+) -> Option<(EchTls13Credentials, Vec<Vec<u8>>)> {
+    let reg = ECH_CRED_REGISTRY.get()?;
+    let mut guard = reg.lock();
+    guard.retain(RegisteredEchCred::is_alive);
+    if let Some(leaf) = leaf_cert_der {
+        for entry in guard.iter().rev() {
+            if entry
+                .creds
+                .cert_chain
+                .first()
+                .is_some_and(|c| c.as_ref() == leaf)
+            {
+                return Some((entry.creds.clone(), entry.alpn_protocols.clone()));
+            }
+        }
+    }
+    guard
+        .last()
+        .map(|entry| (entry.creds.clone(), entry.alpn_protocols.clone()))
+}
+
+pub(crate) fn registered_ech_candidate_alpns() -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = vec![
+        b"h3".to_vec(),
+        b"hq-29".to_vec(),
+        b"h2".to_vec(),
+        b"http/1.1".to_vec(),
+    ];
+    if let Some(reg) = ECH_CRED_REGISTRY.get() {
+        let mut guard = reg.lock();
+        guard.retain(RegisteredEchCred::is_alive);
+        for entry in guard.iter() {
+            for proto in &entry.alpn_protocols {
+                if !proto.is_empty() && !out.iter().any(|p| p == proto) {
+                    out.push(proto.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 #[allow(deprecated)]

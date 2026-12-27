@@ -219,7 +219,8 @@ pub struct RuleMatcher {
     domain_trie: DomainSuffixTrie,
     keyword_ac: Option<AhoCorasick>,
     regex_set: Option<RegexSet>,
-    bytes_regex_set: Option<regex::bytes::RegexSet>,
+    unicode_bytes_regex_set: Option<regex::bytes::RegexSet>,
+    raw_bytes_regex_set: Option<regex::bytes::RegexSet>,
     ip_intervals: IpIntervalSet,
     ports: PortRangeSet,
     networks: HashSet<String>,
@@ -252,6 +253,8 @@ impl RuleMatcher {
             && self.domain_trie.is_empty()
             && self.keyword_ac.is_none()
             && self.regex_set.is_none()
+            && self.unicode_bytes_regex_set.is_none()
+            && self.raw_bytes_regex_set.is_none()
             && self.ip_intervals.is_empty()
             && self.ports.is_empty()
             && self.networks.is_empty()
@@ -300,9 +303,13 @@ impl RuleMatcher {
         if payload.is_empty() {
             return false;
         }
-        self.bytes_regex_set
+        self.unicode_bytes_regex_set
             .as_ref()
             .is_some_and(|bre| bre.is_match(payload))
+            || self
+                .raw_bytes_regex_set
+                .as_ref()
+                .is_some_and(|bre| bre.is_match(payload))
     }
 
     /// Evaluates whether `input` matches any rule compiled into this [`RuleMatcher`].
@@ -374,11 +381,9 @@ impl RuleMatcher {
             }
         }
 
-        //  &: `keyword_ac` matches domain names only; packet payload DPI runs only `bytes_regex_set`.
+        // `keyword_ac` matches domain names only; packet payload DPI runs only `unicode_bytes_regex_set` and `raw_bytes_regex_set`.
         if let Some(payload) = input.payload
-            && !payload.is_empty()
-            && let Some(ref bre) = self.bytes_regex_set
-            && bre.is_match(payload)
+            && self.matches_payload_regex(payload)
         {
             return true;
         }
@@ -632,87 +637,80 @@ impl RuleMatcherBuilder {
             )
         };
 
-        let (regex_set, bytes_regex_set) = if self.regexes.is_empty() {
-            (None, None)
+        let (regex_set, unicode_bytes_regex_set, raw_bytes_regex_set) = if self.regexes.is_empty() {
+            (None, None, None)
         } else {
-            // Filter out any malformed individual regex so one bad line in a panel rule never bricks the entire node!
-            let mut valid_patterns = Vec::with_capacity(self.regexes.len());
+            // Validate domain (UTF-8 string) regexes and packet-payload (bytes) regexes independently so
+            // raw single-byte patterns such as `(?-u)[\x80-\xff]` or `\xff` are never rejected upfront by
+            // UTF-8 string `regex::RegexBuilder`, while Unicode patterns such as `[中文]` compile into
+            // `unicode_bytes_regex_set` (`.unicode(true)`) and raw high-byte patterns compile into
+            // `raw_bytes_regex_set` (`.unicode(false)`).
+            let mut domain_valid_patterns = Vec::with_capacity(self.regexes.len());
+            let mut unicode_bytes_patterns = Vec::with_capacity(self.regexes.len());
+            let mut raw_bytes_patterns = Vec::with_capacity(self.regexes.len());
+
             for pat in self.regexes {
-                match regex::RegexBuilder::new(&pat)
+                let domain_ok = regex::RegexBuilder::new(&pat)
                     .case_insensitive(true)
                     .size_limit(16 * 1024 * 1024)
                     .build()
-                {
-                    Ok(_) => valid_patterns.push(pat),
-                    Err(err) => {
-                        warn!(pattern = %pat, error = %err, "skipping invalid rule regexp");
+                    .is_ok();
+                if domain_ok {
+                    domain_valid_patterns.push(pat.clone());
+                }
+
+                let prefer_raw =
+                    contains_raw_high_hex_escape(&pat) || contains_disable_unicode_flag(&pat);
+                let primary_ok = regex::bytes::RegexBuilder::new(&pat)
+                    .case_insensitive(true)
+                    .unicode(!prefer_raw)
+                    .size_limit(16 * 1024 * 1024)
+                    .build()
+                    .is_ok();
+
+                if primary_ok {
+                    if prefer_raw {
+                        raw_bytes_patterns.push(pat);
+                    } else {
+                        unicode_bytes_patterns.push(pat);
+                    }
+                } else {
+                    match regex::bytes::RegexBuilder::new(&pat)
+                        .case_insensitive(true)
+                        .unicode(prefer_raw)
+                        .size_limit(16 * 1024 * 1024)
+                        .build()
+                    {
+                        Ok(_) => {
+                            if prefer_raw {
+                                unicode_bytes_patterns.push(pat);
+                            } else {
+                                raw_bytes_patterns.push(pat);
+                            }
+                        }
+                        Err(err) => {
+                            if !domain_ok {
+                                warn!(pattern = %pat, error = %err, "skipping invalid rule regexp");
+                            }
+                        }
                     }
                 }
             }
 
-            if valid_patterns.is_empty() {
-                (None, None)
+            let rset = if domain_valid_patterns.is_empty() {
+                None
             } else {
-                let rset = RegexSetBuilder::new(&valid_patterns)
-                    .case_insensitive(true)
-                    .dfa_size_limit(256 * 1024 * 1024)
-                    .size_limit(64 * 1024 * 1024)
-                    .build()?;
-                let bset = match regex::bytes::RegexSetBuilder::new(&valid_patterns)
-                    .case_insensitive(true)
-                    .unicode(true)
-                    .dfa_size_limit(256 * 1024 * 1024)
-                    .size_limit(64 * 1024 * 1024)
-                    .build()
-                {
-                    Ok(set) => Some(set),
-                    Err(batch_err) => {
-                        let mut bytes_valid = Vec::with_capacity(valid_patterns.len());
-                        for pat in &valid_patterns {
-                            match regex::bytes::RegexBuilder::new(pat)
-                                .case_insensitive(true)
-                                .unicode(true)
-                                .size_limit(16 * 1024 * 1024)
-                                .build()
-                            {
-                                Ok(_) => bytes_valid.push(pat.as_str()),
-                                Err(err) => {
-                                    warn!(
-                                        pattern = %pat,
-                                        error = %err,
-                                        "skipping invalid packet payload regexp"
-                                    );
-                                }
-                            }
-                        }
-                        if bytes_valid.is_empty() {
-                            warn!(
-                                error = %batch_err,
-                                "failed to compile packet payload RegexSet"
-                            );
-                            None
-                        } else {
-                            match regex::bytes::RegexSetBuilder::new(&bytes_valid)
-                                .case_insensitive(true)
-                                .unicode(true)
-                                .dfa_size_limit(256 * 1024 * 1024)
-                                .size_limit(64 * 1024 * 1024)
-                                .build()
-                            {
-                                Ok(set) => Some(set),
-                                Err(err) => {
-                                    warn!(
-                                        error = %err,
-                                        "failed to compile filtered packet payload RegexSet"
-                                    );
-                                    None
-                                }
-                            }
-                        }
-                    }
-                };
-                (Some(rset), bset)
-            }
+                Some(
+                    RegexSetBuilder::new(&domain_valid_patterns)
+                        .case_insensitive(true)
+                        .dfa_size_limit(256 * 1024 * 1024)
+                        .size_limit(64 * 1024 * 1024)
+                        .build()?,
+                )
+            };
+            let ubset = compile_bytes_regex_set(&unicode_bytes_patterns, true);
+            let rbset = compile_bytes_regex_set(&raw_bytes_patterns, false);
+            (rset, ubset, rbset)
         };
 
         Ok(RuleMatcher {
@@ -721,7 +719,8 @@ impl RuleMatcherBuilder {
             domain_trie: self.domain_trie,
             keyword_ac,
             regex_set,
-            bytes_regex_set,
+            unicode_bytes_regex_set,
+            raw_bytes_regex_set,
             ip_intervals: self.ip_intervals,
             ports: self.ports,
             networks: self.networks,
@@ -769,6 +768,83 @@ fn split_rule_prefix(s: &str) -> Option<(String, &str)> {
 fn looks_like_regex(s: &str) -> bool {
     s.bytes()
         .any(|b| matches!(b, b'^' | b'$' | b'\\' | b'(' | b')' | b'[' | b']' | b'|' | b'+' | b'?' | b'*'))
+}
+
+fn compile_bytes_regex_set(
+    patterns: &[String],
+    unicode: bool,
+) -> Option<regex::bytes::RegexSet> {
+    if patterns.is_empty() {
+        return None;
+    }
+    match regex::bytes::RegexSetBuilder::new(patterns)
+        .case_insensitive(true)
+        .unicode(unicode)
+        .dfa_size_limit(256 * 1024 * 1024)
+        .size_limit(64 * 1024 * 1024)
+        .build()
+    {
+        Ok(set) => Some(set),
+        Err(err) => {
+            warn!(
+                unicode,
+                error = %err,
+                "failed to compile packet payload RegexSet"
+            );
+            None
+        }
+    }
+}
+
+/// Detects unescaped single-byte high hex escapes (`\x80`..`\xff`, excluding braced Unicode `\x{...}`)
+/// that must be compiled with `.unicode(false)` so they match raw binary octets `128..=255` instead
+/// of multi-byte UTF-8 code points.
+fn contains_raw_high_hex_escape(pat: &str) -> bool {
+    let bytes = pat.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 3 < bytes.len()
+                && bytes[i + 1] == b'x'
+                && matches!(bytes[i + 2], b'8'..=b'9' | b'a'..=b'f' | b'A'..=b'F')
+                && bytes[i + 3].is_ascii_hexdigit()
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detects explicit inline flags disabling Unicode mode (such as `(?-u)` or `(?i-u:...)`).
+fn contains_disable_unicode_flag(pat: &str) -> bool {
+    let bytes = pat.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'(' && bytes[i + 1] == b'?' {
+            let mut j = i + 2;
+            let mut after_minus = false;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'-' => after_minus = true,
+                    b'u' if after_minus => return true,
+                    b'i' | b'm' | b's' | b'U' | b'R' | b'x' | b'u' => {}
+                    b')' | b':' => break,
+                    _ => break,
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -971,5 +1047,51 @@ mod tests {
             "sibling detect_packet regex rules must remain active alongside [中文] and invalid regex"
         );
         assert!(!matcher.matches_payload_regex(b"harmless ascii payload"));
+    }
+
+    #[test]
+    fn test_raw_high_byte_and_disable_unicode_packet_regex_coexist_with_unicode_rules() {
+        // Pure `(?-u)[\x80-\xff]` matcher must not be discarded by UTF-8 string pre-filtering
+        // and must report `!is_empty()`.
+        let raw_only = RuleMatcher::compile(
+            [r"regexp:(?-u)^[\x80-\xff]{2}$"],
+            None,
+            BareRuleMode::DomainSuffix,
+        )
+        .unwrap();
+        assert!(!raw_only.is_empty());
+        assert!(raw_only.matches_payload_regex(&[0x80, 0xff]));
+        assert!(!raw_only.matches_payload_regex(b"ab"));
+
+        // Combined matcher mixing unprefixed raw hex escapes (`[\x80-\xff]`, `\xfe\xff`),
+        // explicit `(?-u)`, UTF-8 Chinese character classes (`[中文]`), and domain regexes.
+        let combined = RuleMatcher::compile(
+            [
+                r"regexp:^raw-hdr-[\x80-\xff]$",
+                r"regexp:\xfe\xffmagic",
+                r"regexp:(?-u)bin-\x9a+",
+                "regexp:[中文]{2}载荷",
+                r"regexp:^api-[0-9]+\.example\.org$",
+            ],
+            None,
+            BareRuleMode::DomainSuffix,
+        )
+        .unwrap();
+
+        // Single raw high byte (128..=255) matches directly without UTF-8 2-byte encoding
+        assert!(combined.matches_payload_regex(b"raw-hdr-\x80"));
+        assert!(combined.matches_payload_regex(b"raw-hdr-\xff"));
+        assert!(!combined.matches_payload_regex(b"raw-hdr-A"));
+        assert!(combined.matches_payload_regex(b"\x00\xfe\xffMAGIC\x00"));
+        assert!(combined.matches_payload_regex(b"prefix-BIN-\x9a\x9a-suffix"));
+
+        // UTF-8 Chinese character class still matches inside binary packets
+        let mut cn_pkt = vec![0x99, 0x00];
+        cn_pkt.extend_from_slice("中文载荷".as_bytes());
+        assert!(combined.matches_payload_regex(&cn_pkt));
+
+        // Domain regex continues matching UTF-8 domains normally
+        assert!(combined.matches_domain("api-7.example.org"));
+        assert!(!combined.matches_domain("safe.example.org"));
     }
 }

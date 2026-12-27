@@ -90,18 +90,23 @@ impl RedisTcpLimiter {
     }
 
     /// Attempts an $O(1)$ admission check against cached global TCP counts.
+    ///
+    /// Even when `self.is_paused()` is `true` (transient Redis circuit-breaker outage) or `tcp_limit == 0`,
+    /// `local_tcp_count` is still incremented on open and decremented on `Drop` so that when Redis
+    /// recovers, the very next `sync_once()` reports all active TCP connections established during the outage.
     pub fn try_acquire(
         self: &Arc<Self>,
         user_id: u32,
         tcp_limit: u32,
     ) -> Result<RedisTcpPermit, LimitRejectReason> {
-        if user_id == 0 || tcp_limit == 0 || self.is_paused() {
+        if user_id == 0 {
             return Ok(RedisTcpPermit {
                 limiter: None,
                 user_id: 0,
             });
         }
 
+        let paused = self.is_paused();
         let now = Instant::now();
         let mut entry = self.users.entry(user_id).or_insert(UserTcpSlot {
             local_tcp_count: 0,
@@ -109,11 +114,13 @@ impl RedisTcpLimiter {
             last_active: now,
         });
 
-        let total = entry
-            .local_tcp_count
-            .saturating_add(entry.remote_tcp_count);
-        if total >= tcp_limit {
-            return Err(LimitRejectReason::GlobalTcpLimit);
+        if !paused && tcp_limit > 0 {
+            let total = entry
+                .local_tcp_count
+                .saturating_add(entry.remote_tcp_count);
+            if total >= tcp_limit {
+                return Err(LimitRejectReason::GlobalTcpLimit);
+            }
         }
 
         entry.local_tcp_count = entry.local_tcp_count.saturating_add(1);
@@ -249,14 +256,19 @@ impl RedisTcpLimiter {
         let lim_ping = Arc::clone(self);
         let cancel_ping = cancel.clone();
         handles.push(tokio::spawn(async move {
-            let _ = lim_ping.redis.probe_hsetex("tcp", PROBE_KEY_TCP).await;
+            if lim_ping.redis.probe_hsetex("tcp", PROBE_KEY_TCP).await.is_ok() {
+                let _ = lim_ping.sync_once().await;
+            }
             let mut ticker = tokio::time::interval(REDIS_PING_INTERVAL);
             ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = cancel_ping.cancelled() => break,
                     _ = ticker.tick() => {
-                        let _ = lim_ping.redis.health_check_ping("tcp", PROBE_KEY_TCP).await;
+                        let was_paused = lim_ping.is_paused();
+                        if lim_ping.redis.health_check_ping("tcp", PROBE_KEY_TCP).await && was_paused {
+                            let _ = lim_ping.sync_once().await;
+                        }
                     }
                 }
             }
@@ -449,6 +461,77 @@ mod tests {
         let pong: String = redis::cmd("PING").query_async(&mut conn).await.unwrap();
         assert_eq!(pong, "PONG");
 
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_redis_tcp_tracks_local_conns_while_paused_and_syncs_upon_recovery() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (reported_tx, reported_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (rh, mut wh) = sock.into_split();
+            let mut reader = BufReader::new(rh);
+            let mut tx_opt = Some(reported_tx);
+            while let Some(cmd) = read_resp2_cmd(&mut reader).await {
+                match cmd[0].to_ascii_uppercase().as_str() {
+                    "CLIENT" | "SELECT" => wh.write_all(b"+OK\r\n").await.unwrap(),
+                    "HSETEX" => {
+                        // HSETEX soga_tcp_55 EX 10 FIELDS 1 <instance_id> <count>
+                        if cmd[1] == "soga_tcp_55"
+                            && let Some(tx) = tx_opt.take()
+                        {
+                            let _ = tx.send(cmd[7].clone());
+                        }
+                        wh.write_all(b":1\r\n").await.unwrap();
+                    }
+                    "HGETALL" => {
+                        wh.write_all(b"*0\r\n").await.unwrap();
+                        break;
+                    }
+                    "PING" => wh.write_all(b"+PONG\r\n").await.unwrap(),
+                    _ => wh.write_all(b"+OK\r\n").await.unwrap(),
+                }
+            }
+        });
+
+        let conf = RedisTcpLimitConf {
+            enable: true,
+            addr: addr.to_string(),
+            password: String::new(),
+            db: 0,
+            tls: false,
+        };
+        let limiter = RedisTcpLimiter::new(&conf).unwrap();
+
+        // Simulate Redis outage (`paused = true`): open 3 connections, close 1 -> 2 remain active!
+        limiter.redis.set_paused(true);
+        assert!(limiter.is_paused());
+        let p1 = limiter.try_acquire(55, 2).expect("paused fail-open 1");
+        let p2 = limiter.try_acquire(55, 2).expect("paused fail-open 2");
+        let p3 = limiter
+            .try_acquire(55, 2)
+            .expect("paused skips global check so local limiter decides");
+        drop(p3);
+        assert_eq!(limiter.cached_global_tcp_count(55), 2);
+
+        // Recover Redis via PING probe and run `sync_once()` -> must report exact live count `2`!
+        assert!(
+            limiter
+                .redis
+                .health_check_ping("tcp", PROBE_KEY_TCP)
+                .await
+        );
+        assert!(!limiter.is_paused());
+        limiter.sync_once().await.unwrap();
+
+        let synced_count = reported_rx.await.unwrap();
+        assert_eq!(synced_count, "2");
+
+        drop((p1, p2));
+        assert_eq!(limiter.cached_global_tcp_count(55), 0);
         server.await.unwrap();
     }
 }

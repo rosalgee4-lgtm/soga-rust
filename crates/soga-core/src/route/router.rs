@@ -214,6 +214,7 @@ pub(crate) struct CompiledRouteTable {
     default_out: Arc<dyn OutboundConnector>,
     default_out_name: String,
     default_is_direct: bool,
+    default_has_fixed_or_redirect_server: bool,
     default_dns_strategy: DnsStrategy,
     health_cancel: CancellationToken,
     _health_tasks: Vec<JoinHandle<()>>,
@@ -233,11 +234,22 @@ impl Drop for CompiledRouteTable {
 pub struct SelectedRoute {
     pub connector: Arc<dyn OutboundConnector>,
     pub is_direct: bool,
+    pub has_fixed_or_redirect_server: bool,
     pub name: String,
     pub dns_strategy: DnsStrategy,
 }
 
 impl SelectedRoute {
+    #[inline]
+    pub fn is_direct(&self) -> bool {
+        self.is_direct
+    }
+
+    #[inline]
+    pub fn has_fixed_or_redirect_server(&self) -> bool {
+        self.has_fixed_or_redirect_server
+    }
+
     #[inline]
     pub fn dns_strategy(&self) -> DnsStrategy {
         self.dns_strategy
@@ -307,6 +319,7 @@ impl Router {
                 default_out: global_direct,
                 default_out_name: "direct".to_string(),
                 default_is_direct: true,
+                default_has_fixed_or_redirect_server: false,
                 default_dns_strategy: conf.dns.dns_strategy,
                 health_cancel,
                 _health_tasks: Vec::new(),
@@ -459,9 +472,16 @@ impl Router {
         }
 
         // 3. Resolve optional `default_out`
-        let (default_out, default_out_name, default_is_direct, default_dns_strategy): (
+        let (
+            default_out,
+            default_out_name,
+            default_is_direct,
+            default_has_fixed_or_redirect_server,
+            default_dns_strategy,
+        ): (
             Arc<dyn OutboundConnector>,
             String,
+            bool,
             bool,
             DnsStrategy,
         ) = if has_explicit_default_out {
@@ -473,12 +493,14 @@ impl Router {
                     health_targets.push(Arc::clone(&found));
                 }
                 let is_dir = found.is_direct();
+                let has_fixed_srv = found.has_fixed_or_redirect_server();
                 let out_name = found.name().to_string();
                 let strat = found.dns_strategy();
                 (
                     found as Arc<dyn OutboundConnector>,
                     out_name,
                     is_dir,
+                    has_fixed_srv,
                     strat,
                 )
             } else {
@@ -489,6 +511,7 @@ impl Router {
                 global_direct,
                 "direct".to_string(),
                 true,
+                false,
                 conf.dns.dns_strategy,
             )
         };
@@ -508,6 +531,7 @@ impl Router {
             default_out,
             default_out_name,
             default_is_direct,
+            default_has_fixed_or_redirect_server,
             default_dns_strategy,
             health_cancel,
             _health_tasks: health_tasks,
@@ -609,11 +633,13 @@ impl Router {
                 && let Some(chosen) = entry.select_backend(client_ip, user_id, is_udp)
             {
                 let is_dir = chosen.is_direct();
+                let has_fixed_or_redirect_server = chosen.has_fixed_or_redirect_server();
                 let name = chosen.name().to_string();
                 let dns_strategy = chosen.dns_strategy();
                 return Some(SelectedRoute {
                     connector: chosen as Arc<dyn OutboundConnector>,
                     is_direct: is_dir,
+                    has_fixed_or_redirect_server,
                     name,
                     dns_strategy,
                 });
@@ -666,6 +692,7 @@ impl Router {
         SelectedRoute {
             connector: Arc::clone(&snap.default_out),
             is_direct: snap.default_is_direct,
+            has_fixed_or_redirect_server: snap.default_has_fixed_or_redirect_server,
             name: snap.default_out_name.clone(),
             dns_strategy: snap.default_dns_strategy,
         }

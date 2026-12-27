@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -13,10 +14,12 @@ use tracing::warn;
 use crate::access_log::AccessLogRecord;
 use crate::access_log::sink::{AccessLogSink, SinkBoxFuture};
 
-const CH_CHANNEL_CAPACITY: usize = 8_192; // 0x2000 in services bootstrap
+const CH_CHANNEL_CAPACITY: usize = 8_192;
 const CH_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// 60-second failure cooldown preventing DDL storms when ClickHouse is unreachable.
 pub const CH_DDL_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+/// Bounded retry queue capacity (`10,000` records) for failed ClickHouse access-log batches.
+pub const CH_RETRY_QUEUE_CAP: usize = 10_000;
 
 enum ChWorkerCmd {
     Record(AccessLogRecord),
@@ -113,6 +116,8 @@ struct ClickHouseClientState {
     batch_size: usize,
     ddl_ready: bool,
     last_ddl_failure: Option<Instant>,
+    retry_queue: VecDeque<AccessLogRecord>,
+    retry_queue_cap: usize,
 }
 
 impl ClickHouseClientState {
@@ -159,6 +164,8 @@ impl ClickHouseClientState {
             batch_size,
             ddl_ready: !conf.clickhouse_auto_create,
             last_ddl_failure: None,
+            retry_queue: VecDeque::new(),
+            retry_queue_cap: CH_RETRY_QUEUE_CAP,
         })
     }
 
@@ -211,35 +218,76 @@ impl ClickHouseClientState {
         true
     }
 
-    async fn flush_batch(&mut self, batch: &mut Vec<AccessLogRecord>) {
-        if batch.is_empty() {
+    #[inline]
+    fn has_pending_retries(&self) -> bool {
+        !self.retry_queue.is_empty()
+    }
+
+    fn enqueue_retry_records(&mut self, records: impl IntoIterator<Item = AccessLogRecord>) {
+        if self.retry_queue_cap == 0 {
             return;
         }
-        let records = std::mem::take(batch);
-        if !self.ensure_ddl().await {
+        for rec in records {
+            self.retry_queue.push_back(rec);
+        }
+        if self.retry_queue.len() > self.retry_queue_cap {
+            let dropped = self.retry_queue.len() - self.retry_queue_cap;
+            for _ in 0..dropped {
+                self.retry_queue.pop_front();
+            }
             warn!(
-                "clickhouse DDL not ready, dropped {} access log records",
-                records.len()
+                "clickhouse access log retry queue exceeded capacity ({}), dropped {dropped} oldest records",
+                self.retry_queue_cap
             );
+        }
+    }
+
+    async fn flush_batch(&mut self, batch: &mut Vec<AccessLogRecord>) {
+        if batch.is_empty() && self.retry_queue.is_empty() {
+            return;
+        }
+        if !self.ensure_ddl().await {
+            let incoming = std::mem::take(batch);
+            let count = incoming.len();
+            self.enqueue_retry_records(incoming);
+            if count > 0 {
+                warn!(
+                    "clickhouse DDL not ready, buffered {count} access log records for retry (queued: {})",
+                    self.retry_queue.len()
+                );
+            }
             return;
         }
 
-        match encode_clickhouse_insert_payload(&self.database, &self.table, &records) {
-            Ok(body) => {
-                if let Err(err) = self.post_sql_body(body).await {
-                    // template at (xref)
+        let mut all_records = Vec::with_capacity(self.retry_queue.len() + batch.len());
+        all_records.extend(self.retry_queue.drain(..));
+        all_records.append(batch);
+
+        let chunk_size = self.batch_size.max(1_000);
+        let mut offset = 0usize;
+        while offset < all_records.len() {
+            let end = (offset + chunk_size).min(all_records.len());
+            let slice = &all_records[offset..end];
+            match encode_clickhouse_insert_payload(&self.database, &self.table, slice) {
+                Ok(body) => {
+                    if let Err(err) = self.post_sql_body(body).await {
+                        // template at (xref)
+                        warn!(
+                            "write {} access log records to clickhouse failed: {err:#}",
+                            slice.len()
+                        );
+                        self.enqueue_retry_records(all_records.into_iter().skip(offset));
+                        break;
+                    }
+                }
+                Err(err) => {
                     warn!(
                         "write {} access log records to clickhouse failed: {err:#}",
-                        records.len()
+                        slice.len()
                     );
                 }
             }
-            Err(err) => {
-                warn!(
-                    "write {} access log records to clickhouse failed: {err:#}",
-                    records.len()
-                );
-            }
+            offset = end;
         }
     }
 }
@@ -298,7 +346,7 @@ impl ClickHouseAccessLogSink {
                         }
                     }
                     _ = ticker.tick() => {
-                        if !buffer.is_empty() {
+                        if !buffer.is_empty() || state.has_pending_retries() {
                             state.flush_batch(&mut buffer).await;
                         }
                         let n_dropped = dropped_worker.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -351,5 +399,146 @@ impl AccessLogSink for ClickHouseAccessLogSink {
                 let _ = h.await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use parking_lot::Mutex;
+    use soga_config::{CliArgs, load_with_env};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_record(uid: u32) -> AccessLogRecord {
+        AccessLogRecord {
+            timestamp_unix: 1_777_000_000 + i64::from(uid),
+            network: "tcp".to_owned(),
+            node_id: 1,
+            user_id: uid,
+            user_ip: "203.0.113.10".to_owned(),
+            host: format!("u{uid}.example.com"),
+            dest_ip: "1.1.1.1".to_owned(),
+            dest_port: 443,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_clickhouse_bounded_retry_queue_buffers_on_failure_evicts_oldest_and_flushes_on_recovery() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fail_insert = Arc::new(AtomicBool::new(true));
+        let fail_insert_srv = Arc::clone(&fail_insert);
+        let received_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_srv = Arc::clone(&received_bodies);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let should_fail = fail_insert_srv.load(Ordering::SeqCst);
+                let out = Arc::clone(&received_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 1024];
+                    let mut body_start = None;
+                    let mut total_expected = None;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if total_expected.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            body_start = Some(pos + 4);
+                            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                            let clen = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            total_expected = Some(pos + 4 + clen);
+                        }
+                        if let Some(exp) = total_expected
+                            && buf.len() >= exp
+                        {
+                            break;
+                        }
+                    }
+                    if should_fail {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                            )
+                            .await;
+                    } else {
+                        if let (Some(bs), Some(te)) = (body_start, total_expected) {
+                            out.lock()
+                                .push(String::from_utf8_lossy(&buf[bs..te]).into_owned());
+                        }
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let conf_str = format!(
+            "node_id=1\n\
+             access_log_enable=true\n\
+             access_log_mode=clickhouse\n\
+             access_log_clickhouse_addr={addr}\n\
+             access_log_clickhouse_database=soga_logs\n\
+             access_log_clickhouse_table=conn_events\n\
+             access_log_clickhouse_auto_create=false"
+        );
+        let conf = load_with_env(&CliArgs::default(), Some(&conf_str), &[]).unwrap();
+        let mut state = ClickHouseClientState::from_conf(&conf.access_log).unwrap();
+        state.retry_queue_cap = 2;
+
+        // 1. ClickHouse returns 503 -> [u1, u2] buffered in retry_queue
+        let mut b1 = vec![sample_record(1), sample_record(2)];
+        state.flush_batch(&mut b1).await;
+        assert!(b1.is_empty());
+        assert_eq!(state.retry_queue.len(), 2);
+
+        // 2. Another record [u3] fails while queue is at cap=2 -> oldest [u1] is evicted, [u2, u3] kept
+        let mut b2 = vec![sample_record(3)];
+        state.flush_batch(&mut b2).await;
+        assert_eq!(state.retry_queue.len(), 2);
+        assert_eq!(state.retry_queue[0].user_id, 2);
+        assert_eq!(state.retry_queue[1].user_id, 3);
+
+        // 3. ClickHouse recovers -> cached [u2, u3] are prioritized ahead of new [u4]
+        fail_insert.store(false, Ordering::SeqCst);
+        let mut b3 = vec![sample_record(4)];
+        state.flush_batch(&mut b3).await;
+        assert!(!state.has_pending_retries());
+
+        let payloads = received_bodies.lock();
+        assert_eq!(payloads.len(), 1);
+        let pos_u2 = payloads[0].find(r#""user_id":2"#).expect("u2 delivered");
+        let pos_u3 = payloads[0].find(r#""user_id":3"#).expect("u3 delivered");
+        let pos_u4 = payloads[0].find(r#""user_id":4"#).expect("u4 delivered");
+        assert!(
+            pos_u2 < pos_u3 && pos_u3 < pos_u4,
+            "cached retry records must precede new records: {}",
+            payloads[0]
+        );
+        assert!(!payloads[0].contains(r#""user_id":1"#));
+
+        srv.abort();
     }
 }

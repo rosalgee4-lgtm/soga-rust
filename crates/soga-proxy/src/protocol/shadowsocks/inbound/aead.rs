@@ -18,8 +18,8 @@ use super::ERR_SS_IP_FORBIDDEN;
 use crate::buffer::SlidingReadBuf;
 use crate::candidates::{
     BanTracker, InflightIpMap, InflightRole, TRIAL_CANCEL_POLL_STRIDE,
-    acquire_trial_permit_within_deadline, global_trial_semaphore, is_uid_excluded,
-    recv_inflight_leader_uid,
+    acquire_trial_permit_within_deadline, acquire_udp_trial_permit_within_deadline,
+    global_udp_trial_semaphore, is_uid_excluded, recv_inflight_leader_uid,
 };
 use crate::chain::AuthFailedWithStream;
 use crate::ip_cache::IpUserCache;
@@ -464,7 +464,7 @@ fn try_decrypt_aead_udp_user(
 
 /// Asynchronously trial-decrypts a classic Shadowsocks AEAD UDP packet (`[Salt || AEAD(SOCKS5Addr || Payload)]`)
 /// using `BanTracker` + `IpUserCache` 64-UID MRU fast-path + `InflightIpMap` Singleflight +
-/// `acquire_trial_permit_within_deadline()` + `spawn_blocking`.
+/// `acquire_udp_trial_permit_within_deadline()` + `spawn_blocking`.
 pub async fn decrypt_aead_udp_packet_async(
     kind: AeadCipherKind,
     snap: Arc<SsAeadUserSnapshot>,
@@ -521,8 +521,8 @@ pub async fn decrypt_aead_udp_packet_async(
         },
     };
 
-    // Stage 6 & Stage 7: Timer-free trial semaphore acquisition.
-    let Some(permit) = acquire_trial_permit_within_deadline().await else {
+    // Stage 6 & Stage 7: Timer-free dedicated UDP trial semaphore acquisition.
+    let Some(permit) = acquire_udp_trial_permit_within_deadline().await else {
         if let Some(guard) = leader_guard.take() {
             guard.finish(None);
         }
@@ -631,7 +631,7 @@ pub fn decrypt_aead_udp_packet(
         }
     }
 
-    let _permit = global_trial_semaphore()
+    let _permit = global_udp_trial_semaphore()
         .try_acquire()
         .map_err(|_| anyhow!("shadowsocks aead udp trial semaphore busy"))?;
 
@@ -690,4 +690,118 @@ pub fn encrypt_aead_udp_packet(
         cipher.seal_in_place_separate_tag(&zero_nonce[..nonce_len], &[], &mut out[body_start..])?;
     out.extend_from_slice(&tag);
     Ok(out.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::candidates::BanConfig;
+    use crate::protocol::shadowsocks::stream::SsStream;
+    use crate::user::PanelCredential;
+
+    #[tokio::test]
+    async fn test_ss_aead_udp_trial_semaphore_isolation_never_blocks_tcp_login() {
+        let kind = AeadCipherKind::Aes128Gcm;
+        let users = vec![ProxyUser {
+            id: 42,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("ss-iso-secret".to_string()),
+        }];
+        let snap = Arc::new(SsAeadUserSnapshot::from_users(&users, kind, None));
+        let replay = ShardedBloomReplayFilter::with_capacity(1024);
+        let ip_cache = Arc::new(IpUserCache::new(Duration::from_secs(60)));
+        let inflight = InflightIpMap::new();
+        let ban = Arc::new(BanTracker::new(BanConfig::default()));
+
+        // Saturate 100% of `global_udp_trial_semaphore()` permits (simulating forged-IP UDP garbage flood).
+        let udp_sem = global_udp_trial_semaphore();
+        let mut held_udp_permits = Vec::new();
+        while let Ok(p) = udp_sem.clone().try_acquire_owned() {
+            held_udp_permits.push(p);
+        }
+
+        // Uncached TCP AEAD handshake MUST still authenticate immediately via independent `TRIAL_SEMAPHORE`!
+        let (cli_raw, srv_raw) = tokio::io::duplex(4096);
+        let master_key = snap.by_uid[&42].master_key.clone();
+        let cli_task = tokio::spawn(async move {
+            let salt = vec![0x77u8; kind.salt_len()];
+            let mut hdr = BytesMut::new();
+            TargetAddr::new("1.1.1.1", 80)
+                .encode_socks5(&mut hdr)
+                .unwrap();
+            let mut cli_ss =
+                SsStream::new_aead_client(Box::new(cli_raw), kind, master_key, &salt, &hdr)
+                    .unwrap();
+            cli_ss.write_all(b"GET /").await.unwrap();
+            cli_ss.flush().await.unwrap();
+            cli_ss
+        });
+
+        let tcp_meta = ConnectionMeta::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 50000),
+            "tcp",
+        );
+        let tcp_outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_aead_tcp_stream(
+                kind,
+                Arc::clone(&snap),
+                &replay,
+                &ip_cache,
+                &inflight,
+                &ban,
+                Box::new(srv_raw),
+                tcp_meta,
+            ),
+        )
+        .await
+        .expect("TCP trial decryption must never starve when UDP trial semaphore is saturated")
+        .unwrap();
+
+        // Release held UDP permits right after proving TCP succeeded while UDP semaphore had 0 permits.
+        drop(held_udp_permits);
+
+        match tcp_outcome {
+            InboundOutcome::Stream { mut stream, meta } => {
+                assert_eq!(meta.user_id, Some(42));
+                assert_eq!(meta.target, Some(TargetAddr::new("1.1.1.1", 80)));
+                let mut req = [0u8; 5];
+                stream.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req, b"GET /");
+            }
+            _ => panic!("expected authenticated TCP SsStream"),
+        }
+        let _ = cli_task.await.unwrap();
+
+        // Also verify uncached `decrypt_aead_udp_packet_async` succeeds on the UDP trial semaphore.
+        let udp_pkt = encrypt_aead_udp_packet(
+            kind,
+            &snap.by_uid[&42].master_key,
+            &TargetAddr::new("8.8.8.8", 53),
+            b"udp-dns",
+        )
+        .unwrap();
+        let uncached_udp_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        let (uid, dst, body) = decrypt_aead_udp_packet_async(
+            kind,
+            snap,
+            &ip_cache,
+            &inflight,
+            &ban,
+            uncached_udp_ip,
+            udp_pkt,
+        )
+        .await
+        .unwrap();
+        assert_eq!(uid, 42);
+        assert_eq!(dst, TargetAddr::new("8.8.8.8", 53));
+        assert_eq!(&body[..], b"udp-dns");
+    }
 }

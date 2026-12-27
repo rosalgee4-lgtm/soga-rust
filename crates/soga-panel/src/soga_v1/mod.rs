@@ -13,7 +13,10 @@ use crate::soga_v1::user::{
     SogaV1AliveIpPayload, SogaV1AuditLogPayload, SogaV1StatusPayload, SogaV1TrafficPayload,
     UsagePair, check_post_response, parse_full_pull,
 };
-use crate::{NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, validate_webapi_base};
+use crate::{
+    NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, join_panel_endpoint,
+    validate_webapi_base,
+};
 
 /// Native `soga-v1` RESTful WebAPI client supporting all **9/9** `ServerType` protocols.
 #[derive(Clone, Debug)]
@@ -56,8 +59,8 @@ impl SogaV1Panel {
         }
     }
 
-    fn endpoint_url(&self, action: &str) -> Result<Url> {
-        Ok(self.base_url.join(&format!("api/v1/{action}"))?)
+    pub(crate) fn endpoint_url(&self, action: &str) -> Result<Url> {
+        join_panel_endpoint(&self.base_url, &format!("api/v1/{action}"))
     }
 
     fn build_headers(&self, node_id: u32, server_type: ServerType) -> Result<HeaderMap> {

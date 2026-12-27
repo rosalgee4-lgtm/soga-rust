@@ -15,7 +15,7 @@ use super::{SsrCipher, SsrProtocol};
 use super::aes128::{
     AuthAes128Codec, decode_aes128_udp_client, encode_aes128_udp_client,
 };
-use super::auth::md5_user_key;
+use super::auth::aes128_user_key;
 use super::chain::{
     SSR_CHAIN_DEFAULT_OVERHEAD, SSR_CHAIN_DEFAULT_TCP_MSS, decode_chain_udp_client,
     encode_chain_client_handshake, encode_chain_udp_body,
@@ -176,12 +176,12 @@ impl SsrOutbound {
             SsrProtocol::AuthAes128Md5 | SsrProtocol::AuthAes128Sha1 => {
                 let mac_kind = cfg.protocol.aes128_mac_kind().unwrap();
                 let conn_id = self.state.next_connection_id();
-                let user_md5_key = md5_user_key(&cfg.user_password);
+                let user_key = aes128_user_key(mac_kind, &cfg.user_password);
                 let codec = AuthAes128Codec::new(
                     mac_kind,
                     &[],
                     inner_client_iv,
-                    &user_md5_key,
+                    &user_key,
                     1,
                     1,
                 );
@@ -197,7 +197,7 @@ impl SsrOutbound {
                 (
                     SsrInnerCodec::AuthAes128 {
                         codec,
-                        user_key: SmallVec::from_slice(&user_md5_key),
+                        user_key: SmallVec::from_slice(&user_key),
                         client_needs_read_iv: true,
                     },
                     None,
@@ -274,8 +274,8 @@ fn encode_ssr_outbound_udp(
         }
         SsrProtocol::AuthAes128Md5 | SsrProtocol::AuthAes128Sha1 => {
             let mac_kind = cfg.protocol.aes128_mac_kind().unwrap();
-            let u_md5 = md5_user_key(&cfg.user_password);
-            encode_aes128_udp_client(mac_kind, cfg.uid, &u_md5, target, payload)?
+            let user_key = aes128_user_key(mac_kind, &cfg.user_password);
+            encode_aes128_udp_client(mac_kind, cfg.uid, &user_key, target, payload)?
         }
         _ => encode_chain_udp_body(
             true,

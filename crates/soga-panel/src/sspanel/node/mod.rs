@@ -552,19 +552,27 @@ pub fn parse_sspanel_node(
                 .unwrap_or(0);
 
             let seg3 = segments.get(3).copied().unwrap_or("");
+            let seg4 = segments.get(4).copied().unwrap_or("");
+            let seg4_is_stream_transport = matches!(
+                seg4.to_ascii_lowercase().as_str(),
+                "ws" | "websocket" | "h2" | "http2" | "http" | "httpupgrade" | "grpc" | "gun"
+            );
             let seg3_is_transport = matches!(
                 seg3.to_ascii_lowercase().as_str(),
-                "tcp" | "ws" | "h2" | "http" | "grpc"
+                "tcp" | "ws" | "websocket" | "h2" | "http2" | "http" | "httpupgrade" | "grpc" | "gun"
             );
-            let (seg_tls, seg_net) = if seg3_is_transport {
+            let (seg_tls, seg_net) = if seg3.eq_ignore_ascii_case("tcp") && seg4_is_stream_transport
+            {
+                (None, Some(seg4))
+            } else if seg3_is_transport {
                 (
-                    segments.get(4).copied().filter(|s| !s.is_empty()),
+                    Some(seg4).filter(|s| !s.is_empty()),
                     Some(seg3),
                 )
             } else {
                 (
-                    segments.get(3).copied().filter(|s| !s.is_empty()),
-                    segments.get(4).copied().filter(|s| !s.is_empty()),
+                    Some(seg3).filter(|s| !s.is_empty()),
+                    Some(seg4).filter(|s| !s.is_empty()),
                 )
             };
 

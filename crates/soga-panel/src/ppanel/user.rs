@@ -153,6 +153,10 @@ pub struct PpanelItem {
     pub sni: String,
     #[serde(deserialize_with = "de_str")]
     pub cert_mode: String,
+    #[serde(alias = "certFile", alias = "cert_path", deserialize_with = "de_str")]
+    pub cert_file: String,
+    #[serde(alias = "keyFile", alias = "key_path", deserialize_with = "de_str")]
+    pub key_file: String,
     #[serde(deserialize_with = "de_str")]
     pub cert_dns_provider: String,
     #[serde(deserialize_with = "de_dns_env")]
@@ -271,30 +275,30 @@ fn ss2022_cipher_key_len(cipher: &str) -> Option<usize> {
     }
 }
 
-/// Normalize PPanel Shadowsocks `server_key`: when `cipher` is `2022-blake3-*` and `server_key`
-/// is plaintext (not already Base64-decoding directly to `key_len` bytes), Base64-encodes the
-/// raw UTF-8 bytes (truncated to `key_len` when `>= key_len`).
+/// Normalize PPanel Shadowsocks `server_key`: when `cipher` is `2022-blake3-*`, preserve
+/// already-valid Base64 keys whose decoded length is `>= expected_key_len` (so downstream
+/// `decode_ss2022_psk` uses `== key_len` directly or derives `SHA-256(raw)[..key_len]` when
+/// `> key_len`), and Base64-encode full UTF-8 plaintext keys (such as UUIDs) when
+/// `trimmed.len() >= expected_key_len`.
 pub fn normalize_ppanel_ss_server_key(cipher: &str, raw_server_key: &str) -> String {
     let trimmed = raw_server_key.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let Some(key_len) = ss2022_cipher_key_len(cipher) else {
+    let Some(expected_key_len) = ss2022_cipher_key_len(cipher) else {
         return trimmed.to_owned();
     };
     if let Ok(decoded) = STANDARD
         .decode(trimmed)
         .or_else(|_| STANDARD_NO_PAD.decode(trimmed.trim_end_matches('=')))
-        && decoded.len() == key_len
+        && decoded.len() >= expected_key_len
     {
         return trimmed.to_owned();
     }
-    let key_bytes = if trimmed.len() >= key_len {
-        &trimmed.as_bytes()[..key_len]
-    } else {
-        trimmed.as_bytes()
-    };
-    STANDARD.encode(key_bytes)
+    if trimmed.len() >= expected_key_len {
+        return STANDARD.encode(trimmed.as_bytes());
+    }
+    trimmed.to_owned()
 }
 
 fn find_protocol_item(
@@ -547,6 +551,15 @@ pub fn parse_v2_server_config(
             let cm = item.cert_mode.trim().to_ascii_lowercase();
             match cm.as_str() {
                 "" | "none" => {}
+                "file" | "manual" => {
+                    node.cert_mode_override = Some("file".to_owned());
+                    if !item.cert_file.trim().is_empty() {
+                        node.cert_file_override = Some(item.cert_file.trim().to_owned());
+                    }
+                    if !item.key_file.trim().is_empty() {
+                        node.key_file_override = Some(item.key_file.trim().to_owned());
+                    }
+                }
                 "http" | "dns" => {
                     if item.sni.trim().is_empty() {
                         bail!("cert_mode is {} but sni is empty", cm);

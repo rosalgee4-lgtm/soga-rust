@@ -8,6 +8,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::drain::drain_until_eof;
 use crate::protocol::socks::addr::{
@@ -351,6 +352,13 @@ pub struct Socks5Inbound {
     users: Arc<UserManager>,
     ban_tracker: Socks5BanTracker,
     udp_sessions: Option<Arc<DashMap<IpAddr, Vec<u32>>>>,
+    assoc_cancel: CancellationToken,
+}
+
+impl Drop for Socks5Inbound {
+    fn drop(&mut self) {
+        self.assoc_cancel.cancel();
+    }
 }
 
 impl Socks5Inbound {
@@ -366,6 +374,7 @@ impl Socks5Inbound {
             config: cfg,
             users: Arc::new(UserManager::from_users(initial_users)),
             udp_sessions,
+            assoc_cancel: CancellationToken::new(),
         }
     }
 
@@ -380,6 +389,7 @@ impl Socks5Inbound {
             config: cfg,
             users,
             udp_sessions,
+            assoc_cancel: CancellationToken::new(),
         }
     }
 
@@ -387,6 +397,12 @@ impl Socks5Inbound {
         self.config.udp_enabled = enabled;
         self.udp_sessions = enabled.then(|| Arc::new(DashMap::new()));
         self
+    }
+
+    /// Cancels all active `UDP_ASSOCIATE` TCP control keepalive tasks so clients immediately
+    /// observe TCP FIN/EOF, tear down stale UDP associations, and reconnect.
+    pub fn cancel_associations(&self) {
+        self.assoc_cancel.cancel();
     }
 
     /// Returns `true` if `peer_ip` currently holds an active `UDP_ASSOCIATE` TCP control connection.
@@ -562,12 +578,19 @@ impl InboundProtocolHandler for Socks5Inbound {
                         resolve_udp_associate_bind_addr(meta.local_addr, self.config.udp_bind_ip);
                     write_reply(&mut stream, REP_SUCCEEDED, Some(&bnd_addr)).await?;
 
+                    let assoc_cancel = self.assoc_cancel.clone();
                     // Spawn a detached background task holding `assoc_guard` until the TCP
-                    // control connection closes, allowing `handle_stream` to return immediately
-                    // and exit the outer `InboundChain::accept` handshake timeout.
+                    // control connection closes or `assoc_cancel` fires, allowing `handle_stream`
+                    // to return immediately and exit the outer `InboundChain::accept` handshake timeout.
                     tokio::spawn(async move {
                         let _assoc_guard = assoc_guard;
-                        let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                        let mut sink = tokio::io::sink();
+                        tokio::select! {
+                            _ = assoc_cancel.cancelled() => {
+                                let _ = stream.shutdown().await;
+                            }
+                            _ = tokio::io::copy(&mut stream, &mut sink) => {}
+                        }
                     });
                     Ok(InboundOutcome::Drained)
                 }
@@ -1059,5 +1082,84 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(!inbound.has_udp_association(peer_ip));
+    }
+
+    #[tokio::test]
+    async fn test_socks5_cancel_associations_and_drop_immediately_shutdown_control_streams() {
+        use crate::user::PanelCredential;
+
+        let users = vec![ProxyUser {
+            id: 99,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::UserPass {
+                username: "u99".to_string(),
+                password: "p99".to_string(),
+            },
+        }];
+
+        async fn handshake_udp_assoc(
+            inbound: Arc<SocksInbound>,
+            peer_ip: IpAddr,
+        ) -> tokio::io::DuplexStream {
+            let (mut cli, srv) = tokio::io::duplex(2048);
+            let mut meta = ConnectionMeta::new(SocketAddr::new(peer_ip, 53100), "tcp");
+            meta.local_addr = Some("203.0.113.20:1080".parse().unwrap());
+            let h = tokio::spawn(async move { inbound.handle_stream(Box::new(srv), meta).await });
+
+            cli.write_all(&[SOCKS5_VERSION, 0x01, AUTH_USER_PASS])
+                .await
+                .unwrap();
+            let mut mrep = [0u8; 2];
+            cli.read_exact(&mut mrep).await.unwrap();
+            cli.write_all(b"\x01\x03u99\x03p99").await.unwrap();
+            let mut arep = [0u8; 2];
+            cli.read_exact(&mut arep).await.unwrap();
+            cli.write_all(&[SOCKS5_VERSION, CMD_UDP_ASSOCIATE, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            cli.flush().await.unwrap();
+
+            let mut rhdr = [0u8; 3];
+            cli.read_exact(&mut rhdr).await.unwrap();
+            let _bnd = read_addr(&mut cli).await.unwrap();
+            assert!(matches!(h.await.unwrap().unwrap(), InboundOutcome::Drained));
+            cli
+        }
+
+        // 1. Explicit `cancel_associations()` shuts down active TCP control stream and drops `assoc_guard`!
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        let inbound1 = Arc::new(SocksInbound::new(SocksInboundConfig::default(), &users));
+        let mut ctrl1 = handshake_udp_assoc(Arc::clone(&inbound1), peer_ip).await;
+        assert!(inbound1.has_udp_association(peer_ip));
+
+        inbound1.cancel_associations();
+
+        let mut eof_buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(2), ctrl1.read(&mut eof_buf))
+            .await
+            .expect("client control stream must immediately receive EOF upon cancel_associations()")
+            .unwrap();
+        assert_eq!(n, 0);
+        for _ in 0..40 {
+            if !inbound1.has_udp_association(peer_ip) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!inbound1.has_udp_association(peer_ip));
+
+        // 2. Dropping `SocksInbound` also triggers `assoc_cancel` via `Drop`!
+        let inbound2 = Arc::new(SocksInbound::new(SocksInboundConfig::default(), &users));
+        let mut ctrl2 = handshake_udp_assoc(Arc::clone(&inbound2), peer_ip).await;
+        assert!(inbound2.has_udp_association(peer_ip));
+        drop(inbound2);
+
+        let n2 = tokio::time::timeout(Duration::from_secs(2), ctrl2.read(&mut eof_buf))
+            .await
+            .expect("client control stream must immediately receive EOF when SocksInbound is dropped")
+            .unwrap();
+        assert_eq!(n2, 0);
     }
 }

@@ -24,7 +24,7 @@ type BoxStreamSync<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + Sync + 'a>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HysteriaAuthResult {
     pub udp_enabled: bool,
-    /// Server-declared RX bandwidth in bytes/sec (`None` when `"auto"` or `0`).
+    /// Server-declared RX bandwidth in bytes/sec (`None` when `"auto"`, `Some(0)` when unlimited).
     pub server_rx_bps: Option<u64>,
 }
 

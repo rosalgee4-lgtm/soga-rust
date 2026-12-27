@@ -1,22 +1,22 @@
 use std::any::Any;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use quinn::congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics};
+use quinn_proto::RttEstimator;
 
 /// Maximum Brutal congestion window (`64 MiB`).
 pub const MAX_BRUTAL_WINDOW: u64 = 64 * 1024 * 1024;
 
-const BASE_DATAGRAM_SIZE: u64 = 1200;
 const SLOT_COUNT: usize = 5;
 const SENT_HISTORY_LEN: usize = 128;
 const MIN_ACK_SAMPLE_PKTS: u64 = 50;
 const INITIAL_RTT_FALLBACK: Duration = Duration::from_millis(50);
 
-/// Negotiates a Hysteria2 Brutal target send rate in bytes/sec from `(local_tx_bps, peer_rx_bps)`:
-/// - `min(local_tx_bps, peer_rx_bps)` when both `> 0`;
-/// - `0` whenever either side is `0` (disabling Brutal and falling back to standard QUIC congestion control).
+/// Negotiates a Hysteria2 Brutal target send rate in bytes/sec from `(local_tx_bps, peer_rx_bps)`
+/// where both values represent explicit positive rate caps (`0` disables Brutal).
 #[inline]
 pub fn negotiate_brutal_bps(local_tx_bps: u64, peer_rx_bps: u64) -> u64 {
     if local_tx_bps == 0 || peer_rx_bps == 0 {
@@ -26,27 +26,41 @@ pub fn negotiate_brutal_bps(local_tx_bps: u64, peer_rx_bps: u64) -> u64 {
     }
 }
 
-/// Computes the server->client negotiated Brutal TX rate after `/auth`.
+/// Computes the server->client negotiated Brutal TX rate after `/auth`:
+/// - Returns `0` (BBR) when `ignore_client_bandwidth == true` or `client_cc_rx == 0`;
+/// - Returns `client_cc_rx` when `server_tx_bps == 0` (server TX unthrottled);
+/// - Returns `server_tx_bps.min(client_cc_rx)` when both are `> 0`.
 #[inline]
 pub fn negotiate_inbound_brutal_bps(
     server_tx_bps: u64,
     client_cc_rx: u64,
     ignore_client_bandwidth: bool,
 ) -> u64 {
-    if ignore_client_bandwidth {
+    if ignore_client_bandwidth || client_cc_rx == 0 {
         0
+    } else if server_tx_bps == 0 {
+        client_cc_rx
     } else {
-        negotiate_brutal_bps(server_tx_bps, client_cc_rx)
+        server_tx_bps.min(client_cc_rx)
     }
 }
 
-/// Computes the client->server negotiated Brutal TX rate after `/auth`.
-/// When `server_cc_rx` is `None` (`"Hysteria-CC-RX: auto"`) or `Some(0)`, falls back to standard CC (`0`).
+/// Computes the client->server negotiated Brutal TX rate after `/auth`:
+/// - `None` (`"Hysteria-CC-RX: auto"`) -> `0` (disable Brutal, fall back to BBR);
+/// - `Some(0)` (server RX unthrottled) -> `client_tx_bps` (`> 0` runs Brutal, `0` runs BBR);
+/// - `Some(srv_rx)` (`srv_rx > 0`) -> `0` if `client_tx_bps == 0`, else `client_tx_bps.min(srv_rx)`.
 #[inline]
 pub fn negotiate_outbound_brutal_bps(client_tx_bps: u64, server_cc_rx: Option<u64>) -> u64 {
     match server_cc_rx {
         None => 0,
-        Some(srv_rx) => negotiate_brutal_bps(client_tx_bps, srv_rx),
+        Some(0) => client_tx_bps,
+        Some(srv_rx) => {
+            if client_tx_bps == 0 {
+                0
+            } else {
+                client_tx_bps.min(srv_rx)
+            }
+        }
     }
 }
 
@@ -62,15 +76,11 @@ struct AckLossSlot {
 #[derive(Clone, Debug)]
 pub struct BrutalConfig {
     target_bps: Arc<AtomicU64>,
-    initial_window: u64,
 }
 
 impl BrutalConfig {
     pub fn new(target_bps: Arc<AtomicU64>) -> Self {
-        Self {
-            target_bps,
-            initial_window: 14_720u64.clamp(2 * BASE_DATAGRAM_SIZE, 10 * BASE_DATAGRAM_SIZE),
-        }
+        Self { target_bps }
     }
 
     pub fn with_fixed_bps(bps: u64) -> Self {
@@ -108,7 +118,7 @@ impl ControllerFactory for BrutalConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(BrutalController::new(
             Arc::clone(&self.target_bps),
-            self.initial_window,
+            0,
             now,
             current_mtu,
         ))
@@ -117,8 +127,7 @@ impl ControllerFactory for BrutalConfig {
 
 /// Hysteria2 Brutal Congestion Controller computing
 /// `window = (bps * rtt) / ack_rate` (loss compensation capped at `1.25x`) clamped to `[2 * mtu, 64 MiB]`,
-/// with automatic RFC 9002 slow-start / AIMD congestion control fallback when `bps == 0`.
-#[derive(Clone, Debug)]
+/// delegating directly to an embedded [`BbrConfig`] controller when `target_bps == 0`.
 pub struct BrutalController {
     target_bps: Arc<AtomicU64>,
     epoch: Instant,
@@ -130,23 +139,49 @@ pub struct BrutalController {
     sent_history: [(u64, Instant); SENT_HISTORY_LEN],
     slots: [AckLossSlot; SLOT_COUNT],
     current_sec: u64,
-    // Standard QUIC fallback state used while `target_bps == 0`
-    fallback_initial_window: u64,
-    fallback_window: u64,
-    fallback_ssthresh: u64,
-    fallback_recovery_start: Option<Instant>,
-    fallback_bytes_acked: u64,
+    bbr: Box<dyn Controller>,
+}
+
+impl Clone for BrutalController {
+    fn clone(&self) -> Self {
+        Self {
+            target_bps: Arc::clone(&self.target_bps),
+            epoch: self.epoch,
+            mtu: self.mtu,
+            smoothed_rtt: self.smoothed_rtt,
+            min_rtt: self.min_rtt,
+            has_rtt_sample: self.has_rtt_sample,
+            tracked_in_flight: self.tracked_in_flight,
+            sent_history: self.sent_history,
+            slots: self.slots,
+            current_sec: self.current_sec,
+            bbr: self.bbr.clone_box(),
+        }
+    }
+}
+
+impl fmt::Debug for BrutalController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrutalController")
+            .field("target_bps", &self.target_bps())
+            .field("mtu", &self.mtu)
+            .field("smoothed_rtt", &self.smoothed_rtt)
+            .field("min_rtt", &self.min_rtt)
+            .field("tracked_in_flight", &self.tracked_in_flight)
+            .field("bbr_window", &self.bbr.window())
+            .finish()
+    }
 }
 
 impl BrutalController {
     pub fn new(
         target_bps: Arc<AtomicU64>,
-        initial_window: u64,
+        _initial_window: u64,
         now: Instant,
         current_mtu: u16,
     ) -> Self {
         let mtu = u64::from(current_mtu).max(1);
-        let init_win = initial_window.max(2 * mtu);
+        let bbr = Self::bbr_factory().build(now, current_mtu);
         Self {
             target_bps,
             epoch: now,
@@ -158,12 +193,13 @@ impl BrutalController {
             sent_history: [(u64::MAX, now); SENT_HISTORY_LEN],
             slots: [AckLossSlot::default(); SLOT_COUNT],
             current_sec: 0,
-            fallback_initial_window: init_win,
-            fallback_window: init_win,
-            fallback_ssthresh: u64::MAX,
-            fallback_recovery_start: None,
-            fallback_bytes_acked: 0,
+            bbr,
         }
+    }
+
+    #[inline]
+    fn bbr_factory() -> Arc<BbrConfig> {
+        Arc::new(BbrConfig::default())
     }
 
     #[inline]
@@ -223,13 +259,13 @@ impl BrutalController {
         }
     }
 
-    /// Feeds an explicit ACK + RTT sample into the controller (used by `on_end_acks` and tests).
+    /// Feeds an explicit ACK + RTT sample into the Brutal rate/loss tracker (used by `on_end_acks` and tests).
     pub fn record_ack_sample(
         &mut self,
         now: Instant,
-        sent: Option<Instant>,
+        _sent: Option<Instant>,
         acked_bytes: u64,
-        app_limited: bool,
+        _app_limited: bool,
         rtt_sample: Option<Duration>,
     ) {
         if let Some(sample) = rtt_sample {
@@ -238,32 +274,6 @@ impl BrutalController {
         if acked_bytes > 0 {
             let slot = self.slot_mut(now);
             slot.ack_bytes = slot.ack_bytes.saturating_add(acked_bytes);
-        }
-
-        // Update standard fallback congestion window (RFC 9002 NewReno/AIMD)
-        let in_recovery = match (sent, self.fallback_recovery_start) {
-            (Some(s), Some(rec)) => s <= rec,
-            _ => false,
-        };
-        if !app_limited && !in_recovery && acked_bytes > 0 {
-            if self.fallback_window < self.fallback_ssthresh {
-                self.fallback_window = self
-                    .fallback_window
-                    .saturating_add(acked_bytes)
-                    .min(MAX_BRUTAL_WINDOW);
-                if self.fallback_window >= self.fallback_ssthresh {
-                    self.fallback_bytes_acked = self.fallback_window - self.fallback_ssthresh;
-                }
-            } else {
-                self.fallback_bytes_acked = self.fallback_bytes_acked.saturating_add(acked_bytes);
-                if self.fallback_bytes_acked >= self.fallback_window {
-                    self.fallback_bytes_acked -= self.fallback_window;
-                    self.fallback_window = self
-                        .fallback_window
-                        .saturating_add(self.mtu)
-                        .min(MAX_BRUTAL_WINDOW);
-                }
-            }
         }
     }
 
@@ -294,6 +304,23 @@ impl Controller for BrutalController {
         self.tracked_in_flight = self.tracked_in_flight.saturating_add(bytes);
         let idx = (last_packet_number as usize) & (SENT_HISTORY_LEN - 1);
         self.sent_history[idx] = (last_packet_number, now);
+        if self.target_bps() == 0 {
+            self.bbr.on_sent(now, bytes, last_packet_number);
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.update_rtt(rtt.get());
+        if self.target_bps() == 0 {
+            self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+        }
     }
 
     fn on_end_acks(
@@ -317,6 +344,10 @@ impl Controller for BrutalController {
         }
 
         self.record_ack_sample(now, sent_ts, newly_acked, app_limited, rtt_sample);
+        if self.target_bps() == 0 {
+            self.bbr
+                .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        }
     }
 
     fn on_congestion_event(
@@ -331,42 +362,38 @@ impl Controller for BrutalController {
             let slot = self.slot_mut(now);
             slot.loss_bytes = slot.loss_bytes.saturating_add(lost_bytes);
         }
-
-        if self.fallback_recovery_start.is_none_or(|rec| sent > rec) {
-            self.fallback_recovery_start = Some(now);
-            let min_win = 2 * self.mtu;
-            self.fallback_window = (self.fallback_window / 2).max(min_win);
-            self.fallback_ssthresh = self.fallback_window;
-            if is_persistent_congestion {
-                self.fallback_window = min_win;
-            }
+        if self.target_bps() == 0 {
+            self.bbr
+                .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
         }
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.mtu = u64::from(new_mtu).max(1);
-        self.fallback_window = self.fallback_window.max(2 * self.mtu);
+        if self.target_bps() == 0 {
+            self.bbr.on_mtu_update(new_mtu);
+        }
     }
 
     fn window(&self) -> u64 {
         let bps = self.target_bps();
         if bps == 0 {
-            self.fallback_window
+            self.bbr.window()
         } else {
             self.compute_brutal_window(bps)
         }
     }
 
     fn metrics(&self) -> ControllerMetrics {
-        let mut m = ControllerMetrics::default();
-        m.congestion_window = self.window();
         let bps = self.target_bps();
-        if bps > 0 {
-            m.pacing_rate = Some(bps.saturating_mul(8));
+        if bps == 0 {
+            self.bbr.metrics()
         } else {
-            m.ssthresh = Some(self.fallback_ssthresh);
+            let mut m = ControllerMetrics::default();
+            m.congestion_window = self.compute_brutal_window(bps);
+            m.pacing_rate = Some(bps.saturating_mul(8));
+            m
         }
-        m
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -376,7 +403,7 @@ impl Controller for BrutalController {
     fn initial_window(&self) -> u64 {
         let bps = self.target_bps();
         if bps == 0 {
-            self.fallback_initial_window
+            self.bbr.initial_window()
         } else {
             self.compute_brutal_window(bps)
         }
@@ -392,30 +419,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_negotiate_brutal_bps_disables_brutal_when_either_side_is_zero() {
+    fn test_negotiate_brutal_bps_peer_zero_means_unlimited_and_embedded_bbr_fallback() {
         assert_eq!(negotiate_brutal_bps(0, 0), 0);
         assert_eq!(negotiate_brutal_bps(100_000_000, 0), 0);
         assert_eq!(negotiate_brutal_bps(0, 100_000_000), 0);
         assert_eq!(negotiate_brutal_bps(50_000_000, 20_000_000), 20_000_000);
 
+        // Inbound: client_cc_rx == 0 or ignore_client_bandwidth -> 0 (BBR);
+        // server_tx_bps == 0 (unlimited) with client_cc_rx > 0 -> client_cc_rx!
         assert_eq!(negotiate_inbound_brutal_bps(100_000_000, 0, false), 0);
-        assert_eq!(negotiate_inbound_brutal_bps(0, 50_000_000, false), 0);
+        assert_eq!(negotiate_inbound_brutal_bps(0, 0, false), 0);
+        assert_eq!(
+            negotiate_inbound_brutal_bps(0, 50_000_000, false),
+            50_000_000
+        );
         assert_eq!(
             negotiate_inbound_brutal_bps(100_000_000, 25_000_000, false),
+            25_000_000
+        );
+        assert_eq!(
+            negotiate_inbound_brutal_bps(25_000_000, 100_000_000, false),
             25_000_000
         );
         assert_eq!(
             negotiate_inbound_brutal_bps(100_000_000, 25_000_000, true),
             0
         );
+        assert_eq!(negotiate_inbound_brutal_bps(0, 25_000_000, true), 0);
 
-        assert_eq!(negotiate_outbound_brutal_bps(50_000_000, Some(0)), 0);
+        // Outbound: None ("auto") -> 0 (BBR); Some(0) (server RX unlimited) -> client_tx_bps!
+        assert_eq!(
+            negotiate_outbound_brutal_bps(50_000_000, Some(0)),
+            50_000_000
+        );
+        assert_eq!(negotiate_outbound_brutal_bps(0, Some(0)), 0);
         assert_eq!(negotiate_outbound_brutal_bps(0, Some(50_000_000)), 0);
         assert_eq!(negotiate_outbound_brutal_bps(50_000_000, None), 0);
         assert_eq!(
             negotiate_outbound_brutal_bps(50_000_000, Some(15_000_000)),
             15_000_000
         );
+
+        // Embedded Bbr delegation when `target_bps == 0`: must match standalone `BbrConfig::default()`
+        let t0 = Instant::now();
+        let mut ref_bbr = Arc::new(BbrConfig::default()).build(t0, 1200);
+        let mut ctrl = Arc::new(BrutalConfig::with_fixed_bps(0)).build(t0, 1200);
+        assert_eq!(ctrl.initial_window(), ref_bbr.initial_window());
+        assert_eq!(ctrl.window(), ref_bbr.window());
+
+        ctrl.on_sent(t0, 3600, 1);
+        ref_bbr.on_sent(t0, 3600, 1);
+        ctrl.on_congestion_event(t0 + Duration::from_millis(30), t0, false, 1200);
+        ref_bbr.on_congestion_event(t0 + Duration::from_millis(30), t0, false, 1200);
+        ctrl.on_mtu_update(1400);
+        ref_bbr.on_mtu_update(1400);
+        assert_eq!(ctrl.window(), ref_bbr.window());
+        assert_eq!(ctrl.initial_window(), ref_bbr.initial_window());
     }
 
     #[test]

@@ -52,6 +52,16 @@ impl ResolvedTlsMaterial {
         let parsed_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
             .map_err(|e| anyhow::anyhow!("private key PEM contains no supported PKCS#8/SEC1/PKCS#1 key: {e}"))?;
 
+        let signing_key = soga_proxy::transport::tls::ring_crypto_provider()
+            .key_provider
+            .load_private_key(parsed_key.clone_key())
+            .map_err(|e| anyhow::anyhow!("failed to load private key material: {e}"))?;
+        rustls::sign::CertifiedKey::new(certs.clone(), signing_key)
+            .keys_match()
+            .map_err(|e| {
+                anyhow::anyhow!("leaf certificate public key does not match private key: {e}")
+            })?;
+
         let key_der = parsed_key.secret_der().to_vec();
 
         let mut hasher = Sha256::new();
@@ -309,7 +319,13 @@ impl CertManager {
     }
 
     pub fn update_conf(&self, conf: Arc<Conf>) {
+        let prev = self.conf.load_full();
+        let cert_changed =
+            prev.cert != conf.cert || prev.log.log_file_dir != conf.log.log_file_dir;
         self.conf.store(conf);
+        if cert_changed {
+            self.backoff.clear();
+        }
     }
 
     fn is_key_referenced(&self, key: &str) -> bool {
@@ -349,7 +365,7 @@ impl CertManager {
                 mgr.prune_key_if_unreferenced(&key);
                 return;
             }
-            match mgr.resolve_policy(&key, &policy, true).await {
+            match mgr.resolve_policy(&key, &policy, true, false).await {
                 Ok(_) => info!("background async certificate renewal completed for '{key}'"),
                 Err(err) => warn!("background async certificate renewal failed for '{key}': {err:#}"),
             }
@@ -363,6 +379,19 @@ impl CertManager {
         spec: NodeSpec,
         panel_node: &PanelNodeConfig,
     ) -> Result<Option<Arc<ResolvedTlsMaterial>>> {
+        self.resolve_for_node_with_mode(spec, panel_node, false)
+            .await
+    }
+
+    /// Resolves TLS certificates for `(spec, panel_node)`, optionally avoiding foreground ACME blocking
+    /// when `non_blocking_if_missing_or_expired == true` (used for running nodes that already hold an active
+    /// TLS listener so expired/missing disk certificates schedule background issuance without stalling pulls).
+    pub async fn resolve_for_node_with_mode(
+        &self,
+        spec: NodeSpec,
+        panel_node: &PanelNodeConfig,
+        non_blocking_if_missing_or_expired: bool,
+    ) -> Result<Option<Arc<ResolvedTlsMaterial>>> {
         let conf = self.conf.load_full();
         let Some(policy) = resolve_node_cert_policy(&conf, spec, panel_node)? else {
             self.remove_node(&spec);
@@ -375,7 +404,9 @@ impl CertManager {
         {
             self.prune_key_if_unreferenced(&prev_key);
         }
-        let material = self.resolve_policy(&key, &policy, false).await?;
+        let material = self
+            .resolve_policy(&key, &policy, false, non_blocking_if_missing_or_expired)
+            .await?;
         Ok(Some(material))
     }
 
@@ -420,6 +451,7 @@ impl CertManager {
         cache_key: &str,
         policy: &EffectiveCertMode,
         background_only: bool,
+        non_blocking_if_missing_or_expired: bool,
     ) -> Result<Arc<ResolvedTlsMaterial>> {
         match policy {
             EffectiveCertMode::PanelInline { cert_pem, key_pem } => {
@@ -556,6 +588,11 @@ impl CertManager {
                         "ACME issuance for '{cache_key}' is in retry backoff window ({}s remaining)",
                         rem.as_secs().max(1)
                     );
+                }
+
+                if !background_only && non_blocking_if_missing_or_expired {
+                    self.spawn_async_renewal(cache_key.to_owned(), policy.clone());
+                    bail!("ACME renewal scheduled asynchronously for running node '{cache_key}'");
                 }
 
                 // Serialize across concurrent tasks (`acme_task_mutex`) AND OS processes (`acme.lock`).
@@ -713,7 +750,7 @@ impl CertManager {
                 self.prune_key_if_unreferenced(&key);
                 continue;
             }
-            if let Err(err) = self.resolve_policy(&key, &policy, true).await {
+            if let Err(err) = self.resolve_policy(&key, &policy, true, false).await {
                 warn!("background certificate renewal check for '{key}' failed: {err:#}");
             } else {
                 info!("certificate check/refresh passed for '{key}'");
@@ -1119,6 +1156,152 @@ mod tests {
         p2.tls_mode = TlsMode::None;
         assert!(mgr.resolve_for_node(spec2, &p2).await.unwrap().is_none());
         assert!(mgr.managed.is_empty());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_mismatched_cert_key_rejected_and_running_node_non_blocking_acme_plus_backoff_reset() {
+        // 1. (#6) Mismatched leaf certificate and private key MUST fail upfront in `from_pem_str`
+        //    and `resolve_for_node`.
+        let pair_a =
+            self_signed::generate_self_signed(&["a.example.com".to_owned()], "ec-256").unwrap();
+        let pair_b =
+            self_signed::generate_self_signed(&["a.example.com".to_owned()], "ec-256").unwrap();
+        let mismatch_err =
+            ResolvedTlsMaterial::from_pem_str(&pair_a.cert_pem, &pair_b.key_pem).unwrap_err();
+        assert!(
+            mismatch_err.to_string().contains("does not match private key"),
+            "unexpected mismatch error: {mismatch_err:#}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "soga_cert_nonblocking_reset_{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+
+        let conf1 = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "node_id=1\nlog_file_dir={}\ncert_mode=dns\ndns_provider=cloudflare",
+                    dir.display()
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        let mgr = CertManager::new(Arc::clone(&conf1));
+        let spec = NodeSpec::new(10, ServerType::Vless);
+
+        // Panel inline with mismatched PEM also fails cleanly in `resolve_for_node`
+        let mut p_inline_bad = PanelNodeConfig::new(ServerType::Vless, 443);
+        p_inline_bad.tls_mode = TlsMode::Tls;
+        p_inline_bad.panel_cert_pem = Some(pair_a.cert_pem.clone());
+        p_inline_bad.panel_key_pem = Some(pair_b.key_pem.clone());
+        assert!(mgr.resolve_for_node(spec, &p_inline_bad).await.is_err());
+
+        // 2. (#30) Running node (`non_blocking_if_missing_or_expired = true`) with expired disk cert:
+        //    Hold `acme_task_mutex` to simulate a slow 25-minute DNS-01 job, and verify
+        //    `resolve_for_node_with_mode(..., true)` returns immediately without blocking!
+        let now = OffsetDateTime::now_utc();
+        let kp_exp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut exp_params =
+            CertificateParams::new(vec!["expired-live.example.com".to_owned()]).unwrap();
+        exp_params.not_before = now - TimeDuration::days(91);
+        exp_params.not_after = now - TimeDuration::days(1);
+        let exp_cert = exp_params.self_signed(&kp_exp).unwrap();
+        atomic_write_cert_pair(
+            &dir.join("expired-live.example.com.crt"),
+            &dir.join("expired-live.example.com.key"),
+            &exp_cert.pem(),
+            &kp_exp.serialize_pem(),
+        )
+        .await
+        .unwrap();
+
+        let mut p_live = PanelNodeConfig::new(ServerType::Vless, 443);
+        p_live.tls_mode = TlsMode::Tls;
+        p_live.host = "expired-live.example.com".to_owned();
+
+        let mutex_guard = mgr.acme_task_mutex.lock().await;
+        let nb_err = tokio::time::timeout(
+            Duration::from_millis(200),
+            mgr.resolve_for_node_with_mode(spec, &p_live, true),
+        )
+        .await
+        .expect("resolve_for_node_with_mode(..., true) must never block on acme_task_mutex")
+        .unwrap_err();
+        assert!(
+            nb_err
+                .to_string()
+                .contains("ACME renewal scheduled asynchronously for running node"),
+            "unexpected non-blocking error: {nb_err:#}"
+        );
+
+        // Release `acme_task_mutex` so the spawned background renewal finishes and enters 720s backoff
+        drop(mutex_guard);
+        for _ in 0..40 {
+            if !mgr.backoff.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(mgr.backoff.len(), 1);
+
+        // 3. (N22) Unchanged `conf.cert` reload keeps backoff; modifying `conf.cert` clears backoff immediately!
+        let conf_same_cert = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "node_id=2\nlog_file_dir={}\ncert_mode=dns\ndns_provider=cloudflare",
+                    dir.display()
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        mgr.update_conf(conf_same_cert);
+        assert_eq!(mgr.backoff.len(), 1);
+
+        let conf_updated_cert = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "node_id=2\nlog_file_dir={}\ncert_mode=dns\ndns_provider=alidns",
+                    dir.display()
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        mgr.update_conf(conf_updated_cert);
+        assert!(
+            mgr.backoff.is_empty(),
+            "updating conf.cert on SIGUSR1 must clear ACME failure backoff immediately"
+        );
+
+        // Once valid cert is written to disk, `resolve_for_node_with_mode(..., true)` picks it up immediately
+        let fresh = self_signed::generate_self_signed(
+            &["expired-live.example.com".to_owned()],
+            "ec-256",
+        )
+        .unwrap();
+        atomic_write_cert_pair(
+            &dir.join("expired-live.example.com.crt"),
+            &dir.join("expired-live.example.com.key"),
+            &fresh.cert_pem,
+            &fresh.key_pem,
+        )
+        .await
+        .unwrap();
+        let loaded = mgr
+            .resolve_for_node_with_mode(spec, &p_live, true)
+            .await
+            .unwrap()
+            .expect("fresh disk cert loaded");
+        assert_eq!(loaded.fingerprint_sha256, fresh.fingerprint_sha256);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

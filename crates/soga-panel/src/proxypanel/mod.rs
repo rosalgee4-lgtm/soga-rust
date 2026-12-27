@@ -14,7 +14,10 @@ use crate::proxypanel::user::{
     ProxyPanelOnlineItem, ProxyPanelStatusPayload, ProxyPanelTrafficItem, ProxyPanelTriggerItem,
     check_proxypanel_post, parse_full_pull,
 };
-use crate::{NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, validate_webapi_base};
+use crate::{
+    NodeEtagCaches, NodeStatusReport, PanelData, SubmitBatch, join_panel_endpoint,
+    validate_webapi_base,
+};
 
 /// ProxyPanel / VNetPanel WebAPI client supporting **3/9** protocols (`vmess`, `trojan`, single-port `ssr`).
 #[derive(Clone, Debug)]
@@ -55,7 +58,7 @@ impl ProxypanelPanel {
 
     pub fn build_url(&self, node_id: u32, server_type: ServerType, action: &str) -> Result<Url> {
         let prefix = Self::api_prefix(server_type)?;
-        Ok(self.base_url.join(&format!("{prefix}/{action}/{node_id}"))?)
+        join_panel_endpoint(&self.base_url, &format!("{prefix}/{action}/{node_id}"))
     }
 
     fn build_headers(&self) -> Result<HeaderMap> {

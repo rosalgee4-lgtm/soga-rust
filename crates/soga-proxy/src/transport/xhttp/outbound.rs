@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,7 +13,11 @@ use tokio_util::sync::PollSender;
 use uuid::Uuid;
 
 use super::XhttpMode;
-use super::range::{DEFAULT_MAX_EACH_POST_BYTES, apply_xhttp_request_meta};
+use super::range::{
+    DEFAULT_COOKIE_UPLINK_CHUNK_SIZE, DEFAULT_HEADER_UPLINK_CHUNK_SIZE,
+    DEFAULT_MAX_EACH_POST_BYTES, UplinkDataPlacement, apply_xhttp_request_meta,
+    apply_xhttp_uplink_data_to_headers,
+};
 use crate::chain::OutboundTransportLayer;
 use crate::transport::h2::H2Stream;
 use crate::{BoxFuture, BoxStream, ConnectionMeta, RangeParam, TargetAddr, XhttpConfig};
@@ -145,9 +148,14 @@ impl XhttpOutbound {
         } else {
             target.host.host_str()
         };
-        let effective_mode = match self.mode {
-            XhttpMode::Auto => XhttpMode::PacketUp,
-            other => other,
+        let uplink_placement = UplinkDataPlacement::from_extra(&self.config.extra);
+        let effective_mode = if uplink_placement != UplinkDataPlacement::Body {
+            XhttpMode::PacketUp
+        } else {
+            match self.mode {
+                XhttpMode::Auto => XhttpMode::PacketUp,
+                other => other,
+            }
         };
 
         match effective_mode {
@@ -178,11 +186,10 @@ impl XhttpOutbound {
 
                 let mut ready = sender.ready().await?;
                 let (resp_fut, send_stream) = ready.send_request(req, false)?;
-                let resp = resp_fut.await?;
-                if !resp.status().is_success() {
-                    bail!("XHTTP stream-one rejected with status {}", resp.status());
-                }
-                Ok(Box::new(H2Stream::new(resp.into_body(), send_stream)))
+                Ok(Box::new(H2Stream::new_client_pending(
+                    resp_fut,
+                    send_stream,
+                )))
             }
 
             XhttpMode::StreamUp => {
@@ -207,7 +214,7 @@ impl XhttpOutbound {
                 let mut ready_get = sender.clone().ready().await?;
                 let (get_resp_fut, _) = ready_get.send_request(get_builder.body(())?, true)?;
 
-                // 2. Open streaming `POST` uplink
+                // 2. Open streaming uplink request
                 let mut post_hdrs = HeaderMap::new();
                 let post_uri = apply_xhttp_request_meta(
                     &self.config.path,
@@ -217,8 +224,14 @@ impl XhttpOutbound {
                     &self.config.extra,
                     &mut post_hdrs,
                 );
+                let up_method = if self.config.extra.uplink_http_method.is_empty() {
+                    Method::POST
+                } else {
+                    Method::from_bytes(self.config.extra.uplink_http_method.as_bytes())
+                        .unwrap_or(Method::POST)
+                };
                 let mut post_builder = Request::builder()
-                    .method(Method::POST)
+                    .method(up_method)
                     .uri(format!("https://{host}{post_uri}"));
                 for (k, v) in post_hdrs.iter() {
                     post_builder = post_builder.header(k, v);
@@ -235,13 +248,8 @@ impl XhttpOutbound {
                     }
                 });
 
-                let get_resp = get_resp_fut.await?;
-                if !get_resp.status().is_success() {
-                    bail!("XHTTP stream-up GET rejected with {}", get_resp.status());
-                }
-
-                Ok(Box::new(H2Stream::new(
-                    get_resp.into_body(),
+                Ok(Box::new(H2Stream::new_client_pending(
+                    get_resp_fut,
                     post_send_stream,
                 )))
             }
@@ -273,7 +281,7 @@ impl XhttpOutbound {
                     bail!("XHTTP packet-up GET rejected with {}", get_resp.status());
                 }
 
-                // 2. Spawn sequential `POST` packet uploader (`seq = 0, 1, 2...`)
+                // 2. Spawn sequential packet uploader (`seq = 0, 1, 2...`)
                 let (pkt_tx, mut pkt_rx) = mpsc::channel::<Bytes>(64);
                 let (done_tx, done_rx) = oneshot::channel::<()>();
                 let cfg_clone = self.config.clone();
@@ -302,10 +310,17 @@ impl XhttpOutbound {
                         );
                         seq += 1;
 
+                        let placed_in_hdr = if !is_eof {
+                            apply_xhttp_uplink_data_to_headers(&chunk, &cfg_clone.extra, &mut hdrs)
+                        } else {
+                            uplink_placement != UplinkDataPlacement::Body
+                        };
+
+                        let body_len = if placed_in_hdr { 0 } else { chunk.len() };
                         let mut builder = Request::builder()
                             .method(method.clone())
                             .uri(format!("https://{host_clone}{uri_path}"))
-                            .header(http::header::CONTENT_LENGTH, chunk.len().to_string());
+                            .header(http::header::CONTENT_LENGTH, body_len.to_string());
                         for (k, v) in hdrs.iter() {
                             builder = builder.header(k, v);
                         }
@@ -315,13 +330,16 @@ impl XhttpOutbound {
                         let Ok(mut ready) = post_sender.clone().ready().await else {
                             break;
                         };
-                        if is_eof {
+                        if is_eof || placed_in_hdr {
                             if let Ok((resp_fut, _)) = ready.send_request(req, true) {
                                 tokio::spawn(async move {
                                     let _ = resp_fut.await;
                                 });
                             }
-                            break;
+                            if is_eof {
+                                break;
+                            }
+                            continue;
                         }
                         let Ok((resp_fut, mut send_body)) = ready.send_request(req, false) else {
                             break;
@@ -336,13 +354,43 @@ impl XhttpOutbound {
                     let _ = done_tx.send(());
                 });
 
-                let max_post = self
-                    .config
-                    .extra
-                    .sc_max_each_post_bytes
-                    .map(|r| r.sample())
-                    .unwrap_or(DEFAULT_MAX_EACH_POST_BYTES)
-                    .max(1024) as usize;
+                let max_post = match uplink_placement {
+                    UplinkDataPlacement::Body => self
+                        .config
+                        .extra
+                        .sc_max_each_post_bytes
+                        .map(|r| r.sample())
+                        .unwrap_or(DEFAULT_MAX_EACH_POST_BYTES)
+                        .max(1024) as usize,
+                    UplinkDataPlacement::Header | UplinkDataPlacement::Cookie => self
+                        .config
+                        .extra
+                        .sc_max_each_post_bytes
+                        .map(|r| r.sample().max(1) as usize)
+                        .unwrap_or(DEFAULT_MAX_EACH_POST_BYTES as usize),
+                };
+
+                let chunk_size_range = match uplink_placement {
+                    UplinkDataPlacement::Body => None,
+                    UplinkDataPlacement::Header => Some(
+                        self.config
+                            .extra
+                            .uplink_chunk_size
+                            .filter(|r| r.max > 0)
+                            .unwrap_or_else(|| {
+                                RangeParam::fixed(DEFAULT_HEADER_UPLINK_CHUNK_SIZE as u64)
+                            }),
+                    ),
+                    UplinkDataPlacement::Cookie => Some(
+                        self.config
+                            .extra
+                            .uplink_chunk_size
+                            .filter(|r| r.max > 0)
+                            .unwrap_or_else(|| {
+                                RangeParam::fixed(DEFAULT_COOKIE_UPLINK_CHUNK_SIZE as u64)
+                            }),
+                    ),
+                };
 
                 Ok(Box::new(PacketUpClientStream::new(
                     get_resp.into_body(),
@@ -350,6 +398,7 @@ impl XhttpOutbound {
                     pkt_tx,
                     done_rx,
                     max_post,
+                    chunk_size_range,
                 )))
             }
         }
@@ -381,6 +430,7 @@ struct PacketUpClientStream {
     poll_sender: PollSender<Bytes>,
     upload_done_rx: Option<oneshot::Receiver<()>>,
     max_each_post: usize,
+    chunk_size_range: Option<RangeParam>,
     uplink_closed: bool,
     eof: bool,
 }
@@ -392,6 +442,7 @@ impl PacketUpClientStream {
         pkt_tx: mpsc::Sender<Bytes>,
         upload_done_rx: oneshot::Receiver<()>,
         max_each_post: usize,
+        chunk_size_range: Option<RangeParam>,
     ) -> Self {
         Self {
             recv,
@@ -400,6 +451,7 @@ impl PacketUpClientStream {
             poll_sender: PollSender::new(pkt_tx),
             upload_done_rx: Some(upload_done_rx),
             max_each_post,
+            chunk_size_range,
             uplink_closed: false,
             eof: false,
         }
@@ -475,7 +527,11 @@ impl AsyncWrite for PacketUpClientStream {
             )));
         }
 
-        let take = buf.len().min(this.max_each_post);
+        let per_req_limit = match this.chunk_size_range {
+            Some(r) => (r.sample().max(1) as usize).min(this.max_each_post),
+            None => this.max_each_post,
+        };
+        let take = buf.len().min(per_req_limit);
         let payload = Bytes::copy_from_slice(&buf[..take]);
         this.poll_sender.send_item(payload).map_err(|_| {
             io::Error::new(io::ErrorKind::BrokenPipe, "XHTTP packet-up uploader closed")
@@ -648,5 +704,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reuse_outbound.pool.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_outbound_stream_one_and_stream_up_lazy_response_headers_no_deadlock() {
+        use std::time::Duration;
+        use http::{Response, StatusCode};
+        use tokio::sync::Notify;
+
+        // 1. `stream-one` against a server that delays `200 OK` headers until AFTER reading first uplink bytes!
+        {
+            let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+            let srv_task = tokio::spawn(async move {
+                let mut h2_srv = h2::server::handshake(srv_io).await.unwrap();
+                while let Some(Ok((req, mut respond))) = h2_srv.accept().await {
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        let first = body.data().await.unwrap().unwrap();
+                        assert_eq!(first.as_ref(), b"first-pkt-unlock");
+                        let _ = body.flow_control().release_capacity(first.len());
+
+                        // Only NOW send `200 OK` headers + response data!
+                        let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        send.send_data(Bytes::from_static(b"lazy-200-one"), true)
+                            .unwrap();
+                    });
+                }
+            });
+
+            let outbound = XhttpOutbound::new(
+                XhttpConfig {
+                    host: "lazy.example.com".to_string(),
+                    path: "/v1/lazy".to_string(),
+                    mode: "stream-one".to_string(),
+                    ..XhttpConfig::default()
+                },
+                XmuxPoolConfig::default(),
+            )
+            .unwrap();
+            let target = TargetAddr::new("lazy.example.com", 443);
+            let meta = ConnectionMeta::new("127.0.0.1:22400".parse().unwrap(), "tcp");
+
+            let mut cli = tokio::time::timeout(
+                Duration::from_secs(2),
+                outbound.wrap_stream(Box::new(cli_io), &target, &meta),
+            )
+            .await
+            .expect("stream-one wrap_stream must return immediately without awaiting 200 OK")
+            .unwrap();
+
+            cli.write_all(b"first-pkt-unlock").await.unwrap();
+            cli.flush().await.unwrap();
+            let mut reply = Vec::new();
+            cli.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"lazy-200-one");
+            drop(cli);
+            drop(outbound);
+            srv_task.await.unwrap();
+        }
+
+        // 2. `stream-up` against a server that holds `GET` `200 OK` headers until `POST` delivers first uplink bytes!
+        {
+            let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+            let unlocked = Arc::new(Notify::new());
+            let unlocked_srv = Arc::clone(&unlocked);
+            let srv_task = tokio::spawn(async move {
+                let mut h2_srv = h2::server::handshake(srv_io).await.unwrap();
+                while let Some(Ok((req, mut respond))) = h2_srv.accept().await {
+                    let unlocked_c = Arc::clone(&unlocked_srv);
+                    if req.method() == Method::GET {
+                        tokio::spawn(async move {
+                            unlocked_c.notified().await;
+                            let mut send_get = respond
+                                .send_response(
+                                    Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                                    false,
+                                )
+                                .unwrap();
+                            send_get
+                                .send_data(Bytes::from_static(b"lazy-200-up"), true)
+                                .unwrap();
+                        });
+                    } else {
+                        tokio::spawn(async move {
+                            let mut body = req.into_body();
+                            let first = body.data().await.unwrap().unwrap();
+                            assert_eq!(first.as_ref(), b"stream-up-unlock");
+                            let _ = body.flow_control().release_capacity(first.len());
+                            let _ = respond.send_response(
+                                Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                                true,
+                            );
+                            unlocked_c.notify_waiters();
+                        });
+                    }
+                }
+            });
+
+            let outbound = XhttpOutbound::new(
+                XhttpConfig {
+                    host: "lazy.example.com".to_string(),
+                    path: "/v1/lazy-up".to_string(),
+                    mode: "stream-up".to_string(),
+                    ..XhttpConfig::default()
+                },
+                XmuxPoolConfig::default(),
+            )
+            .unwrap();
+            let target = TargetAddr::new("lazy.example.com", 443);
+            let meta = ConnectionMeta::new("127.0.0.1:22401".parse().unwrap(), "tcp");
+
+            let mut cli = tokio::time::timeout(
+                Duration::from_secs(2),
+                outbound.wrap_stream(Box::new(cli_io), &target, &meta),
+            )
+            .await
+            .expect("stream-up wrap_stream must return immediately without awaiting GET 200 OK")
+            .unwrap();
+
+            cli.write_all(b"stream-up-unlock").await.unwrap();
+            cli.flush().await.unwrap();
+            let mut reply = Vec::new();
+            cli.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"lazy-200-up");
+            drop(cli);
+            drop(outbound);
+            srv_task.await.unwrap();
+        }
     }
 }

@@ -157,10 +157,6 @@ impl VmessRequestHeader {
 
         if self.command != VmessCommand::Mux {
             encode_vmess_addr(&self.target, &mut buf)?;
-        } else {
-            // V2Ray Mux.Cool dummy destination if needed; standard VMess omits address only in VLESS,
-            // while VMess Mux uses v1.mux.cool:666 or omits address if client omits. Write standard addr:
-            encode_vmess_addr(&self.target, &mut buf)?;
         }
 
         if pad_len > 0 {
@@ -175,7 +171,7 @@ impl VmessRequestHeader {
     }
 
     pub fn decode_command_plaintext(plain: &[u8], is_aead: bool) -> Result<Self> {
-        if plain.len() < 41 + 4 {
+        if plain.len() < 38 + 4 {
             bail!("vmess command header too short: {}", plain.len());
         }
         let expected_fnv = u32::from_be_bytes(plain[plain.len() - 4..].try_into().unwrap());
@@ -201,14 +197,21 @@ impl VmessRequestHeader {
         let security = VmessSecurity::from_byte(p_sec & 0x0F)?.resolved();
         let command = VmessCommand::from_byte(plain[37])?;
 
-        let addr_region_end = plain.len() - 4;
-        if 38 + pad_len > addr_region_end {
-            bail!("vmess header padding overflows header length");
-        }
-        let addr_slice = &plain[38..addr_region_end - pad_len];
-        let target = if command == VmessCommand::Mux && addr_slice.is_empty() {
-            TargetAddr::new("v1.mux.cool", 666)
+        let target = if command == VmessCommand::Mux {
+            if plain.len() != 38 + pad_len + 4 {
+                bail!(
+                    "vmess mux header length mismatch: expected {}, got {}",
+                    38 + pad_len + 4,
+                    plain.len()
+                );
+            }
+            TargetAddr::new("v1.mux.cool", 0)
         } else {
+            let addr_region_end = plain.len() - 4;
+            if 38 + pad_len > addr_region_end {
+                bail!("vmess header padding overflows header length");
+            }
+            let addr_slice = &plain[38..addr_region_end - pad_len];
             let (addr, consumed) = decode_vmess_addr_slice(addr_slice)?;
             if consumed != addr_slice.len() {
                 bail!(
@@ -507,9 +510,9 @@ pub async fn decode_legacy_md5_request_header<R: AsyncRead + Unpin + ?Sized>(
     let iv = legacy_md5_header_iv(timestamp);
     let mut cfb = StreamCipher::new_decryptor(StreamCipherKind::Aes128Cfb, base_cmd_key, &iv)?;
 
-    // Fixed 41-byte prefix: [Ver(1), IV(16), Key(16), V(1), Opt(1), P|Sec(1), Res(1), Cmd(1), Port(2), ATYP(1)]
+    // Fixed 38-byte prefix: [Ver(1), IV(16), Key(16), V(1), Opt(1), P|Sec(1), Res(1), Cmd(1)]
     let mut plain = Vec::with_capacity(80);
-    let mut prefix = [0u8; 41];
+    let mut prefix = [0u8; 38];
     reader.read_exact(&mut prefix).await?;
     cfb.apply_keystream(&mut prefix);
     if prefix[0] != VMESS_VERSION {
@@ -518,31 +521,38 @@ pub async fn decode_legacy_md5_request_header<R: AsyncRead + Unpin + ?Sized>(
     plain.extend_from_slice(&prefix);
 
     let pad_len = (prefix[35] >> 4) as usize;
-    let atyp = prefix[40];
-    match atyp {
-        0x01 => {
-            let mut b = [0u8; 4];
-            reader.read_exact(&mut b).await?;
-            cfb.apply_keystream(&mut b);
-            plain.extend_from_slice(&b);
+    let command = VmessCommand::from_byte(prefix[37])?;
+    if command != VmessCommand::Mux {
+        let mut port_atyp = [0u8; 3];
+        reader.read_exact(&mut port_atyp).await?;
+        cfb.apply_keystream(&mut port_atyp);
+        plain.extend_from_slice(&port_atyp);
+        let atyp = port_atyp[2];
+        match atyp {
+            0x01 => {
+                let mut b = [0u8; 4];
+                reader.read_exact(&mut b).await?;
+                cfb.apply_keystream(&mut b);
+                plain.extend_from_slice(&b);
+            }
+            0x02 => {
+                let mut dlen_b = [0u8; 1];
+                reader.read_exact(&mut dlen_b).await?;
+                cfb.apply_keystream(&mut dlen_b);
+                plain.push(dlen_b[0]);
+                let mut domain = vec![0u8; dlen_b[0] as usize];
+                reader.read_exact(&mut domain).await?;
+                cfb.apply_keystream(&mut domain);
+                plain.extend_from_slice(&domain);
+            }
+            0x03 => {
+                let mut b = [0u8; 16];
+                reader.read_exact(&mut b).await?;
+                cfb.apply_keystream(&mut b);
+                plain.extend_from_slice(&b);
+            }
+            other => bail!("unsupported legacy vmess ATYP 0x{other:02x}"),
         }
-        0x02 => {
-            let mut dlen_b = [0u8; 1];
-            reader.read_exact(&mut dlen_b).await?;
-            cfb.apply_keystream(&mut dlen_b);
-            plain.push(dlen_b[0]);
-            let mut domain = vec![0u8; dlen_b[0] as usize];
-            reader.read_exact(&mut domain).await?;
-            cfb.apply_keystream(&mut domain);
-            plain.extend_from_slice(&domain);
-        }
-        0x03 => {
-            let mut b = [0u8; 16];
-            reader.read_exact(&mut b).await?;
-            cfb.apply_keystream(&mut b);
-            plain.extend_from_slice(&b);
-        }
-        other => bail!("unsupported legacy vmess ATYP 0x{other:02x}"),
     }
 
     let mut tail = vec![0u8; pad_len + 4];

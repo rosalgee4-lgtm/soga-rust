@@ -162,10 +162,14 @@ pub(crate) struct SmuxStreamState {
     inner: Mutex<SmuxStreamInner>,
     rx_space_notify: Notify,
     session_buffered: Arc<AtomicUsize>,
+    session_space_notify: Arc<Notify>,
 }
 
 impl SmuxStreamState {
-    pub(crate) fn new(session_buffered: Arc<AtomicUsize>) -> Arc<Self> {
+    pub(crate) fn new(
+        session_buffered: Arc<AtomicUsize>,
+        session_space_notify: Arc<Notify>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(SmuxStreamInner {
                 rx_queue: VecDeque::new(),
@@ -181,6 +185,7 @@ impl SmuxStreamState {
             }),
             rx_space_notify: Notify::new(),
             session_buffered,
+            session_space_notify,
         })
     }
 
@@ -193,7 +198,8 @@ impl SmuxStreamState {
             return false;
         }
         loop {
-            let notified = self.rx_space_notify.notified();
+            let stream_notified = self.rx_space_notify.notified();
+            let session_notified = self.session_space_notify.notified();
             {
                 let mut guard = self.inner.lock();
                 if guard.local_closed
@@ -222,7 +228,10 @@ impl SmuxStreamState {
                     return true;
                 }
             }
-            notified.await;
+            tokio::select! {
+                _ = stream_notified => {}
+                _ = session_notified => {}
+            }
         }
     }
 
@@ -258,7 +267,7 @@ impl SmuxStreamState {
     }
 
     fn fail_overflow(&self, msg: &'static str) {
-        let (rw, ww) = {
+        let (rw, ww, drained) = {
             let mut guard = self.inner.lock();
             guard.rx_queue.clear();
             let drained = std::mem::replace(&mut guard.rx_buffered_bytes, 0);
@@ -266,7 +275,7 @@ impl SmuxStreamState {
                 self.session_buffered.fetch_sub(drained, Ordering::AcqRel);
             }
             guard.rx_error = Some(io::Error::new(io::ErrorKind::InvalidData, msg));
-            (guard.read_waker.take(), guard.write_win_waker.take())
+            (guard.read_waker.take(), guard.write_win_waker.take(), drained)
         };
         if let Some(w) = rw {
             w.wake();
@@ -275,6 +284,9 @@ impl SmuxStreamState {
             w.wake();
         }
         self.rx_space_notify.notify_waiters();
+        if drained > 0 {
+            self.session_space_notify.notify_waiters();
+        }
     }
 
     fn on_peer_fin(&self) -> bool {
@@ -318,10 +330,11 @@ impl SmuxStreamState {
             w.wake();
         }
         self.rx_space_notify.notify_waiters();
+        self.session_space_notify.notify_waiters();
     }
 
     fn on_local_drop(&self) {
-        {
+        let drained = {
             let mut guard = self.inner.lock();
             guard.local_closed = true;
             guard.rx_queue.clear();
@@ -329,8 +342,12 @@ impl SmuxStreamState {
             if drained > 0 {
                 self.session_buffered.fetch_sub(drained, Ordering::AcqRel);
             }
-        }
+            drained
+        };
         self.rx_space_notify.notify_waiters();
+        if drained > 0 {
+            self.session_space_notify.notify_waiters();
+        }
     }
 
     fn is_fully_closed(&self) -> bool {
@@ -471,6 +488,7 @@ impl AsyncRead for SmuxSubStream {
                             .session_buffered
                             .fetch_sub(clen, Ordering::AcqRel);
                         this.state.rx_space_notify.notify_waiters();
+                        this.state.session_space_notify.notify_waiters();
                     }
                     if !chunk.is_empty() {
                         this.current = chunk;
@@ -712,6 +730,7 @@ fn accept_smux_with_keepalive(
     let pending_closes = Arc::new(PendingSmuxCloses::default());
     let session_version = Arc::new(AtomicU8::new(ver));
     let session_buffered = Arc::new(AtomicUsize::new(0));
+    let session_space_notify = Arc::new(Notify::new());
 
     let (mut reader, writer) = tokio::io::split(stream);
     let closes_w = Arc::clone(&pending_closes);
@@ -730,7 +749,10 @@ fn accept_smux_with_keepalive(
             match frame.cmd {
                 SMUX_CMD_SYN => {
                     streams.retain(|_, st| !st.is_fully_closed());
-                    let state = SmuxStreamState::new(Arc::clone(&session_buffered));
+                    let state = SmuxStreamState::new(
+                        Arc::clone(&session_buffered),
+                        Arc::clone(&session_space_notify),
+                    );
                     streams.insert(frame.stream_id, Arc::clone(&state));
                     if active_ver == 2 {
                         let _ = out_tx
@@ -813,6 +835,7 @@ pub struct SmuxClient {
     pending_closes: Arc<PendingSmuxCloses>,
     streams: Arc<Mutex<HashMap<u32, Arc<SmuxStreamState>>>>,
     session_buffered: Arc<AtomicUsize>,
+    session_space_notify: Arc<Notify>,
     alive: Arc<AtomicBool>,
 }
 
@@ -824,6 +847,7 @@ impl SmuxClient {
         let streams: Arc<Mutex<HashMap<u32, Arc<SmuxStreamState>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let session_buffered = Arc::new(AtomicUsize::new(0));
+        let session_space_notify = Arc::new(Notify::new());
         let session_version = Arc::new(AtomicU8::new(ver));
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -915,6 +939,7 @@ impl SmuxClient {
             pending_closes,
             streams,
             session_buffered,
+            session_space_notify,
             alive,
         }
     }
@@ -924,7 +949,10 @@ impl SmuxClient {
             bail!("Smux client tunnel is closed");
         }
         let sid = self.next_stream_id.fetch_add(2, Ordering::Relaxed);
-        let state = SmuxStreamState::new(Arc::clone(&self.session_buffered));
+        let state = SmuxStreamState::new(
+            Arc::clone(&self.session_buffered),
+            Arc::clone(&self.session_space_notify),
+        );
         {
             let mut guard = self.streams.lock();
             guard.retain(|_, st| !st.is_fully_closed());
@@ -979,7 +1007,8 @@ mod tests {
             .unwrap();
 
         let session_buf = Arc::new(AtomicUsize::new(0));
-        let st1 = SmuxStreamState::new(Arc::clone(&session_buf));
+        let session_notify = Arc::new(Notify::new());
+        let st1 = SmuxStreamState::new(Arc::clone(&session_buf), Arc::clone(&session_notify));
         let sub_drop = SmuxSubStream::new(
             2,
             11,
@@ -990,7 +1019,7 @@ mod tests {
         // Drop while out_tx is completely full!
         drop(sub_drop);
 
-        let st2 = SmuxStreamState::new(session_buf);
+        let st2 = SmuxStreamState::new(session_buf, session_notify);
         let mut sub_shutdown = SmuxSubStream::new(
             2,
             13,
@@ -1023,7 +1052,8 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel::<SmuxFrame>(1);
         let pending_closes = Arc::new(PendingSmuxCloses::default());
         let session_buf = Arc::new(AtomicUsize::new(0));
-        let state = SmuxStreamState::new(session_buf);
+        let session_notify = Arc::new(Notify::new());
+        let state = SmuxStreamState::new(session_buf, session_notify);
         let mut sub = SmuxSubStream::new(2, 21, Arc::clone(&state), out_tx.clone(), pending_closes);
 
         // Saturate the 1-slot `out_tx` channel so `try_send` inside `poll_read` fails!
@@ -1178,5 +1208,116 @@ mod tests {
                 .expect_err("overflowed Smux v2 stream must return error");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[tokio::test]
+    async fn test_smux_v1_cross_stream_16mib_session_buffer_wakes_blocked_stream() {
+        let (mut raw_cli, raw_srv) = tokio::io::duplex(256 * 1024);
+        let mut accept_rx = accept_smux(Box::new(raw_srv), 1);
+
+        // Open 5 Smux v1 streams: 1, 3, 5, 7, 9.
+        let mut srv_streams = Vec::new();
+        let mut wire = BytesMut::new();
+        for sid in [1u32, 3, 5, 7, 9] {
+            wire.clear();
+            SmuxFrame {
+                version: 1,
+                cmd: SMUX_CMD_SYN,
+                stream_id: sid,
+                payload: Bytes::new(),
+            }
+            .encode(&mut wire);
+            raw_cli.write_all(&wire).await.unwrap();
+            srv_streams.push(accept_rx.recv().await.unwrap());
+        }
+
+        // Fill streams 1, 3, 5, 7 with 4 MiB each (`4 * 4 MiB = 16 MiB == SMUX_MAX_SESSION_BUFFER`).
+        let chunk_32k = Bytes::from(vec![0xABu8; 32 * 1024]);
+        let frames_per_4mib = SMUX_MAX_STREAM_BUFFER / (32 * 1024);
+        for sid in [1u32, 3, 5, 7] {
+            for _ in 0..frames_per_4mib {
+                wire.clear();
+                SmuxFrame {
+                    version: 1,
+                    cmd: SMUX_CMD_PSH,
+                    stream_id: sid,
+                    payload: chunk_32k.clone(),
+                }
+                .encode(&mut wire);
+                raw_cli.write_all(&wire).await.unwrap();
+            }
+        }
+
+        // Send a PSH frame on stream 9: session demuxer blocks in `push_rx_v1` because
+        // `session_buffered == 16 MiB`, even though stream 9 itself has 0 bytes buffered!
+        wire.clear();
+        SmuxFrame {
+            version: 1,
+            cmd: SMUX_CMD_PSH,
+            stream_id: 9,
+            payload: Bytes::from_static(b"cross-stream-unblocked"),
+        }
+        .encode(&mut wire);
+        raw_cli.write_all(&wire).await.unwrap();
+        raw_cli.flush().await.unwrap();
+
+        let mut s9 = srv_streams.pop().unwrap();
+        let _s7 = srv_streams.pop().unwrap();
+        let _s5 = srv_streams.pop().unwrap();
+        let s3 = srv_streams.pop().unwrap();
+        let mut s1 = srv_streams.pop().unwrap();
+
+        // Stream 9 must still be waiting before any other stream frees session buffer space.
+        let mut probe9 = [0u8; 22];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), s9.read_exact(&mut probe9))
+                .await
+                .is_err(),
+            "stream 9 must block while session buffer is at 16 MiB cap"
+        );
+
+        // Reading 32 KiB from stream 1 MUST notify `session_space_notify` and unblock stream 9!
+        let mut drain1 = vec![0u8; 32 * 1024];
+        s1.read_exact(&mut drain1).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), s9.read_exact(&mut probe9))
+            .await
+            .expect("reading stream 1 must wake session demuxer blocked on stream 9")
+            .unwrap();
+        assert_eq!(&probe9, b"cross-stream-unblocked");
+
+        // Re-fill the 32 KiB on stream 1 back to 16 MiB, park another PSH on stream 9,
+        // and verify dropping stream 3 (`on_local_drop`) ALSO wakes stream 9!
+        wire.clear();
+        SmuxFrame {
+            version: 1,
+            cmd: SMUX_CMD_PSH,
+            stream_id: 1,
+            payload: chunk_32k,
+        }
+        .encode(&mut wire);
+        SmuxFrame {
+            version: 1,
+            cmd: SMUX_CMD_PSH,
+            stream_id: 9,
+            payload: Bytes::from_static(b"after-drop-ok"),
+        }
+        .encode(&mut wire);
+        raw_cli.write_all(&wire).await.unwrap();
+        raw_cli.flush().await.unwrap();
+
+        let mut probe9_b = [0u8; 13];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), s9.read_exact(&mut probe9_b))
+                .await
+                .is_err()
+        );
+        drop(s3);
+
+        tokio::time::timeout(Duration::from_secs(2), s9.read_exact(&mut probe9_b))
+            .await
+            .expect("dropping stream 3 must wake session demuxer blocked on stream 9")
+            .unwrap();
+        assert_eq!(&probe9_b, b"after-drop-ok");
     }
 }

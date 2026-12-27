@@ -1,6 +1,7 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -16,6 +17,9 @@ use crate::{
     BoxDatagram, BoxFuture, BoxStream, ConnectionMeta, OutboundConnector, TargetAddr,
 };
 
+/// Default timeout protecting VLESS outbound protocol handshakes (including 1-RTT PQ key exchange).
+pub const DEFAULT_VLESS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Debug)]
 pub struct VlessOutboundConfig {
     pub server_addr: TargetAddr,
@@ -30,6 +34,7 @@ pub struct VlessOutbound {
     encryption: Option<VlessEncryptionOutbound>,
     lower: Option<Arc<dyn OutboundConnector>>,
     xudp: bool,
+    handshake_timeout: Duration,
 }
 
 impl VlessOutbound {
@@ -60,12 +65,23 @@ impl VlessOutbound {
             encryption,
             lower,
             xudp: false,
+            handshake_timeout: DEFAULT_VLESS_HANDSHAKE_TIMEOUT,
         })
     }
 
     pub fn with_xudp(mut self, xudp: bool) -> Self {
         self.xudp = xudp;
         self
+    }
+
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    #[inline]
+    pub const fn handshake_timeout(&self) -> Duration {
+        self.handshake_timeout
     }
 
     #[inline]
@@ -119,56 +135,65 @@ impl VlessOutbound {
         target: &TargetAddr,
         direct_ctrl: Option<Arc<VisionDirectControl>>,
     ) -> Result<BoxStream> {
-        let is_vision = self
-            .config
-            .flow
-            .as_deref()
-            .is_some_and(|f| f == VLESS_FLOW_VISION);
-        let effective_direct_ctrl = if is_vision {
-            if self.encryption.is_some() {
-                Some(direct_ctrl.unwrap_or_else(VisionDirectControl::new))
+        let timeout_dur = self.handshake_timeout;
+        tokio::time::timeout(timeout_dur, async {
+            let is_vision = self
+                .config
+                .flow
+                .as_deref()
+                .is_some_and(|f| f == VLESS_FLOW_VISION);
+            // When inner `vless_encryption` is enabled alongside `xtls-rprx-vision`, ignore any
+            // outer TLS/REALITY `VisionDirectControl` so outer TLS/REALITY stays encrypted, and
+            // create an isolated `VisionDirectControl` shared exclusively between
+            // `VlessEncryptedStream` and `VisionStream`.
+            let effective_direct_ctrl = if is_vision {
+                if self.encryption.is_some() {
+                    Some(VisionDirectControl::new())
+                } else {
+                    direct_ctrl
+                }
             } else {
-                direct_ctrl
+                None
+            };
+            if let Some(enc) = &self.encryption {
+                transport = enc
+                    .connect_with_direct_control(transport, effective_direct_ctrl.clone())
+                    .await?;
             }
-        } else {
-            None
-        };
-        if let Some(enc) = &self.encryption {
-            transport = enc
-                .connect_with_direct_control(transport, effective_direct_ctrl.clone())
-                .await?;
-        }
 
-        let addons = VlessAddons {
-            flow: if is_vision {
-                VLESS_FLOW_VISION.to_string()
+            let addons = VlessAddons {
+                flow: if is_vision {
+                    VLESS_FLOW_VISION.to_string()
+                } else {
+                    String::new()
+                },
+                seed: Vec::new(),
+            };
+            let req = VlessRequestHeader {
+                version: VLESS_VERSION,
+                uuid: self.config.uuid,
+                addons,
+                command: VlessCommand::Tcp,
+                target: Some(target.clone()),
+            };
+
+            let wire_hdr = encode_vless_request_header(&req)?;
+            transport.write_all(&wire_hdr).await?;
+            transport.flush().await?;
+
+            let vless_stream = VlessStream::new_client(transport);
+            if is_vision {
+                Ok(Box::new(VisionStream::with_direct_control(
+                    vless_stream,
+                    self.config.uuid,
+                    effective_direct_ctrl,
+                )) as BoxStream)
             } else {
-                String::new()
-            },
-            seed: Vec::new(),
-        };
-        let req = VlessRequestHeader {
-            version: VLESS_VERSION,
-            uuid: self.config.uuid,
-            addons,
-            command: VlessCommand::Tcp,
-            target: Some(target.clone()),
-        };
-
-        let wire_hdr = encode_vless_request_header(&req)?;
-        transport.write_all(&wire_hdr).await?;
-        transport.flush().await?;
-
-        let vless_stream = VlessStream::new_client(transport);
-        if is_vision {
-            Ok(Box::new(VisionStream::with_direct_control(
-                vless_stream,
-                self.config.uuid,
-                effective_direct_ctrl,
-            )))
-        } else {
-            Ok(Box::new(vless_stream))
-        }
+                Ok(Box::new(vless_stream) as BoxStream)
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("vless outbound stream handshake timed out after {timeout_dur:?}"))?
     }
 
     pub async fn handshake_xudp_datagram(
@@ -185,58 +210,63 @@ impl VlessOutbound {
         direct_ctrl: Option<Arc<VisionDirectControl>>,
         initial_target: Option<TargetAddr>,
     ) -> Result<BoxDatagram> {
-        let is_vision = self
-            .config
-            .flow
-            .as_deref()
-            .is_some_and(|f| f == VLESS_FLOW_VISION);
-        let effective_direct_ctrl = if is_vision {
-            if self.encryption.is_some() {
-                Some(direct_ctrl.unwrap_or_else(VisionDirectControl::new))
+        let timeout_dur = self.handshake_timeout;
+        tokio::time::timeout(timeout_dur, async {
+            let is_vision = self
+                .config
+                .flow
+                .as_deref()
+                .is_some_and(|f| f == VLESS_FLOW_VISION);
+            let effective_direct_ctrl = if is_vision {
+                if self.encryption.is_some() {
+                    Some(VisionDirectControl::new())
+                } else {
+                    direct_ctrl
+                }
             } else {
-                direct_ctrl
+                None
+            };
+            if let Some(enc) = &self.encryption {
+                transport = enc
+                    .connect_with_direct_control(transport, effective_direct_ctrl.clone())
+                    .await?;
             }
-        } else {
-            None
-        };
-        if let Some(enc) = &self.encryption {
-            transport = enc
-                .connect_with_direct_control(transport, effective_direct_ctrl.clone())
-                .await?;
-        }
 
-        let addons = VlessAddons {
-            flow: if is_vision {
-                VLESS_FLOW_VISION.to_string()
+            let addons = VlessAddons {
+                flow: if is_vision {
+                    VLESS_FLOW_VISION.to_string()
+                } else {
+                    String::new()
+                },
+                seed: Vec::new(),
+            };
+            let req = VlessRequestHeader {
+                version: VLESS_VERSION,
+                uuid: self.config.uuid,
+                addons,
+                command: VlessCommand::Mux,
+                target: Some(TargetAddr::new("v1.mux.cool", 666)),
+            };
+
+            let wire_hdr = encode_vless_request_header(&req)?;
+            transport.write_all(&wire_hdr).await?;
+            transport.flush().await?;
+
+            let vless_stream = VlessStream::new_client(transport);
+            let mux_stream: BoxStream = if is_vision {
+                Box::new(VisionStream::with_direct_control(
+                    vless_stream,
+                    self.config.uuid,
+                    effective_direct_ctrl,
+                ))
             } else {
-                String::new()
-            },
-            seed: Vec::new(),
-        };
-        let req = VlessRequestHeader {
-            version: VLESS_VERSION,
-            uuid: self.config.uuid,
-            addons,
-            command: VlessCommand::Mux,
-            target: Some(TargetAddr::new("v1.mux.cool", 666)),
-        };
+                Box::new(vless_stream)
+            };
 
-        let wire_hdr = encode_vless_request_header(&req)?;
-        transport.write_all(&wire_hdr).await?;
-        transport.flush().await?;
-
-        let vless_stream = VlessStream::new_client(transport);
-        let mux_stream: BoxStream = if is_vision {
-            Box::new(VisionStream::with_direct_control(
-                vless_stream,
-                self.config.uuid,
-                effective_direct_ctrl,
-            ))
-        } else {
-            Box::new(vless_stream)
-        };
-
-        Ok(Box::new(VlessXudpDatagram::new(mux_stream, initial_target)))
+            Ok(Box::new(VlessXudpDatagram::new(mux_stream, initial_target)) as BoxDatagram)
+        })
+        .await
+        .map_err(|_| anyhow!("vless outbound xudp handshake timed out after {timeout_dur:?}"))?
     }
 
     pub async fn handshake_datagram(
@@ -244,25 +274,30 @@ impl VlessOutbound {
         mut transport: BoxStream,
         target: &TargetAddr,
     ) -> Result<BoxDatagram> {
-        if let Some(enc) = &self.encryption {
-            transport = enc.connect(transport).await?;
-        }
+        let timeout_dur = self.handshake_timeout;
+        tokio::time::timeout(timeout_dur, async {
+            if let Some(enc) = &self.encryption {
+                transport = enc.connect(transport).await?;
+            }
 
-        let req = VlessRequestHeader {
-            version: VLESS_VERSION,
-            uuid: self.config.uuid,
-            addons: VlessAddons::default(),
-            command: VlessCommand::Udp,
-            target: Some(target.clone()),
-        };
-        let wire_hdr = encode_vless_request_header(&req)?;
-        transport.write_all(&wire_hdr).await?;
-        transport.flush().await?;
+            let req = VlessRequestHeader {
+                version: VLESS_VERSION,
+                uuid: self.config.uuid,
+                addons: VlessAddons::default(),
+                command: VlessCommand::Udp,
+                target: Some(target.clone()),
+            };
+            let wire_hdr = encode_vless_request_header(&req)?;
+            transport.write_all(&wire_hdr).await?;
+            transport.flush().await?;
 
-        Ok(Box::new(VlessUdpDatagram::new_client(
-            transport,
-            target.clone(),
-        )))
+            Ok(Box::new(VlessUdpDatagram::new_client(
+                transport,
+                target.clone(),
+            )) as BoxDatagram)
+        })
+        .await
+        .map_err(|_| anyhow!("vless outbound datagram handshake timed out after {timeout_dur:?}"))?
     }
 }
 

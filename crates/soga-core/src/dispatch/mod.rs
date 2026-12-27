@@ -7,7 +7,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use parking_lot::Mutex;
-use soga_config::{Conf, DnsStrategy, NodeSpec};
+use soga_config::{Conf, DnsStrategy, NodeSpec, ServerType};
 use soga_proxy::mux::{accept_uot_stream, detect_uot_destination};
 use soga_proxy::outbound::{Dialer, DialerConfig};
 use soga_proxy::{
@@ -97,6 +97,92 @@ fn order_ips_for_strategy(ips: &[IpAddr], strategy: DnsStrategy) -> Vec<IpAddr> 
             out.extend(ips.iter().copied().filter(IpAddr::is_ipv6));
             out
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_udp_target(
+    audit: &AuditEngine,
+    user_id: Option<u32>,
+    real_ip: IpAddr,
+    target: &TargetAddr,
+    sniffed_domain: Option<&str>,
+    sniff_protocol: Option<&str>,
+    is_bittorrent: bool,
+    payload: &[u8],
+    use_direct_target_dial: bool,
+    direct_dns_strategy: DnsStrategy,
+    global_dns_strategy: DnsStrategy,
+) -> AuditVerdict {
+    let initial = audit
+        .evaluate(&AuditRequest {
+            user_id,
+            client_ip: Some(real_ip),
+            target,
+            sniffed_domain,
+            sniff_protocol,
+            is_bittorrent,
+            is_udp: true,
+            payload: Some(payload),
+            dns_strategy_override: None,
+        })
+        .await;
+
+    let AuditVerdict::Allow { resolved_ips } = initial else {
+        return initial;
+    };
+
+    if !use_direct_target_dial {
+        return AuditVerdict::Allow { resolved_ips };
+    }
+
+    let mut base_ips = resolved_ips;
+    if base_ips.is_empty()
+        && let Some(lit_ip) = target.host.as_ip()
+    {
+        base_ips.push(lit_ip);
+    }
+
+    let filtered = order_ips_for_strategy(&base_ips, direct_dns_strategy);
+    let needs_override_resolve = target.host.as_domain().is_some()
+        && (filtered.is_empty()
+            || (direct_dns_strategy == DnsStrategy::Ipv6First
+                && !base_ips.iter().any(IpAddr::is_ipv6)
+                && global_dns_strategy == DnsStrategy::Ipv4Only)
+            || (direct_dns_strategy == DnsStrategy::Ipv4First
+                && !base_ips.iter().any(IpAddr::is_ipv4)
+                && global_dns_strategy == DnsStrategy::Ipv6Only));
+
+    if needs_override_resolve {
+        match audit
+            .evaluate(&AuditRequest {
+                user_id,
+                client_ip: Some(real_ip),
+                target,
+                sniffed_domain,
+                sniff_protocol,
+                is_bittorrent,
+                is_udp: true,
+                payload: Some(payload),
+                dns_strategy_override: Some(direct_dns_strategy),
+            })
+            .await
+        {
+            AuditVerdict::Allow {
+                resolved_ips: extra_ips,
+            } => {
+                for ip in extra_ips {
+                    if !base_ips.contains(&ip) {
+                        base_ips.push(ip);
+                    }
+                }
+            }
+            reject @ AuditVerdict::Reject(_) => return reject,
+        }
+    }
+
+    AuditVerdict::Allow {
+        resolved_ips: base_ips,
     }
 }
 
@@ -385,9 +471,12 @@ impl Dispatcher {
             return;
         };
 
-        // When dialing directly, filter/order post-DNS audited IPs according to `selected.dns_strategy()`
-        // and attempt each candidate IP in order for multi-IP failover without TOCTOU DNS rebinding.
-        let (mut outbound_stream, dialed_ip) = if selected.is_direct {
+        // When dialing directly (without a fixed/redirect `server`), filter/order post-DNS audited IPs
+        // according to `selected.dns_strategy()` and attempt each candidate IP in order for multi-IP failover
+        // without TOCTOU DNS rebinding.
+        let use_direct_target_dial =
+            selected.is_direct() && !selected.has_fixed_or_redirect_server();
+        let (mut outbound_stream, dialed_ip) = if use_direct_target_dial {
             let out_strategy = selected.dns_strategy();
             let mut base_ips = resolved_ips.clone();
             if base_ips.is_empty()
@@ -531,7 +620,7 @@ impl Dispatcher {
         // 8. Open AccessLog session ( ->): always records `real_ip`
         //    to local 8-field sink and tracks live upload/download byte deltas + close reason for Protobuf push.
         let access_session = if self.access_log.is_enabled() {
-            let dest_ip = if selected.is_direct {
+            let dest_ip = if use_direct_target_dial {
                 dialed_ip.or(primary_resolved_ip)
             } else {
                 primary_resolved_ip.or_else(|| effective_target.host.as_ip())
@@ -602,7 +691,7 @@ impl Dispatcher {
         guard.flush_traffic();
     }
 
-    async fn handle_datagram(&self, mut datagram: BoxDatagram, meta: ConnectionMeta) {
+    async fn handle_datagram(&self, mut datagram: BoxDatagram, mut meta: ConnectionMeta) {
         let peer_ip = canonical_ip(meta.peer_addr.ip());
         let real_ip = meta.effective_client_ip();
 
@@ -618,6 +707,21 @@ impl Dispatcher {
         } else {
             None
         };
+
+        if self.spec.server_type == ServerType::Ssr
+            && meta.ssr_client_id.is_none()
+            && let Some(uid) = meta.user_id
+        {
+            meta.ssr_client_id = self
+                .limiters
+                .lookup_active_ssr_cid_for_ip(uid, real_ip)
+                .or_else(|| {
+                    let raw_ip = meta.real_peer_addr.ip();
+                    (raw_ip != real_ip)
+                        .then(|| self.limiters.lookup_active_ssr_cid_for_ip(uid, raw_ip))
+                        .flatten()
+                });
+        }
 
         let policy = self.policy.load_full();
 
@@ -705,9 +809,10 @@ impl Dispatcher {
             Arc::new(Mutex::new(HashMap::new()));
         let active_log_session: Arc<Mutex<Option<Arc<AccessLogSessionGuard>>>> =
             Arc::new(Mutex::new(None));
-        let is_direct_outbound = selected.is_direct;
+        let use_direct_target_dial =
+            selected.is_direct() && !selected.has_fixed_or_redirect_server();
         let direct_dns_strategy = selected.dns_strategy();
-        let direct_strategy_override = is_direct_outbound.then_some(direct_dns_strategy);
+        let global_dns_strategy = policy.fallback_dialer.config().dns_strategy;
         let sniff_cfg = policy.sniff;
         let remote_log_on = self.access_log.is_remote_enabled();
         let user_cancel_check = user_cancel.clone();
@@ -735,22 +840,23 @@ impl Dispatcher {
                     let audit_ref = Arc::clone(&self.audit);
                     let uid = meta.user_id;
                     return Box::pin(async move {
-                        let v = audit_ref
-                            .evaluate(&AuditRequest {
-                                user_id: uid,
-                                client_ip: Some(real_ip),
-                                target: &pkt_target,
-                                sniffed_domain: None,
-                                sniff_protocol: Some("bt"),
-                                is_bittorrent: true,
-                                is_udp: true,
-                                payload: Some(&payload),
-                                dns_strategy_override: direct_strategy_override,
-                            })
-                            .await;
+                        let v = evaluate_udp_target(
+                            &audit_ref,
+                            uid,
+                            real_ip,
+                            &pkt_target,
+                            None,
+                            Some("bt"),
+                            true,
+                            &payload,
+                            use_direct_target_dial,
+                            direct_dns_strategy,
+                            global_dns_strategy,
+                        )
+                        .await;
                         match v {
                             AuditVerdict::Allow { resolved_ips } => {
-                                if is_direct_outbound {
+                                if use_direct_target_dial {
                                     let ordered =
                                         order_ips_for_strategy(&resolved_ips, direct_dns_strategy);
                                     match ordered.first().copied() {
@@ -824,28 +930,29 @@ impl Dispatcher {
                 let cache_ptr_target = effective_target.clone();
 
                 let res_fut = async move {
-                    let verdict = audit_ref
-                        .evaluate(&AuditRequest {
-                            user_id: uid,
-                            client_ip: Some(real_ip),
-                            target: &cache_ptr_target,
-                            sniffed_domain: sniff_dom.as_deref(),
-                            sniff_protocol: sniff_proto,
-                            is_bittorrent: false,
-                            is_udp: true,
-                            payload: Some(&payload),
-                            dns_strategy_override: direct_strategy_override,
-                        })
-                        .await;
+                    let verdict = evaluate_udp_target(
+                        &audit_ref,
+                        uid,
+                        real_ip,
+                        &cache_ptr_target,
+                        sniff_dom.as_deref(),
+                        sniff_proto,
+                        false,
+                        &payload,
+                        use_direct_target_dial,
+                        direct_dns_strategy,
+                        global_dns_strategy,
+                    )
+                    .await;
 
                     let result = match verdict {
                         AuditVerdict::Allow { resolved_ips } => {
-                            let candidate_ips = if is_direct_outbound {
+                            let candidate_ips = if use_direct_target_dial {
                                 order_ips_for_strategy(&resolved_ips, direct_dns_strategy)
                             } else {
                                 resolved_ips
                             };
-                            if is_direct_outbound && candidate_ips.is_empty() {
+                            if use_direct_target_dial && candidate_ips.is_empty() {
                                 debug!(
                                     node = node_id,
                                     target = %cache_ptr_target,
@@ -855,7 +962,7 @@ impl Dispatcher {
                                 None
                             } else {
                                 let primary_ip = candidate_ips.first().copied();
-                                let send_dest = if is_direct_outbound
+                                let send_dest = if use_direct_target_dial
                                     && let Some(rip) = primary_ip
                                 {
                                     TargetAddr::new(rip, cache_ptr_target.port)
@@ -1025,7 +1132,7 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use soga_config::{CliArgs, ServerType, load_with_env};
+    use soga_config::{CliArgs, load_with_env};
     use soga_proxy::{PanelCredential, ProxyUser};
     use tokio::net::UdpSocket;
     use tokio::sync::mpsc;
@@ -1964,6 +2071,524 @@ listen_strategy = "ipv6_only"
         assert_eq!(entry_b.upload_bytes, 20);
         assert_eq!(entry_b.download_bytes, 700);
 
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_n12_direct_udp_preserves_dns_yml_group_strategy_and_falls_back_on_strict_outbound() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use bytes::{BufMut, BytesMut};
+        use crate::dns::{DNS_QCLASS_IN, skip_dns_name};
+
+        const QTYPE_AAAA: u16 = 28;
+
+        let a_queries = Arc::new(AtomicUsize::new(0));
+        let aaaa_queries = Arc::new(AtomicUsize::new(0));
+        let a_q_srv = Arc::clone(&a_queries);
+        let aaaa_q_srv = Arc::clone(&aaaa_queries);
+
+        // Mock DNS server answering both A (127.0.0.1) and AAAA (::1)
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_port = dns_sock.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
+                let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+                let name_end = skip_dns_name(&buf[..n], 12).unwrap();
+                let qtype = u16::from_be_bytes([buf[name_end], buf[name_end + 1]]);
+                let q_end = name_end + 4;
+
+                let mut out = BytesMut::with_capacity(64);
+                out.put_u16(tx_id);
+                out.put_u16(0x8180);
+                out.put_u16(1);
+                out.put_u16(1);
+                out.put_u16(0);
+                out.put_u16(0);
+                out.put_slice(&buf[12..q_end]);
+                out.put_u16(0xC00C);
+                out.put_u16(qtype);
+                out.put_u16(DNS_QCLASS_IN);
+                out.put_u32(60);
+                if qtype == QTYPE_AAAA {
+                    aaaa_q_srv.fetch_add(1, Ordering::Relaxed);
+                    out.put_u16(16);
+                    out.put_slice(&Ipv6Addr::LOCALHOST.octets());
+                } else {
+                    a_q_srv.fetch_add(1, Ordering::Relaxed);
+                    out.put_u16(4);
+                    out.put_slice(&Ipv4Addr::LOCALHOST.octets());
+                }
+                let _ = dns_sock.send_to(&out, peer).await;
+            }
+        });
+
+        let v4_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v4_port = v4_echo.local_addr().unwrap().port();
+        let v4_task = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let (n, peer) = v4_echo.recv_from(&mut buf).await.unwrap();
+            v4_echo.send_to(&buf[..n], peer).await.unwrap();
+        });
+
+        // Global conf uses `dns_strategy=ipv6_first`, while `dns.yml` group explicitly forces `strategy: ipv4_only`!
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=ss:91\ndns_strategy=ipv6_first\nban_private_ip=false\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let dns_yaml = format!(
+            "\"udp://127.0.0.1:{dns_port}\":\n  strategy: ipv4_only\n  rules:\n    - \"domain:soga.internal\"\n"
+        );
+        services
+            .dns
+            .reload_dns_yaml_bytes(dns_yaml.as_bytes())
+            .unwrap();
+
+        let spec = NodeSpec::new(91, ServerType::Ss);
+        let users = [ProxyUser {
+            id: 91,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("pw".to_string()),
+        }];
+        let user_store = Arc::new(CoreUserStore::from_users(&users));
+        let ip_cache =
+            IpCacheManager::load_and_spawn(&conf, spec, services.cancel.child_token()).await;
+        let limiters = services.limiters.for_node(spec, 0, 0);
+        limiters.update_users(&users);
+        let audit = AuditEngine::new(
+            &conf,
+            Some(Arc::clone(&services.geo)),
+            Arc::clone(&services.dns),
+            Arc::clone(&services.global_block_list),
+            Arc::clone(&services.global_white_list),
+        );
+        let disp = Dispatcher::new(
+            spec,
+            &conf,
+            false,
+            user_store,
+            ip_cache,
+            limiters,
+            audit,
+            Arc::clone(&services.router),
+            Arc::clone(&services.access_log),
+            services.cancel.child_token(),
+        );
+
+        // 1. Default `direct` (`Ipv6First`) MUST honor `dns.yml`'s `strategy: ipv4_only` without sending any AAAA query!
+        let (up_tx, up_rx) = mpsc::channel::<(Bytes, TargetAddr)>(8);
+        let (down_tx, mut down_rx) = mpsc::channel::<(Bytes, TargetAddr)>(8);
+        let dgram = ChannelInboundDatagram::new(up_rx, move |b, t| {
+            let tx = down_tx.clone();
+            async move {
+                let len = b.len();
+                let _ = tx.send((b, t)).await;
+                Ok(len)
+            }
+        });
+        let mut meta = ConnectionMeta::new("127.0.0.1:47771".parse().unwrap(), "udp");
+        meta.user_id = Some(91);
+        let dom_target = TargetAddr::new("v4group.soga.internal", v4_port);
+        meta.target = Some(dom_target.clone());
+
+        let disp_c = Arc::clone(&disp);
+        let h1 = tokio::spawn(async move {
+            disp_c
+                .dispatch(InboundOutcome::Datagram {
+                    datagram: Box::new(dgram),
+                    meta,
+                })
+                .await;
+        });
+
+        up_tx
+            .send((Bytes::from_static(b"n12-group-v4"), dom_target))
+            .await
+            .unwrap();
+        let (rep, _) = tokio::time::timeout(Duration::from_secs(2), down_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep.as_ref(), b"n12-group-v4");
+        assert!(a_queries.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            aaaa_queries.load(Ordering::Relaxed),
+            0,
+            "direct UDP must preserve dns.yml group ipv4_only strategy instead of overriding with ipv6_first"
+        );
+        drop(up_tx);
+        v4_task.await.unwrap();
+        h1.await.unwrap();
+
+        // 2. When a direct outbound explicitly forces `listen_strategy = "ipv6_only"`, empty IPv6 after first
+        //    `ipv4_only` group lookup triggers fallback lookup with `Some(Ipv6Only)` to fetch AAAA!
+        if let Ok(v6_echo) = UdpSocket::bind("[::1]:0").await {
+            let v6_port = v6_echo.local_addr().unwrap().port();
+            let v6_task = tokio::spawn(async move {
+                let mut buf = [0u8; 128];
+                let (n, peer) = v6_echo.recv_from(&mut buf).await.unwrap();
+                v6_echo.send_to(&buf[..n], peer).await.unwrap();
+            });
+
+            let routes_toml = r#"
+enable = true
+default_out = "strict-v6-direct"
+
+[[outs]]
+name = "strict-v6-direct"
+type = "direct"
+listen_strategy = "ipv6_only"
+"#;
+            services
+                .router
+                .reload_routes_toml_bytes(routes_toml.as_bytes())
+                .unwrap();
+
+            let (up_tx2, up_rx2) = mpsc::channel::<(Bytes, TargetAddr)>(8);
+            let (down_tx2, mut down_rx2) = mpsc::channel::<(Bytes, TargetAddr)>(8);
+            let dgram2 = ChannelInboundDatagram::new(up_rx2, move |b, t| {
+                let tx = down_tx2.clone();
+                async move {
+                    let len = b.len();
+                    let _ = tx.send((b, t)).await;
+                    Ok(len)
+                }
+            });
+            let mut meta2 = ConnectionMeta::new("127.0.0.1:47772".parse().unwrap(), "udp");
+            meta2.user_id = Some(91);
+            let dom_target2 = TargetAddr::new("dual.soga.internal", v6_port);
+            meta2.target = Some(dom_target2.clone());
+
+            let h2 = tokio::spawn(async move {
+                disp.dispatch(InboundOutcome::Datagram {
+                    datagram: Box::new(dgram2),
+                    meta: meta2,
+                })
+                .await;
+            });
+
+            up_tx2
+                .send((Bytes::from_static(b"n12-fallback-v6"), dom_target2))
+                .await
+                .unwrap();
+            let (rep2, _) = tokio::time::timeout(Duration::from_secs(2), down_rx2.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rep2.as_ref(), b"n12-fallback-v6");
+            assert!(aaaa_queries.load(Ordering::Relaxed) >= 1);
+
+            drop(up_tx2);
+            v6_task.await.unwrap();
+            h2.await.unwrap();
+        }
+
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_n24_direct_outbound_with_server_does_not_prefilter_opposite_family_client_target() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Redirected local IPv4 TCP + UDP echo endpoints
+        let tcp_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_srv.local_addr().unwrap().port();
+        let tcp_task = tokio::spawn(async move {
+            let (mut sock, _) = tcp_srv.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(&buf[..n]).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_srv.local_addr().unwrap().port();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let (n, peer) = udp_srv.recv_from(&mut buf).await.unwrap();
+            udp_srv.send_to(&buf[..n], peer).await.unwrap();
+        });
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=ss:92\nban_private_ip=false\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let routes_toml = format!(
+            r#"
+enable = true
+
+[[routes]]
+protocol = "tcp"
+rules = ["*"]
+  [[routes.outs]]
+  name = "direct-fixed-v4-tcp"
+  type = "direct"
+  server = "127.0.0.1"
+  port = {tcp_port}
+  listen_ipv4 = "127.0.0.1"
+
+[[routes]]
+protocol = "udp"
+rules = ["*"]
+  [[routes.outs]]
+  name = "direct-fixed-v4-udp"
+  type = "direct"
+  server = "127.0.0.1"
+  port = {udp_port}
+  listen_ipv4 = "127.0.0.1"
+"#
+        );
+        services
+            .router
+            .reload_routes_toml_bytes(routes_toml.as_bytes())
+            .unwrap();
+
+        let spec = NodeSpec::new(92, ServerType::Ss);
+        let users = [ProxyUser {
+            id: 92,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("pw".to_string()),
+        }];
+        let user_store = Arc::new(CoreUserStore::from_users(&users));
+        let ip_cache =
+            IpCacheManager::load_and_spawn(&conf, spec, services.cancel.child_token()).await;
+        let limiters = services.limiters.for_node(spec, 0, 0);
+        limiters.update_users(&users);
+        let audit = AuditEngine::new(
+            &conf,
+            Some(Arc::clone(&services.geo)),
+            Arc::clone(&services.dns),
+            Arc::clone(&services.global_block_list),
+            Arc::clone(&services.global_white_list),
+        );
+        let disp = Dispatcher::new(
+            spec,
+            &conf,
+            false,
+            user_store,
+            ip_cache,
+            limiters,
+            audit,
+            Arc::clone(&services.router),
+            Arc::clone(&services.access_log),
+            services.cancel.child_token(),
+        );
+
+        // 1. Client requests IPv6 target `[2001:4860:4860::8888]:443` over TCP -> redirected cleanly to IPv4 `127.0.0.1:tcp_port`!
+        let v6_tcp_target = TargetAddr::new("2001:4860:4860::8888".parse::<IpAddr>().unwrap(), 443);
+        let (mut cli_tcp, srv_tcp) = tokio::io::duplex(256);
+        let mut tcp_meta = ConnectionMeta::new("127.0.0.1:48881".parse().unwrap(), "tcp");
+        tcp_meta.user_id = Some(92);
+        tcp_meta.target = Some(v6_tcp_target);
+
+        let disp_tcp = Arc::clone(&disp);
+        let h_tcp = tokio::spawn(async move {
+            disp_tcp
+                .dispatch(InboundOutcome::Stream {
+                    stream: Box::new(srv_tcp),
+                    meta: tcp_meta,
+                })
+                .await;
+        });
+        cli_tcp.write_all(b"n24-tcp-v6-to-v4").await.unwrap();
+        cli_tcp.shutdown().await.unwrap();
+        let mut tcp_echoed = Vec::new();
+        cli_tcp.read_to_end(&mut tcp_echoed).await.unwrap();
+        assert_eq!(tcp_echoed, b"n24-tcp-v6-to-v4");
+        tcp_task.await.unwrap();
+        h_tcp.await.unwrap();
+
+        // 2. Client requests IPv6 target `[2001:4860:4860::8888]:53` over UDP -> redirected cleanly to IPv4 `127.0.0.1:udp_port`
+        //    AND reply source TargetAddr is restored to `[2001:4860:4860::8888]:53`!
+        let v6_udp_target = TargetAddr::new("2001:4860:4860::8888".parse::<IpAddr>().unwrap(), 53);
+        let (up_tx, up_rx) = mpsc::channel::<(Bytes, TargetAddr)>(8);
+        let (down_tx, mut down_rx) = mpsc::channel::<(Bytes, TargetAddr)>(8);
+        let dgram = ChannelInboundDatagram::new(up_rx, move |b, t| {
+            let tx = down_tx.clone();
+            async move {
+                let len = b.len();
+                let _ = tx.send((b, t)).await;
+                Ok(len)
+            }
+        });
+        let mut udp_meta = ConnectionMeta::new("127.0.0.1:48882".parse().unwrap(), "udp");
+        udp_meta.user_id = Some(92);
+        udp_meta.target = Some(v6_udp_target.clone());
+
+        let h_udp = tokio::spawn(async move {
+            disp.dispatch(InboundOutcome::Datagram {
+                datagram: Box::new(dgram),
+                meta: udp_meta,
+            })
+            .await;
+        });
+
+        up_tx
+            .send((Bytes::from_static(b"n24-udp-v6-to-v4"), v6_udp_target.clone()))
+            .await
+            .unwrap();
+        let (udp_rep, restored_src) = tokio::time::timeout(Duration::from_secs(2), down_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(udp_rep.as_ref(), b"n24-udp-v6-to-v4");
+        assert_eq!(restored_src, v6_udp_target);
+
+        drop(up_tx);
+        udp_task.await.unwrap();
+        h_udp.await.unwrap();
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_issue_13_native_ssr_udp_reuses_active_cid_from_same_device_ip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_echo.local_addr().unwrap().port();
+        let (tcp_hold_tx, tcp_hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let tcp_task = tokio::spawn(async move {
+            let (mut sock, _) = tcp_echo.accept().await.unwrap();
+            let mut buf = [0u8; 32];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(&buf[..n]).await.unwrap();
+            let _ = tcp_hold_rx.await;
+            let _ = sock.shutdown().await;
+        });
+
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_echo.local_addr().unwrap();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, peer) = udp_echo.recv_from(&mut buf).await.unwrap();
+            udp_echo.send_to(&buf[..n], peer).await.unwrap();
+        });
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some("nodes=ssr:93\nban_private_ip=false\nip_user_cache_save_enable=false"),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let spec = NodeSpec::new(93, ServerType::Ssr);
+
+        // Strict `device_limit = 1` so TCP (`Cid(424242)`) + native UDP (`ssr_client_id = None`)
+        // from the same `203.0.113.55` only succeeds if UDP looks up and reuses `Cid(424242)`!
+        let users = [ProxyUser {
+            id: 93,
+            speed_limit_bps: 0,
+            device_limit: 1,
+            tcp_limit: 0,
+            credential: PanelCredential::Password("ssr-pw".to_string()),
+        }];
+        let user_store = Arc::new(CoreUserStore::from_users(&users));
+        let ip_cache =
+            IpCacheManager::load_and_spawn(&conf, spec, services.cancel.child_token()).await;
+        let limiters = services.limiters.for_node(spec, 0, 0);
+        limiters.update_users(&users);
+        let audit = AuditEngine::new(
+            &conf,
+            Some(Arc::clone(&services.geo)),
+            Arc::clone(&services.dns),
+            Arc::clone(&services.global_block_list),
+            Arc::clone(&services.global_white_list),
+        );
+        let disp = Dispatcher::new(
+            spec,
+            &conf,
+            false,
+            user_store,
+            ip_cache,
+            limiters,
+            audit,
+            Arc::clone(&services.router),
+            Arc::clone(&services.access_log),
+            services.cancel.child_token(),
+        );
+
+        let (mut cli_tcp, srv_tcp) = tokio::io::duplex(256);
+        let mut tcp_meta = ConnectionMeta::new("203.0.113.55:50001".parse().unwrap(), "tcp");
+        tcp_meta.user_id = Some(93);
+        tcp_meta.ssr_client_id = Some(424_242);
+        tcp_meta.target = Some(TargetAddr::new("127.0.0.1", tcp_port));
+
+        let disp_tcp = Arc::clone(&disp);
+        let h_tcp = tokio::spawn(async move {
+            disp_tcp
+                .dispatch(InboundOutcome::Stream {
+                    stream: Box::new(srv_tcp),
+                    meta: tcp_meta,
+                })
+                .await;
+        });
+
+        cli_tcp.write_all(b"ssr-tcp").await.unwrap();
+        let mut tcp_rep = [0u8; 7];
+        cli_tcp.read_exact(&mut tcp_rep).await.unwrap();
+        assert_eq!(&tcp_rep, b"ssr-tcp");
+
+        // Now send native SSR UDP (`ssr_client_id = None`) from the SAME IP `203.0.113.55` while TCP is active
+        let (up_tx, up_rx) = mpsc::channel::<(Bytes, TargetAddr)>(8);
+        let (down_tx, mut down_rx) = mpsc::channel::<(Bytes, TargetAddr)>(8);
+        let dgram = ChannelInboundDatagram::new(up_rx, move |b, t| {
+            let tx = down_tx.clone();
+            async move {
+                let len = b.len();
+                let _ = tx.send((b, t)).await;
+                Ok(len)
+            }
+        });
+        let mut udp_meta = ConnectionMeta::new("203.0.113.55:50002".parse().unwrap(), "udp");
+        udp_meta.user_id = Some(93);
+        udp_meta.ssr_client_id = None;
+        udp_meta.target = Some(TargetAddr::from(udp_addr));
+
+        let h_udp = tokio::spawn(async move {
+            disp.dispatch(InboundOutcome::Datagram {
+                datagram: Box::new(dgram),
+                meta: udp_meta,
+            })
+            .await;
+        });
+
+        up_tx
+            .send((Bytes::from_static(b"ssr-udp-same-cid"), TargetAddr::from(udp_addr)))
+            .await
+            .unwrap();
+        let (udp_rep, _) = tokio::time::timeout(Duration::from_secs(2), down_rx.recv())
+            .await
+            .expect("native SSR UDP from same IP must share active TCP cid under device_limit=1")
+            .unwrap();
+        assert_eq!(udp_rep.as_ref(), b"ssr-udp-same-cid");
+
+        drop(up_tx);
+        let _ = tcp_hold_tx.send(());
+        drop(cli_tcp);
+        udp_task.await.unwrap();
+        tcp_task.await.unwrap();
+        h_udp.await.unwrap();
+        h_tcp.await.unwrap();
         services.shutdown().await;
     }
 }

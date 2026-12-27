@@ -582,7 +582,93 @@ mod tests {
             let mut dec = VmessBodyCodec::new(security, options, &body_key, &body_iv, true).unwrap();
             let decoded = dec.decode_chunk(&mut wire).unwrap().unwrap();
             assert_eq!(&decoded[..], payload);
+
+            // Verify server->client response direction uses `(req_body_key, req_body_iv)` for
+            // `authenticated_length` while encrypting payload under `(resp_key, resp_iv)`!
+            let req = VmessRequestHeader {
+                version: VMESS_VERSION,
+                body_iv,
+                body_key,
+                resp_auth_v: 0x55,
+                options: OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH,
+                security,
+                command: VmessCommand::Tcp,
+                target: TargetAddr::new("example.com", 443),
+                is_aead: true,
+            };
+            let (resp_key, resp_iv) = req.response_keys();
+            let mut resp_enc = VmessBodyCodec::with_auth_len_keys(
+                security,
+                req.options,
+                &resp_key,
+                &resp_iv,
+                &body_key,
+                &body_iv,
+                false,
+            )
+            .unwrap();
+            let mut resp_wire = BytesMut::new();
+            resp_enc.encode_chunk(b"downlink-auth-len", &mut resp_wire).unwrap();
+
+            // Length prefix MUST decrypt with `len_cipher` keyed from `req.body_key` & `req.body_iv`, NOT `resp_key`/`resp_iv`!
+            let mut mask_gen = VmessMaskGenerator::new(&resp_iv);
+            let expected_pad = (mask_gen.next_u16() % 64) as usize;
+            let _ = mask_gen.next_u16();
+            let resp_plain_len = len_cipher.open(&len_nonce, &[], &resp_wire[..18]).unwrap();
+            assert_eq!(
+                u16::from_be_bytes([resp_plain_len[0], resp_plain_len[1]]) as usize,
+                b"downlink-auth-len".len() + expected_pad
+            );
+
+            let mut resp_dec = VmessBodyCodec::with_auth_len_keys(
+                security,
+                req.options,
+                &resp_key,
+                &resp_iv,
+                &body_key,
+                &body_iv,
+                true,
+            )
+            .unwrap();
+            let got_resp = resp_dec.decode_chunk(&mut resp_wire).unwrap().unwrap();
+            assert_eq!(&got_resp[..], b"downlink-auth-len");
         }
+    }
+
+    #[tokio::test]
+    async fn test_vmess_cmd_mux_omits_port_and_addr_and_sets_mux_cool_0() {
+        let req = VmessRequestHeader {
+            version: VMESS_VERSION,
+            body_iv: [0xA1; 16],
+            body_key: [0xB2; 16],
+            resp_auth_v: 0xC3,
+            options: OPT_CHUNK_STREAM | OPT_CHUNK_MASKING,
+            security: VmessSecurity::Aes128Gcm,
+            command: VmessCommand::Mux,
+            target: TargetAddr::new("ignored.example", 9999),
+            is_aead: true,
+        };
+        let plain = req.encode_command_plaintext().unwrap();
+        let pad_len = (plain[35] >> 4) as usize;
+        // Must be strictly `38 + pad_len + 4` (`42..=57` bytes, zero port/address bytes)!
+        assert_eq!(plain.len(), 38 + pad_len + 4);
+        assert!((42..=57).contains(&plain.len()));
+
+        let decoded = VmessRequestHeader::decode_command_plaintext(&plain, true).unwrap();
+        assert_eq!(decoded.command, VmessCommand::Mux);
+        assert_eq!(decoded.target, TargetAddr::new("v1.mux.cool", 0));
+
+        // Legacy MD5 request header with `VmessCommand::Mux` must also encode/decode without port or address!
+        let uuid = [0x44u8; 16];
+        let cmd_key = cmd_key_from_uuid(&uuid);
+        let ts = 1_700_000_000u64;
+        let legacy_wire = header::encode_legacy_md5_request_header(&uuid, &cmd_key, &req, ts).unwrap();
+        let mut slice_reader = &legacy_wire[16..];
+        let legacy_dec = header::decode_legacy_md5_request_header(&cmd_key, ts, &mut slice_reader)
+            .await
+            .unwrap();
+        assert_eq!(legacy_dec.command, VmessCommand::Mux);
+        assert_eq!(legacy_dec.target, TargetAddr::new("v1.mux.cool", 0));
     }
 
     #[tokio::test]

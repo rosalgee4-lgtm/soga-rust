@@ -2,7 +2,7 @@ pub mod session;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::buffer::PooledBuf;
 use crate::candidates::{
     BanTracker, InflightIpMap, InflightLeaderState, InflightRole, TRIAL_CANCEL_POLL_STRIDE,
-    TRIAL_QUEUE_DEADLINE, global_trial_semaphore, is_uid_excluded, recv_inflight_leader_state,
+    acquire_udp_trial_permit_within_deadline, is_uid_excluded, recv_inflight_leader_state,
 };
 use crate::ip_cache::IpUserCache;
 use crate::protocol::mieru::entropy::TrafficPattern;
@@ -33,8 +33,9 @@ use crate::protocol::mieru::tcp::now_unix_secs;
 use crate::{InboundOutcome, UserManager, canonical_ip};
 
 pub use session::{
-    MIERU_UDP_IDLE_TIMEOUT_SECS, MIERU_UDP_INIT_CWND, MIERU_UDP_MAX_CWND, MIERU_UDP_MAX_INFLIGHT,
-    MIERU_UDP_MIN_CWND, MieruClientUdpUnderlay, MieruServerUdpSession,
+    MAX_UDP_SESSIONS_PER_CLIENT, MIERU_UDP_IDLE_TIMEOUT_SECS, MIERU_UDP_INIT_CWND,
+    MIERU_UDP_MAX_CWND, MIERU_UDP_MAX_INFLIGHT, MIERU_UDP_MIN_CWND, MieruClientUdpUnderlay,
+    MieruServerUdpSession,
 };
 
 /// Authenticates and decodes a single standalone Mieru v3 UDP datagram (`>= 72` bytes).
@@ -116,7 +117,7 @@ fn try_udp_user_entry(
 /// 2. Read-only `TimedExactReplayFilter` anti-pollution precheck,
 /// 3. `IpUserCache::get_hints` 64-UID MRU `O(1)` lookup in `snap.by_uid`,
 /// 4. `InflightIpMap` same-IP Singleflight Leader/Follower election,
-/// 5. No-Timer `global_trial_semaphore()` + `queued_at.elapsed() > 5s` check,
+/// 5. No-Timer `acquire_udp_trial_permit_within_deadline()` check,
 /// 6. `tokio::task::spawn_blocking` worker scan prioritizing 4-byte SHA-256 user hint tag matches.
 #[allow(clippy::too_many_arguments)]
 pub async fn authenticate_udp_datagram(
@@ -203,25 +204,12 @@ pub async fn authenticate_udp_datagram(
         bail!("mieru udp decrypt failed: no matching user");
     }
 
-    // Stage 6 & 7: No-Timer `global_trial_semaphore()` + `queued_at.elapsed() > 5s` check
-    let queued_at = Instant::now();
-    let permit = match Arc::clone(global_trial_semaphore()).acquire_owned().await {
-        Ok(permit) => {
-            if queued_at.elapsed() > TRIAL_QUEUE_DEADLINE {
-                drop(permit);
-                if let Some(guard) = leader_guard.take() {
-                    guard.finish_aborted();
-                }
-                bail!("mieru udp trial decryption queue timeout");
-            }
-            permit
+    // Stage 6 & 7: Dedicated UDP trial semaphore acquisition within `5s` deadline
+    let Some(permit) = acquire_udp_trial_permit_within_deadline().await else {
+        if let Some(guard) = leader_guard.take() {
+            guard.finish_aborted();
         }
-        Err(_) => {
-            if let Some(guard) = leader_guard.take() {
-                guard.finish_aborted();
-            }
-            bail!("mieru udp trial decryption semaphore closed");
-        }
+        bail!("mieru udp trial decryption queue timeout");
     };
 
     if ban_tracker.is_banned(client_ip) {

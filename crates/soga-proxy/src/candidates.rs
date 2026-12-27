@@ -35,10 +35,26 @@ static TRIAL_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     Arc::new(Semaphore::new(permits))
 });
 
+/// Dedicated connectionless UDP trial decryption concurrency semaphore (`permits = N_CPU`),
+/// isolating forged-source-IP UDP garbage floods from the TCP `TRIAL_SEMAPHORE` login queue.
+static UDP_TRIAL_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let permits = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(1);
+    Arc::new(Semaphore::new(permits))
+});
+
 /// Returns the global CPU-bounded trial decryption semaphore (`permits = available_parallelism()`).
 #[inline]
 pub fn global_trial_semaphore() -> &'static Arc<Semaphore> {
     &TRIAL_SEMAPHORE
+}
+
+/// Returns the dedicated connectionless UDP trial decryption semaphore (`permits = available_parallelism()`).
+#[inline]
+pub fn global_udp_trial_semaphore() -> &'static Arc<Semaphore> {
+    &UDP_TRIAL_SEMAPHORE
 }
 
 /// Stage-7 timer-free trial semaphore acquisition.
@@ -48,6 +64,25 @@ pub fn global_trial_semaphore() -> &'static Arc<Semaphore> {
 pub async fn acquire_trial_permit_within_deadline() -> Option<tokio::sync::OwnedSemaphorePermit> {
     let queued_at = Instant::now();
     let permit = global_trial_semaphore().clone().acquire_owned().await.ok()?;
+    if queued_at.elapsed() > TRIAL_QUEUE_DEADLINE {
+        drop(permit);
+        return None;
+    }
+    Some(permit)
+}
+
+/// Timer-free dedicated UDP trial semaphore acquisition.
+///
+/// Waits on [`global_udp_trial_semaphore`] without allocating a Tokio timer heap node and drops
+/// the acquired permit (`None`) if queue wait exceeded [`TRIAL_QUEUE_DEADLINE`] (`5s`).
+pub async fn acquire_udp_trial_permit_within_deadline() -> Option<tokio::sync::OwnedSemaphorePermit>
+{
+    let queued_at = Instant::now();
+    let permit = global_udp_trial_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .ok()?;
     if queued_at.elapsed() > TRIAL_QUEUE_DEADLINE {
         drop(permit);
         return None;
@@ -1310,6 +1345,15 @@ mod tests {
             .await
             .expect("must acquire global trial permit within deadline");
         drop(permit);
+
+        let udp_permit = acquire_udp_trial_permit_within_deadline()
+            .await
+            .expect("must acquire global udp trial permit within deadline");
+        assert!(
+            !Arc::ptr_eq(global_trial_semaphore(), global_udp_trial_semaphore()),
+            "UDP trial semaphore must be completely independent from TCP TRIAL_SEMAPHORE"
+        );
+        drop(udp_permit);
 
         let inflight = InflightIpMap::new();
         let ip: IpAddr = "198.51.100.77".parse().unwrap();

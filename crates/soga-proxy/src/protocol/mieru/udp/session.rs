@@ -22,15 +22,19 @@ use crate::protocol::mieru::segment::{
     DecodedSegment, MIERU_MIN_PACKET_LEN, ProtocolType, SegmentMetadata, seal_stream_segment,
 };
 use crate::protocol::mieru::stream::{
-    LogicalStreamHandle, LogicalStreamShared, MieruLogicalStream, STREAM_RECV_BUDGET,
-    StreamWriteEvent,
+    LogicalStreamHandle, LogicalStreamShared, MieruLogicalStream, StreamWriteEvent,
 };
 use crate::protocol::mieru::tcp::now_unix_secs;
-use crate::protocol::mieru::tunnel::accept_mieru_session_stream;
+use crate::protocol::mieru::tunnel::{
+    MIERU_SESSION_HANDSHAKE_TIMEOUT, accept_mieru_session_stream_with_timeout,
+};
 use crate::{ConnectionMeta, InboundOutcome};
 
 /// Idle eviction window for Mieru v3 native UDP sessions (`60` seconds).
 pub const MIERU_UDP_IDLE_TIMEOUT_SECS: u64 = 60;
+
+/// Maximum concurrent logical sub-sessions per client UDP peer session (`256`).
+pub const MAX_UDP_SESSIONS_PER_CLIENT: usize = 256;
 
 /// Initial congestion window in segments (`64`).
 pub const MIERU_UDP_INIT_CWND: usize = 64;
@@ -149,19 +153,23 @@ struct UdpLogicalSlot {
 }
 
 impl UdpLogicalSlot {
+    fn flush_reordered(&mut self) {
+        while let Some(next_chunk) = self.reorder_buf.remove(&self.next_expected_rx_seq) {
+            if !self.handle.try_deliver(next_chunk.clone()) {
+                self.reorder_buf.insert(self.next_expected_rx_seq, next_chunk);
+                break;
+            }
+            self.next_expected_rx_seq = self.next_expected_rx_seq.wrapping_add(1);
+        }
+    }
+
     fn feed_ordered(&mut self, seq: u32, payload: Bytes) {
         if seq == self.next_expected_rx_seq {
             if !self.handle.try_deliver(payload) {
                 return;
             }
             self.next_expected_rx_seq = self.next_expected_rx_seq.wrapping_add(1);
-            while let Some(next_chunk) = self.reorder_buf.remove(&self.next_expected_rx_seq) {
-                if !self.handle.try_deliver(next_chunk.clone()) {
-                    self.reorder_buf.insert(self.next_expected_rx_seq, next_chunk);
-                    break;
-                }
-                self.next_expected_rx_seq = self.next_expected_rx_seq.wrapping_add(1);
-            }
+            self.flush_reordered();
         } else if seq.wrapping_sub(self.next_expected_rx_seq) < (1u32 << 30)
             && self.reorder_buf.len() < MAX_REORDER_BUFFER
         {
@@ -171,13 +179,14 @@ impl UdpLogicalSlot {
 
     #[inline]
     fn advertised_window(&self) -> u16 {
-        let queued = self.handle.shared.queued_bytes.load(Ordering::Acquire);
-        if queued == 0 {
-            return MIERU_UDP_MAX_CWND as u16;
+        let win = self
+            .handle
+            .shared
+            .advertised_window_segments(MIERU_UDP_MAX_CWND);
+        if win == 0 {
+            self.handle.shared.window_zeroed.store(true, Ordering::Release);
         }
-        let rem = STREAM_RECV_BUDGET.saturating_sub(queued);
-        let frag = self.handle.shared.max_fragment.max(512);
-        (rem / frag).min(MIERU_UDP_MAX_CWND) as u16
+        win
     }
 }
 
@@ -541,6 +550,7 @@ async fn run_udp_session_writer(
     sessions_w: Arc<Mutex<HashMap<u32, UdpLogicalSlot>>>,
     send_win_w: Arc<Mutex<UdpSendWindow>>,
     win_notify_w: Arc<Notify>,
+    reopen_sids_w: Arc<Mutex<Vec<u32>>>,
     mut new_sub_rx: mpsc::UnboundedReceiver<NewSubStreamReg>,
     low_ent_w: Arc<AtomicBool>,
     active_w: Option<Arc<AtomicU64>>,
@@ -567,6 +577,52 @@ async fn run_udp_session_writer(
                     pending_data: None,
                 },
             );
+        }
+
+        // 0. Proactive window-reopen ACK emission when local `poll_read` drains a previously zeroed receive window!
+        let reopened_sids: Vec<u32> = std::mem::take(&mut *reopen_sids_w.lock());
+        if !reopened_sids.is_empty() {
+            let cipher_cur = cipher_w.load_full();
+            let ack_proto = if is_server {
+                ProtocolType::AckServerToClient
+            } else {
+                ProtocolType::AckClientToServer
+            };
+            for sid in reopened_sids {
+                let ack_state = {
+                    let mut guard = sessions_w.lock();
+                    guard.get_mut(&sid).and_then(|slot| {
+                        if slot.peer_closed {
+                            return None;
+                        }
+                        slot.flush_reordered();
+                        let win_sz = slot.advertised_window();
+                        (win_sz > 0).then_some((slot.next_expected_rx_seq, win_sz))
+                    })
+                };
+                if let Some((cum_ack, win_sz)) = ack_state {
+                    let ack = SegmentMetadata::new_data(
+                        ack_proto,
+                        sid,
+                        0,
+                        cum_ack,
+                        win_sz,
+                        now_unix_secs(),
+                    );
+                    let mut pkt_nonce =
+                        generate_tagged_nonce(Some(username.as_bytes()), pattern_w.as_deref());
+                    if let Ok(dgram) = seal_udp_segment(
+                        &cipher_cur,
+                        &mut pkt_nonce,
+                        ack,
+                        &[],
+                        pattern_w.as_deref(),
+                        false,
+                    ) {
+                        let _ = socket_w.send_to(&dgram, peer_addr).await;
+                    }
+                }
+            }
         }
 
         // 1. Process RTO retransmissions and max-retry dead sessions
@@ -779,7 +835,11 @@ async fn run_udp_session_writer(
             continue;
         }
 
-        if new_sub_closed && sub_queues.is_empty() && send_win_w.lock().total_inflight == 0 {
+        if new_sub_closed
+            && sub_queues.is_empty()
+            && send_win_w.lock().total_inflight == 0
+            && reopen_sids_w.lock().is_empty()
+        {
             break;
         }
 
@@ -787,6 +847,10 @@ async fn run_udp_session_writer(
         let win_notified = win_notify_w.notified();
         tokio::pin!(win_notified);
         win_notified.as_mut().enable();
+
+        if !reopen_sids_w.lock().is_empty() {
+            continue;
+        }
 
         // Re-check if an ACK opened window concurrently right before `win_notified.enable()`
         let any_unblocked = sub_queues.iter().any(|(&sid, q)| {
@@ -1011,11 +1075,13 @@ pub struct MieruServerUdpSession {
     sessions: Arc<Mutex<HashMap<u32, UdpLogicalSlot>>>,
     send_window: Arc<Mutex<UdpSendWindow>>,
     window_notify: Arc<Notify>,
+    reopen_sids: Arc<Mutex<Vec<u32>>>,
     new_sub_tx: mpsc::UnboundedSender<NewSubStreamReg>,
     client_low_entropy: Arc<AtomicBool>,
     last_active_secs: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
+    session_handshake_timeout: Duration,
     writer_exited: Arc<AtomicBool>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -1113,6 +1179,7 @@ impl MieruServerUdpSession {
             Arc::new(Mutex::new(HashMap::new()));
         let send_window = Arc::new(Mutex::new(UdpSendWindow::new()));
         let window_notify = Arc::new(Notify::new());
+        let reopen_sids = Arc::new(Mutex::new(Vec::new()));
         let (new_sub_tx, new_sub_rx) = mpsc::unbounded_channel::<NewSubStreamReg>();
         let client_low_entropy = Arc::new(AtomicBool::new(false));
         let last_active_secs = Arc::new(AtomicU64::new(now_unix_secs()));
@@ -1135,6 +1202,7 @@ impl MieruServerUdpSession {
             Arc::clone(&sessions),
             Arc::clone(&send_window),
             Arc::clone(&window_notify),
+            Arc::clone(&reopen_sids),
             new_sub_rx,
             Arc::clone(&client_low_entropy),
             Some(Arc::clone(&last_active_secs)),
@@ -1157,11 +1225,13 @@ impl MieruServerUdpSession {
             sessions,
             send_window,
             window_notify,
+            reopen_sids,
             new_sub_tx,
             client_low_entropy,
             last_active_secs,
             closed,
             cancel,
+            session_handshake_timeout: MIERU_SESSION_HANDSHAKE_TIMEOUT,
             writer_exited,
             writer_task: Mutex::new(Some(writer_handle)),
         })
@@ -1212,6 +1282,42 @@ impl MieruServerUdpSession {
     #[inline]
     pub fn inflight_count(&self) -> usize {
         self.send_window.lock().total_inflight
+    }
+
+    #[inline]
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.lock().len()
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn with_rto_and_handshake_timeout(
+        peer_addr: SocketAddr,
+        local_addr: SocketAddr,
+        user_id: u32,
+        username: String,
+        cipher: Arc<AeadCipher>,
+        pattern: Option<Arc<TrafficPattern>>,
+        socket: Arc<UdpSocket>,
+        initial_rto: Duration,
+        handshake_timeout: Duration,
+    ) -> Arc<Self> {
+        let mut sess = Self::with_initial_rto_and_user_context(
+            peer_addr,
+            local_addr,
+            user_id,
+            username,
+            None,
+            None,
+            cipher,
+            pattern,
+            socket,
+            initial_rto,
+        );
+        Arc::get_mut(&mut sess)
+            .expect("unique Arc before sharing")
+            .session_handshake_timeout = handshake_timeout;
+        sess
     }
 
     #[inline]
@@ -1312,16 +1418,81 @@ impl MieruServerUdpSession {
                 if sid == 0 {
                     return;
                 }
+                enum OpenDecision {
+                    DuplicateExisting,
+                    RejectedCapExceeded,
+                    Proceed,
+                }
+
+                let decision = {
+                    let mut guard = self.sessions.lock();
+                    // Reap any already-closed slots that have zero remaining inflight segments
+                    // (strict lock ordering: `sessions` -> `send_window`).
+                    {
+                        let sw = self.send_window.lock();
+                        guard.retain(|&id, slot| {
+                            let is_dead = slot.close_queued
+                                || slot.handle.shared.closed.load(Ordering::Acquire);
+                            !(is_dead && (slot.peer_closed || !sw.has_inflight_for_session(id)))
+                        });
+                    }
+                    if guard.contains_key(&sid) {
+                        OpenDecision::DuplicateExisting
+                    } else if guard.len() >= MAX_UDP_SESSIONS_PER_CLIENT {
+                        OpenDecision::RejectedCapExceeded
+                    } else {
+                        OpenDecision::Proceed
+                    }
+                };
+
+                match decision {
+                    OpenDecision::DuplicateExisting => {
+                        let resp_meta = SegmentMetadata::new_session_ctrl(
+                            ProtocolType::OpenSessionResponse,
+                            sid,
+                            0,
+                            now_unix_secs(),
+                        );
+                        self.send_ctrl_datagram(resp_meta).await;
+                        return;
+                    }
+                    OpenDecision::RejectedCapExceeded => {
+                        let reject_meta = SegmentMetadata::new_session_ctrl(
+                            ProtocolType::CloseSessionResponse,
+                            sid,
+                            0,
+                            now_unix_secs(),
+                        );
+                        self.send_ctrl_datagram(reject_meta).await;
+                        return;
+                    }
+                    OpenDecision::Proceed => {}
+                }
+
                 let tx_seq = Arc::new(AtomicU32::new(0));
                 let (sub_tx, sub_rx) = mpsc::channel::<StreamWriteEvent>(PER_SUB_WRITE_QUEUE_CAP);
                 let (logical_stream, handle) = MieruLogicalStream::pair(sid, max_frag, sub_tx);
+                {
+                    let reopen_q = Arc::clone(&self.reopen_sids);
+                    let notify_q = Arc::clone(&self.window_notify);
+                    handle.shared.set_window_reopen_hook(Arc::new(move |reopened_sid| {
+                        {
+                            let mut q = reopen_q.lock();
+                            if !q.contains(&reopened_sid) {
+                                q.push(reopened_sid);
+                            }
+                        }
+                        notify_q.notify_one();
+                    }));
+                }
                 let shared = Arc::clone(&handle.shared);
 
-                let (is_new, resp_seq) = {
+                let slot_decision = {
                     let mut guard = self.sessions.lock();
                     if guard.contains_key(&sid) {
-                        // Retransmitted OpenSessionRequest: re-send OpenSessionResponse idempotently!
-                        (false, 0)
+                        Some((false, 0))
+                    } else if guard.len() >= MAX_UDP_SESSIONS_PER_CLIENT {
+                        None
                     } else {
                         let seq0 = tx_seq.fetch_add(1, Ordering::Relaxed);
                         guard.insert(
@@ -1337,8 +1508,19 @@ impl MieruServerUdpSession {
                                 peer_closed: false,
                             },
                         );
-                        (true, seq0)
+                        Some((true, seq0))
                     }
+                };
+
+                let Some((is_new, resp_seq)) = slot_decision else {
+                    let reject_meta = SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionResponse,
+                        sid,
+                        0,
+                        now_unix_secs(),
+                    );
+                    self.send_ctrl_datagram(reject_meta).await;
+                    return;
                 };
 
                 if is_new && self.new_sub_tx.send(NewSubStreamReg { sid, rx: sub_rx, shared }).is_err()
@@ -1364,15 +1546,35 @@ impl MieruServerUdpSession {
                     meta.user_id = Some(self.user_id);
                     let outcomes_clone = outcomes_tx.clone();
                     let cancel_sub = self.cancel.clone();
+                    let handshake_timeout = self.session_handshake_timeout;
+                    let sessions_cleanup = Arc::clone(&self.sessions);
+                    let send_win_cleanup = Arc::clone(&self.send_window);
+                    let win_notify_cleanup = Arc::clone(&self.window_notify);
                     tokio::spawn(async move {
                         let accept_res = tokio::select! {
                             _ = cancel_sub.cancelled() => return,
-                            res = accept_mieru_session_stream(logical_stream, meta) => res,
+                            res = accept_mieru_session_stream_with_timeout(
+                                logical_stream,
+                                meta,
+                                handshake_timeout,
+                            ) => res,
                         };
-                        if let Ok(outcome) = accept_res {
-                            tokio::select! {
-                                _ = cancel_sub.cancelled() => {}
-                                _ = outcomes_clone.send(outcome) => {}
+                        match accept_res {
+                            Ok(outcome) => {
+                                tokio::select! {
+                                    _ = cancel_sub.cancelled() => {}
+                                    _ = outcomes_clone.send(outcome) => {}
+                                }
+                            }
+                            Err(_) => {
+                                // Reclaim `sessions`, `send_window`, and wake writer to purge `sub_queues`
+                                // immediately so empty `OpenSessionRequest` floods never accumulate!
+                                if let Some(slot) = sessions_cleanup.lock().remove(&sid) {
+                                    slot.handle.mark_closed();
+                                }
+                                send_win_cleanup.lock().remove_session(sid);
+                                win_notify_cleanup.notify_waiters();
+                                win_notify_cleanup.notify_one();
                             }
                         }
                     });
@@ -1478,6 +1680,7 @@ pub struct MieruClientUdpUnderlay {
     sessions: Arc<Mutex<HashMap<u32, UdpLogicalSlot>>>,
     send_window: Arc<Mutex<UdpSendWindow>>,
     window_notify: Arc<Notify>,
+    reopen_sids: Arc<Mutex<Vec<u32>>>,
     new_sub_tx: mpsc::UnboundedSender<NewSubStreamReg>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
@@ -1516,6 +1719,7 @@ impl MieruClientUdpUnderlay {
             Arc::new(Mutex::new(HashMap::new()));
         let send_window = Arc::new(Mutex::new(UdpSendWindow::new()));
         let window_notify = Arc::new(Notify::new());
+        let reopen_sids = Arc::new(Mutex::new(Vec::new()));
         let (new_sub_tx, new_sub_rx) = mpsc::unbounded_channel::<NewSubStreamReg>();
         let closed = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
@@ -1529,7 +1733,7 @@ impl MieruClientUdpUnderlay {
         let cipher_swap = Arc::new(ArcSwap::from(cipher));
         let rto_base = initial_rto.max(Duration::from_millis(10));
 
-        // Reliable RTO + per-session window-controlled writer loop (#41, #82, #83, #120)
+        // Reliable RTO + per-session window-controlled writer loop
         let writer_task = tokio::spawn(run_udp_session_writer(
             false,
             server_addr,
@@ -1540,6 +1744,7 @@ impl MieruClientUdpUnderlay {
             Arc::clone(&sessions),
             Arc::clone(&send_window),
             Arc::clone(&window_notify),
+            Arc::clone(&reopen_sids),
             new_sub_rx,
             use_low_ent,
             None,
@@ -1731,6 +1936,7 @@ impl MieruClientUdpUnderlay {
             sessions,
             send_window,
             window_notify,
+            reopen_sids,
             new_sub_tx,
             closed,
             cancel,
@@ -1780,6 +1986,19 @@ impl MieruClientUdpUnderlay {
         let tx_seq = Arc::new(AtomicU32::new(0));
         let (sub_tx, sub_rx) = mpsc::channel::<StreamWriteEvent>(PER_SUB_WRITE_QUEUE_CAP);
         let (mut stream, handle) = MieruLogicalStream::pair(sid, self.max_fragment, sub_tx);
+        {
+            let reopen_q = Arc::clone(&self.reopen_sids);
+            let notify_q = Arc::clone(&self.window_notify);
+            handle.shared.set_window_reopen_hook(Arc::new(move |reopened_sid| {
+                {
+                    let mut q = reopen_q.lock();
+                    if !q.contains(&reopened_sid) {
+                        q.push(reopened_sid);
+                    }
+                }
+                notify_q.notify_one();
+            }));
+        }
         if let Some(guard) = self.self_weak.upgrade() {
             stream.set_underlay_guard(guard);
         }
@@ -1868,5 +2087,231 @@ impl Drop for MieruClientUdpUnderlay {
         }
         self.send_window.lock().clear_all();
         self.window_notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::protocol::mieru::secret::{
+        derive_master_secret, derive_time_bucket_cipher, round_two_minute_slot,
+    };
+    use crate::protocol::mieru::tunnel::client_handshake_mieru_session;
+    use crate::protocol::mieru::udp::decode_udp_datagram;
+    use crate::protocol::socks::addr::CMD_CONNECT;
+    use crate::TargetAddr;
+
+    #[tokio::test]
+    async fn test_mieru_server_udp_session_256_cap_and_handshake_timeout_reclamation() {
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let cli_addr = cli_sock.local_addr().unwrap();
+
+        let slot = round_two_minute_slot(now_unix_secs() as i64);
+        let master = derive_master_secret("cap_u", "cap_pw");
+        let cipher = Arc::new(derive_time_bucket_cipher(&master, slot).unwrap());
+
+        let sess = MieruServerUdpSession::with_rto_and_handshake_timeout(
+            cli_addr,
+            srv_addr,
+            404,
+            "cap_u".to_string(),
+            Arc::clone(&cipher),
+            None,
+            Arc::clone(&srv_sock),
+            Duration::from_millis(60),
+            Duration::from_millis(90),
+        );
+        let (outcomes_tx, _outcomes_rx) = mpsc::channel::<InboundOutcome>(32);
+
+        // 1. Open MAX_UDP_SESSIONS_PER_CLIENT (256) empty sessions without sending inner SOCKS5 headers
+        let mut buf = vec![0u8; 2048];
+        for sid in 1..=(MAX_UDP_SESSIONS_PER_CLIENT as u32) {
+            sess.handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_session_ctrl(
+                        ProtocolType::OpenSessionRequest,
+                        sid,
+                        0,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::new(),
+                },
+                &outcomes_tx,
+            )
+            .await;
+            let (n, _) = cli_sock.recv_from(&mut buf).await.unwrap();
+            let resp = decode_udp_datagram(&cipher, &buf[..n]).unwrap();
+            assert_eq!(resp.meta.protocol, ProtocolType::OpenSessionResponse);
+            assert_eq!(resp.meta.session_id, sid);
+        }
+        assert_eq!(sess.active_session_count(), MAX_UDP_SESSIONS_PER_CLIENT);
+
+        // 2. 257th concurrent OpenSessionRequest MUST be rejected with CloseSessionResponse!
+        let overflow_sid = (MAX_UDP_SESSIONS_PER_CLIENT as u32) + 1;
+        sess.handle_segment(
+            DecodedSegment {
+                meta: SegmentMetadata::new_session_ctrl(
+                    ProtocolType::OpenSessionRequest,
+                    overflow_sid,
+                    0,
+                    now_unix_secs(),
+                ),
+                payload: Bytes::new(),
+            },
+            &outcomes_tx,
+        )
+        .await;
+        assert_eq!(sess.active_session_count(), MAX_UDP_SESSIONS_PER_CLIENT);
+        let (n_rej, _) = cli_sock.recv_from(&mut buf).await.unwrap();
+        let rej = decode_udp_datagram(&cipher, &buf[..n_rej]).unwrap();
+        assert_eq!(rej.meta.protocol, ProtocolType::CloseSessionResponse);
+        assert_eq!(rej.meta.session_id, overflow_sid);
+
+        // 3. After inner handshake timeout expires (90ms), all 256 idle sessions are automatically reclaimed!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sess.active_session_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("empty OpenSessionRequest slots must be reclaimed after inner handshake timeout");
+        assert_eq!(sess.active_session_count(), 0);
+
+        sess.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_mieru_udp_small_packet_window_zero_proactive_reopen_without_starving_siblings() {
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let cli_addr = cli_sock.local_addr().unwrap();
+
+        let slot = round_two_minute_slot(now_unix_secs() as i64);
+        let master = derive_master_secret("reopen_u", "reopen_pw");
+        let cipher = Arc::new(derive_time_bucket_cipher(&master, slot).unwrap());
+
+        let (outcomes_tx, mut outcomes_rx) = mpsc::channel::<InboundOutcome>(16);
+        let srv_sess = MieruServerUdpSession::with_initial_rto(
+            cli_addr,
+            srv_addr,
+            808,
+            "reopen_u".to_string(),
+            Arc::clone(&cipher),
+            None,
+            Arc::clone(&srv_sock),
+            Duration::from_millis(80),
+        );
+
+        let srv_sess_rx = Arc::clone(&srv_sess);
+        let cipher_rx = Arc::clone(&cipher);
+        let srv_sock_rx = Arc::clone(&srv_sock);
+        let srv_rx_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            while let Ok((n, _)) = srv_sock_rx.recv_from(&mut buf).await {
+                if let Ok(seg) = decode_udp_datagram(&cipher_rx, &buf[..n]) {
+                    srv_sess_rx.handle_segment(seg, &outcomes_tx).await;
+                }
+            }
+        });
+
+        let cli_underlay = MieruClientUdpUnderlay::connect_with_rto(
+            cli_sock,
+            srv_addr,
+            "reopen_u".to_string(),
+            Arc::clone(&cipher),
+            None,
+            Duration::from_millis(80),
+        );
+
+        // Open stream 1 (`sid1`) and stream 2 (`sid2`) on the SAME UDP connection
+        let raw1 = cli_underlay.open_session().await.unwrap();
+        let sid1 = raw1.session_id();
+        let mut cli_s1 = client_handshake_mieru_session(
+            raw1,
+            CMD_CONNECT,
+            &TargetAddr::new("s1.reopen.test", 443),
+        )
+        .await
+        .unwrap();
+        let InboundOutcome::Stream {
+            stream: mut srv_s1, ..
+        } = outcomes_rx.recv().await.unwrap()
+        else {
+            panic!("expected server stream 1");
+        };
+
+        let raw2 = cli_underlay.open_session().await.unwrap();
+        let mut cli_s2 = client_handshake_mieru_session(
+            raw2,
+            CMD_CONNECT,
+            &TargetAddr::new("s2.reopen.test", 443),
+        )
+        .await
+        .unwrap();
+        let InboundOutcome::Stream {
+            stream: mut srv_s2, ..
+        } = outcomes_rx.recv().await.unwrap()
+        else {
+            panic!("expected server stream 2");
+        };
+
+        // Send 1,350 small 100-byte chunks (> 1024 mpsc packet slots, only 135 KiB << 4 MiB) on `cli_s1`
+        // WITHOUT calling `srv_s1.read(...)` yet!
+        const TOTAL_SMALL_CHUNKS: usize = 1350;
+        const CHUNK_LEN: usize = 100;
+        let writer_s1 = tokio::spawn(async move {
+            for i in 0..TOTAL_SMALL_CHUNKS {
+                let chunk = vec![(i % 251) as u8; CHUNK_LEN];
+                cli_s1.write_all(&chunk).await.unwrap();
+                cli_s1.flush().await.unwrap();
+            }
+            cli_s1
+        });
+
+        // Wait until `cli_underlay` sees server advertise `window_size == 0` for `sid1`!
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while cli_underlay.session_peer_window(sid1) != 0 || cli_underlay.inflight_count() != 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("server sid1 must advertise window=0 at 1024 packets with 0 unacked inflight buildup");
+
+        // While `sid1` is paused at `window = 0` (`total_inflight == 0`), sibling `sid2` MUST transfer unimpeded!
+        let s2_payload = vec![0xABu8; 32 * 1024];
+        cli_s2.write_all(&s2_payload).await.unwrap();
+        let mut s2_got = vec![0u8; s2_payload.len()];
+        tokio::time::timeout(Duration::from_secs(2), srv_s2.read_exact(&mut s2_got))
+            .await
+            .expect("paused sid1 must never block sibling sid2 on the same UDP underlay")
+            .unwrap();
+        assert_eq!(s2_got, s2_payload);
+
+        // Now start reading on `srv_s1`: proactive window-reopen ACK must automatically resume `cli_s1`
+        // and deliver all 1,350 * 100 = 135,000 bytes lossless!
+        let mut s1_received = vec![0u8; TOTAL_SMALL_CHUNKS * CHUNK_LEN];
+        tokio::time::timeout(Duration::from_secs(3), srv_s1.read_exact(&mut s1_received))
+            .await
+            .expect("proactive window-reopen ACK must resume paused sid1 to completion")
+            .unwrap();
+
+        for i in 0..TOTAL_SMALL_CHUNKS {
+            let slice = &s1_received[i * CHUNK_LEN..(i + 1) * CHUNK_LEN];
+            assert!(slice.iter().all(|&b| b == (i % 251) as u8));
+        }
+
+        let _cli_s1 = writer_s1.await.unwrap();
+        drop(cli_s2);
+        drop(srv_s1);
+        drop(srv_s2);
+        drop(cli_underlay);
+        srv_sess.shutdown_and_wait().await;
+        srv_rx_task.abort();
     }
 }

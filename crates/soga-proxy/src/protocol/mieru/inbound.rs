@@ -524,9 +524,12 @@ impl MieruInbound {
         };
 
         let (outcomes_tx, outcomes_rx) = mpsc::channel::<InboundOutcome>(1024);
-        let cancel = CancellationToken::new();
         let mut bound_addrs = Vec::new();
-        let mut tasks = Vec::new();
+        // RAII rollback guard: cancels and aborts any already-spawned port listeners if a subsequent bind fails.
+        let mut guard = MieruListenerGuard {
+            cancel: CancellationToken::new(),
+            tasks: Vec::new(),
+        };
 
         for &port in port_list {
             let bind_sa = SocketAddr::new(bind_ip, port);
@@ -541,12 +544,12 @@ impl MieruInbound {
                 maps.retain(|w| w.strong_count() > 0);
                 maps.push(Arc::downgrade(&peer_sessions));
             }
-            tasks.push(spawn_mieru_udp_listener_managed(
+            guard.tasks.push(spawn_mieru_udp_listener_managed(
                 udp_sock,
                 Arc::clone(&self.users),
                 Some(Arc::clone(&self.user_manager)),
                 peer_sessions,
-                cancel.clone(),
+                guard.cancel.clone(),
                 self.config.force_user_hint,
                 self.config.traffic_pattern.clone(),
                 Arc::clone(&self.udp_replay),
@@ -557,11 +560,7 @@ impl MieruInbound {
             ));
         }
 
-        Ok((
-            bound_addrs,
-            outcomes_rx,
-            MieruListenerGuard { cancel, tasks },
-        ))
+        Ok((bound_addrs, outcomes_rx, guard))
     }
 
     /// Binds all configured TCP and/or v3 native UDP port ranges (e.g. `"2012-2022"`) on `bind_ip`
@@ -576,9 +575,12 @@ impl MieruInbound {
     )> {
         let ports = parse_port_ranges(&self.config.port_spec)?;
         let (outcomes_tx, outcomes_rx) = mpsc::channel::<InboundOutcome>(1024);
-        let cancel = CancellationToken::new();
         let mut bound_addrs = Vec::new();
-        let mut tasks = Vec::new();
+        // RAII rollback guard: cancels and aborts any already-spawned TCP/UDP port tasks on mid-loop bind error.
+        let mut guard = MieruListenerGuard {
+            cancel: CancellationToken::new(),
+            tasks: Vec::new(),
+        };
 
         for port in ports {
             let bind_sa = SocketAddr::new(bind_ip, port);
@@ -589,9 +591,9 @@ impl MieruInbound {
                 bound_addrs.push(local_sa);
                 let this = Arc::clone(self);
                 let tx_tcp = outcomes_tx.clone();
-                let cancel_tcp = cancel.clone();
+                let cancel_tcp = guard.cancel.clone();
 
-                tasks.push(tokio::spawn(async move {
+                guard.tasks.push(tokio::spawn(async move {
                     loop {
                         let accept_res = tokio::select! {
                             _ = cancel_tcp.cancelled() => break,
@@ -641,12 +643,12 @@ impl MieruInbound {
                     maps.retain(|w| w.strong_count() > 0);
                     maps.push(Arc::downgrade(&peer_sessions));
                 }
-                tasks.push(spawn_mieru_udp_listener_managed(
+                guard.tasks.push(spawn_mieru_udp_listener_managed(
                     udp_sock,
                     Arc::clone(&self.users),
                     Some(Arc::clone(&self.user_manager)),
                     peer_sessions,
-                    cancel.clone(),
+                    guard.cancel.clone(),
                     self.config.force_user_hint,
                     self.config.traffic_pattern.clone(),
                     Arc::clone(&self.udp_replay),
@@ -658,11 +660,7 @@ impl MieruInbound {
             }
         }
 
-        Ok((
-            bound_addrs,
-            outcomes_rx,
-            MieruListenerGuard { cancel, tasks },
-        ))
+        Ok((bound_addrs, outcomes_rx, guard))
     }
 }
 
@@ -863,5 +861,83 @@ mod tests {
             assert!(matches!(out, InboundOutcome::Drained));
         }
         assert!(inbound.is_ip_banned(attacker_ip));
+    }
+
+    #[tokio::test]
+    async fn test_mieru_start_listeners_partial_bind_failure_rolls_back_without_port_leak() {
+        let users = vec![make_user(1)];
+
+        // Reserve port1 (free after drop) and keep port2 occupied by a live TCP+UDP socket!
+        let tmp_tcp1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p1 = tmp_tcp1.local_addr().unwrap().port();
+        drop(tmp_tcp1);
+
+        let occupied_tcp2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2 = occupied_tcp2.local_addr().unwrap().port();
+        let occupied_udp2 = UdpSocket::bind(("127.0.0.1", p2)).await.unwrap();
+
+        let inbound = Arc::new(MieruInbound::new(
+            MieruInboundConfig {
+                port_spec: format!("{p1},{p2}"),
+                transport: MieruTransport::Both,
+                ..Default::default()
+            },
+            &users,
+        ));
+
+        // 1. `start_listeners` binds `p1` (TCP+UDP), then fails on `p2` -> RAII guard must immediately
+        //    cancel and abort `p1`'s spawned tasks so `p1` does not leak!
+        assert!(
+            inbound
+                .start_listeners(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .is_err()
+        );
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let rebind_tcp1 = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(l) = TcpListener::bind(("127.0.0.1", p1)).await {
+                    return l;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("rolled-back TCP port p1 must be released immediately");
+        let rebind_udp1 = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(s) = UdpSocket::bind(("127.0.0.1", p1)).await {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("rolled-back UDP port p1 must be released immediately");
+        drop(rebind_tcp1);
+        drop(rebind_udp1);
+
+        // 2. `start_udp_only_listeners` binds `p1` UDP, then fails on `p2` UDP -> rolls back `p1` UDP!
+        assert!(
+            inbound
+                .start_udp_only_listeners(IpAddr::V4(Ipv4Addr::LOCALHOST), &[p1, p2])
+                .await
+                .is_err()
+        );
+        let rebind_udp1_again = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(s) = UdpSocket::bind(("127.0.0.1", p1)).await {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("rolled-back UDP-only port p1 must be released immediately");
+        drop(rebind_udp1_again);
+        drop(occupied_tcp2);
+        drop(occupied_udp2);
     }
 }

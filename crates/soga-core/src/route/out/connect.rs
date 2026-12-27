@@ -774,6 +774,71 @@ impl AsyncDatagram for RouteUdpPpV2Datagram {
     }
 }
 
+/// Wire-level Proxy Protocol wrapper placed on the underlying `base_dialer` for proxy outbounds
+/// so `send_tcp_proxy_protocol` and `send_udp_proxy_protocol` emit Proxy Protocol headers on the
+/// outer TCP connection / initial UDP datagram before TLS or proxy cipher framing.
+struct ProxyProtocolBaseDialer {
+    inner: Arc<dyn OutboundConnector>,
+    send_tcp_pp: Option<ProxyProtocolVersion>,
+    send_udp_ppv2: bool,
+}
+
+impl OutboundConnector for ProxyProtocolBaseDialer {
+    fn protocol_name(&self) -> &'static str {
+        self.inner.protocol_name()
+    }
+
+    fn connect_stream<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+        meta: &'a ConnectionMeta,
+    ) -> BoxFuture<'a, Result<BoxStream>> {
+        Box::pin(async move {
+            let mut stream = self.inner.connect_stream(target, meta).await?;
+            if let Some(ver) = self.send_tcp_pp {
+                let hdr = encode_outbound_pp_header(ver, false, Some(target), meta)?;
+                stream.write_all(&hdr).await?;
+            }
+            Ok(stream)
+        })
+    }
+
+    fn connect_stream_with_vision<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+        meta: &'a ConnectionMeta,
+    ) -> BoxFuture<
+        'a,
+        Result<(
+            BoxStream,
+            Option<Arc<soga_proxy::transport::tls::VisionDirectControl>>,
+        )>,
+    > {
+        Box::pin(async move {
+            let (mut stream, vision) = self.inner.connect_stream_with_vision(target, meta).await?;
+            if let Some(ver) = self.send_tcp_pp {
+                let hdr = encode_outbound_pp_header(ver, false, Some(target), meta)?;
+                stream.write_all(&hdr).await?;
+            }
+            Ok((stream, vision))
+        })
+    }
+
+    fn connect_datagram<'a>(
+        &'a self,
+        meta: &'a ConnectionMeta,
+    ) -> BoxFuture<'a, Result<BoxDatagram>> {
+        Box::pin(async move {
+            let dgram = self.inner.connect_datagram(meta).await?;
+            if !self.send_udp_ppv2 {
+                return Ok(dgram);
+            }
+            let hdr = encode_outbound_pp_header(ProxyProtocolVersion::V2, true, None, meta)?;
+            Ok(Box::new(RouteUdpPpV2Datagram::new(dgram, hdr)) as BoxDatagram)
+        })
+    }
+}
+
 /// DNS-aware Hysteria2 outbound wrapper ( +) honoring `DnsResolver` (`dns.yml`),
 /// `skip_cert_verify`, and single-stack `listen*` family constraints while preserving per-IP QUIC session pooling.
 struct RouteHysteria2Outbound {
@@ -825,6 +890,11 @@ impl RouteHysteria2Outbound {
         let mut guard = self.by_ip_pool.lock();
         let entry = guard.entry(ip).or_insert_with(|| Arc::clone(&created));
         Ok(Arc::clone(entry))
+    }
+
+    async fn probe_auth_handshake(&self, meta: &ConnectionMeta) -> Result<()> {
+        let inst = self.select_instance(meta).await?;
+        inst.probe_auth_handshake(meta).await
     }
 }
 
@@ -1212,11 +1282,14 @@ fn encode_outbound_pp_header(
     Ok(buf.freeze())
 }
 
+const REMOTE_OUTBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Compiled, health-tracked outbound node ready for lock-free selection and dialing.
 pub struct CompiledOutbound {
     name: String,
     kind: OutboundKind,
     dns_strategy: DnsStrategy,
+    has_fixed_or_redirect_server: bool,
     use_tls: bool,
     skip_cert_verify: bool,
     sni: Option<String>,
@@ -1225,6 +1298,8 @@ pub struct CompiledOutbound {
     probe_target: Option<TargetAddr>,
     probe_is_udp_only: bool,
     healthy: AtomicBool,
+    base_dialer: Option<Arc<DualSourceDialer>>,
+    hy2_outbound: Option<Arc<RouteHysteria2Outbound>>,
     connector: Arc<dyn OutboundConnector>,
 }
 
@@ -1275,6 +1350,7 @@ impl CompiledOutbound {
                     name: name.clone(),
                     kind,
                     dns_strategy,
+                    has_fixed_or_redirect_server: false,
                     use_tls: false,
                     skip_cert_verify: false,
                     sni: None,
@@ -1283,15 +1359,19 @@ impl CompiledOutbound {
                     probe_target: None,
                     probe_is_udp_only: false,
                     healthy: AtomicBool::new(true),
+                    base_dialer: None,
+                    hy2_outbound: None,
                     connector: Arc::new(BlockOutbound { name }),
                 }));
             }
             OutboundKind::Direct => {
+                let dialer_for_probe = Some(Arc::clone(&base_dialer));
                 let mut conn: Arc<dyn OutboundConnector> = base_dialer;
 
                 // `type = "direct"` with `server` configured acts as Fixed / Host-Redirect outbound!
                 let server_trimmed = raw.server.trim();
-                if !server_trimmed.is_empty() {
+                let has_fixed_or_redirect_server = !server_trimmed.is_empty();
+                if has_fixed_or_redirect_server {
                     let port = raw.port.primary_port();
                     if port > 0 {
                         conn = Arc::new(FixedOutbound::new(
@@ -1313,6 +1393,7 @@ impl CompiledOutbound {
                     name,
                     kind,
                     dns_strategy,
+                    has_fixed_or_redirect_server,
                     use_tls: false,
                     skip_cert_verify: false,
                     sni: None,
@@ -1321,6 +1402,8 @@ impl CompiledOutbound {
                     probe_target: None,
                     probe_is_udp_only: false,
                     healthy: AtomicBool::new(true),
+                    base_dialer: dialer_for_probe,
+                    hy2_outbound: None,
                     connector: conn,
                 }));
             }
@@ -1329,6 +1412,7 @@ impl CompiledOutbound {
                 if server_trimmed.is_empty() {
                     bail!("out '{name}' of type 'redirect' requires non-empty 'server'");
                 }
+                let dialer_for_probe = Some(Arc::clone(&base_dialer));
                 let port = raw.port.primary_port();
                 let conn: Arc<dyn OutboundConnector> = Arc::new(RouteRedirectOutbound {
                     replace_host: TargetHost::from(server_trimmed),
@@ -1340,6 +1424,7 @@ impl CompiledOutbound {
                     name,
                     kind,
                     dns_strategy,
+                    has_fixed_or_redirect_server: false,
                     use_tls: false,
                     skip_cert_verify: false,
                     sni: None,
@@ -1348,6 +1433,8 @@ impl CompiledOutbound {
                     probe_target: None,
                     probe_is_udp_only: false,
                     healthy: AtomicBool::new(true),
+                    base_dialer: dialer_for_probe,
+                    hy2_outbound: None,
                     connector: conn,
                 }));
             }
@@ -1385,15 +1472,18 @@ impl CompiledOutbound {
             if raw.down_mbps > 0 {
                 hy_cfg.client_rx_bps = mbps_to_bytes_per_sec(raw.down_mbps as f64);
             }
+            let dialer_for_probe = Some(Arc::clone(&base_dialer));
             let hy_out = Arc::new(RouteHysteria2Outbound::new(
                 server_addr.clone(),
                 hy_cfg,
                 base_dialer,
             )?);
+            let hy2_outbound = Some(Arc::clone(&hy_out));
             return Ok(Arc::new(Self {
                 name,
                 kind,
                 dns_strategy,
+                has_fixed_or_redirect_server: false,
                 use_tls: true,
                 skip_cert_verify: raw.skip_cert_verify,
                 sni: Some(sni_host),
@@ -1402,12 +1492,15 @@ impl CompiledOutbound {
                 probe_target: Some(server_addr),
                 probe_is_udp_only: true,
                 healthy: AtomicBool::new(true),
+                base_dialer: dialer_for_probe,
+                hy2_outbound,
                 connector: hy_out,
             }));
         }
 
         // 4. Mieru TCP / UDP outbound ( UDP bind + `DnsResolver`)
         if kind == OutboundKind::Mieru {
+            let dialer_for_probe = Some(Arc::clone(&base_dialer));
             let mieru_net = MieruTransport::from_name(&raw.network)?;
             let mieru_conn: Arc<dyn OutboundConnector> = if mieru_net == MieruTransport::Udp {
                 Arc::new(RouteMieruUdpOutbound::new(
@@ -1431,6 +1524,7 @@ impl CompiledOutbound {
                 name,
                 kind,
                 dns_strategy,
+                has_fixed_or_redirect_server: false,
                 use_tls: false,
                 skip_cert_verify: false,
                 sni: None,
@@ -1439,17 +1533,30 @@ impl CompiledOutbound {
                 probe_target: Some(server_addr),
                 probe_is_udp_only: mieru_net == MieruTransport::Udp,
                 healthy: AtomicBool::new(true),
+                base_dialer: dialer_for_probe,
+                hy2_outbound: None,
                 connector: mieru_conn,
             }));
         }
 
         // 5. Build lower stream transport pipeline (`TLS / REALITY -> WS / H2 / HTTP / gRPC / XHTTP / Obfs`)
+        let dialer_for_probe = Some(Arc::clone(&base_dialer));
+        let wire_base: Arc<dyn OutboundConnector> =
+            if send_tcp_pp.is_some() || raw.send_udp_proxy_protocol {
+                Arc::new(ProxyProtocolBaseDialer {
+                    inner: Arc::clone(&base_dialer) as Arc<dyn OutboundConnector>,
+                    send_tcp_pp,
+                    send_udp_ppv2: raw.send_udp_proxy_protocol,
+                })
+            } else {
+                Arc::clone(&base_dialer) as Arc<dyn OutboundConnector>
+            };
         let (lower, use_tls, effective_sni) = build_stream_transport_chain(
             raw,
             &name,
             kind,
             &server_addr,
-            Arc::clone(&base_dialer) as Arc<dyn OutboundConnector>,
+            wire_base,
         )?;
 
         // 6. Attach upper proxy protocol connector
@@ -1583,14 +1690,17 @@ impl CompiledOutbound {
             name,
             kind,
             dns_strategy,
+            has_fixed_or_redirect_server: false,
             use_tls,
             skip_cert_verify: use_tls && raw.skip_cert_verify,
             sni: use_tls.then_some(effective_sni),
-            send_tcp_pp,
-            send_udp_ppv2: raw.send_udp_proxy_protocol,
+            send_tcp_pp: None,
+            send_udp_ppv2: false,
             probe_target: Some(server_addr),
             probe_is_udp_only: false,
             healthy: AtomicBool::new(true),
+            base_dialer: dialer_for_probe,
+            hy2_outbound: None,
             connector,
         }))
     }
@@ -1631,6 +1741,11 @@ impl CompiledOutbound {
     }
 
     #[inline]
+    pub fn has_fixed_or_redirect_server(&self) -> bool {
+        self.has_fixed_or_redirect_server
+    }
+
+    #[inline]
     pub fn is_block(&self) -> bool {
         self.kind == OutboundKind::Block
     }
@@ -1660,10 +1775,12 @@ impl CompiledOutbound {
     pub fn builtin_direct(conf: &Conf, dns: Option<Arc<DnsResolver>>) -> Arc<Self> {
         let dialer = Arc::new(DualSourceDialer::from_global_conf(conf, dns));
         let dns_strategy = dialer.dns_strategy();
+        let dialer_for_probe = Some(Arc::clone(&dialer));
         Arc::new(Self {
             name: "direct".to_string(),
             kind: OutboundKind::Direct,
             dns_strategy,
+            has_fixed_or_redirect_server: false,
             use_tls: false,
             skip_cert_verify: false,
             sni: None,
@@ -1672,6 +1789,8 @@ impl CompiledOutbound {
             probe_target: None,
             probe_is_udp_only: false,
             healthy: AtomicBool::new(true),
+            base_dialer: dialer_for_probe,
+            hy2_outbound: None,
             connector: dialer,
         })
     }
@@ -1682,6 +1801,7 @@ impl CompiledOutbound {
             name: "block".to_string(),
             kind: OutboundKind::Block,
             dns_strategy: DnsStrategy::Ipv4First,
+            has_fixed_or_redirect_server: false,
             use_tls: false,
             skip_cert_verify: false,
             sni: None,
@@ -1690,10 +1810,26 @@ impl CompiledOutbound {
             probe_target: None,
             probe_is_udp_only: false,
             healthy: AtomicBool::new(true),
+            base_dialer: None,
+            hy2_outbound: None,
             connector: Arc::new(BlockOutbound {
                 name: "block".to_string(),
             }),
         })
+    }
+
+    /// Dials a raw TCP probe connection to `addr` honoring this outbound's configured `listen*` bind IP.
+    pub async fn probe_tcp_socket(&self, addr: SocketAddr) -> Result<()> {
+        if let Some(ref dialer) = self.base_dialer {
+            let listen_ips = dialer.effective_listen_ips(None);
+            let stream = dialer.dial_single_candidate(addr, &listen_ips).await?;
+            drop(stream);
+            Ok(())
+        } else {
+            let stream = TcpStream::connect(addr).await?;
+            drop(stream);
+            Ok(())
+        }
     }
 
     /// Performs a real protocol-level UDP/QUIC session handshake (`Hysteria2` HTTP/3 `/auth` or `Mieru` UDP handshake)
@@ -1701,6 +1837,14 @@ impl CompiledOutbound {
     pub async fn probe_udp_only_handshake(&self, timeout: Duration) -> bool {
         let probe_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let meta = ConnectionMeta::new(probe_peer, "udp");
+        if self.kind == OutboundKind::Hysteria2
+            && let Some(ref hy_out) = self.hy2_outbound
+        {
+            return matches!(
+                tokio::time::timeout(timeout, hy_out.probe_auth_handshake(&meta)).await,
+                Ok(Ok(()))
+            );
+        }
         match tokio::time::timeout(timeout, self.connector.connect_datagram(&meta)).await {
             Ok(Ok(dgram)) => {
                 drop(dgram);
@@ -1722,13 +1866,28 @@ impl OutboundConnector for CompiledOutbound {
         meta: &'a ConnectionMeta,
     ) -> BoxFuture<'a, Result<BoxStream>> {
         Box::pin(async move {
-            let mut stream = self.connector.connect_stream(target, meta).await?;
-            //  ->: write TCP Proxy Protocol header onto the connected outbound stream
-            if let Some(ver) = self.send_tcp_pp {
-                let hdr = encode_outbound_pp_header(ver, false, Some(target), meta)?;
-                stream.write_all(&hdr).await?;
+            let fut = async {
+                let mut stream = self.connector.connect_stream(target, meta).await?;
+                //  ->: write TCP Proxy Protocol header onto the connected outbound stream
+                if let Some(ver) = self.send_tcp_pp {
+                    let hdr = encode_outbound_pp_header(ver, false, Some(target), meta)?;
+                    stream.write_all(&hdr).await?;
+                }
+                Ok(stream)
+            };
+            if matches!(self.kind, OutboundKind::Direct | OutboundKind::Block) {
+                fut.await
+            } else {
+                tokio::time::timeout(REMOTE_OUTBOUND_HANDSHAKE_TIMEOUT, fut)
+                    .await
+                    .map_err(|_| {
+                        anyhow!(
+                            "outbound '{}' ({}) connect_stream handshake timed out after 15s",
+                            self.name,
+                            self.kind.as_str()
+                        )
+                    })?
             }
-            Ok(stream)
         })
     }
 
@@ -1744,15 +1903,30 @@ impl OutboundConnector for CompiledOutbound {
         )>,
     > {
         Box::pin(async move {
-            let (mut stream, vision) = self
-                .connector
-                .connect_stream_with_vision(target, meta)
-                .await?;
-            if let Some(ver) = self.send_tcp_pp {
-                let hdr = encode_outbound_pp_header(ver, false, Some(target), meta)?;
-                stream.write_all(&hdr).await?;
+            let fut = async {
+                let (mut stream, vision) = self
+                    .connector
+                    .connect_stream_with_vision(target, meta)
+                    .await?;
+                if let Some(ver) = self.send_tcp_pp {
+                    let hdr = encode_outbound_pp_header(ver, false, Some(target), meta)?;
+                    stream.write_all(&hdr).await?;
+                }
+                Ok((stream, vision))
+            };
+            if matches!(self.kind, OutboundKind::Direct | OutboundKind::Block) {
+                fut.await
+            } else {
+                tokio::time::timeout(REMOTE_OUTBOUND_HANDSHAKE_TIMEOUT, fut)
+                    .await
+                    .map_err(|_| {
+                        anyhow!(
+                            "outbound '{}' ({}) connect_stream handshake timed out after 15s",
+                            self.name,
+                            self.kind.as_str()
+                        )
+                    })?
             }
-            Ok((stream, vision))
         })
     }
 
@@ -1761,13 +1935,28 @@ impl OutboundConnector for CompiledOutbound {
         meta: &'a ConnectionMeta,
     ) -> BoxFuture<'a, Result<BoxDatagram>> {
         Box::pin(async move {
-            let dgram = self.connector.connect_datagram(meta).await?;
-            if !self.send_udp_ppv2 {
-                return Ok(dgram);
+            let fut = async {
+                let dgram = self.connector.connect_datagram(meta).await?;
+                if !self.send_udp_ppv2 {
+                    return Ok(dgram);
+                }
+                //  -> (`): prepend PPv2 UDP header on initial packet
+                let hdr = encode_outbound_pp_header(ProxyProtocolVersion::V2, true, None, meta)?;
+                Ok(Box::new(RouteUdpPpV2Datagram::new(dgram, hdr)) as BoxDatagram)
+            };
+            if matches!(self.kind, OutboundKind::Direct | OutboundKind::Block) {
+                fut.await
+            } else {
+                tokio::time::timeout(REMOTE_OUTBOUND_HANDSHAKE_TIMEOUT, fut)
+                    .await
+                    .map_err(|_| {
+                        anyhow!(
+                            "outbound '{}' ({}) connect_datagram handshake timed out after 15s",
+                            self.name,
+                            self.kind.as_str()
+                        )
+                    })?
             }
-            //  -> (`): prepend PPv2 UDP header on initial packet
-            let hdr = encode_outbound_pp_header(ProxyProtocolVersion::V2, true, None, meta)?;
-            Ok(Box::new(RouteUdpPpV2Datagram::new(dgram, hdr)) as BoxDatagram)
         })
     }
 }
@@ -2471,6 +2660,8 @@ mod tests {
             ..RawOut::default()
         };
         let out_fixed = CompiledOutbound::build(&raw_fixed, 0, &conf).unwrap();
+        assert!(out_fixed.has_fixed_or_redirect_server());
+        assert!(!CompiledOutbound::builtin_direct(&conf, None).has_fixed_or_redirect_server());
         let dgram_fixed = out_fixed.connect_datagram(&meta).await.unwrap();
         let orig1 = TargetAddr::new("8.8.8.8", 53);
         dgram_fixed.send_to(b"fixed-q", &orig1).await.unwrap();

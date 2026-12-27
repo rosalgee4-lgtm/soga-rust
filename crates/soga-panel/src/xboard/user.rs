@@ -117,6 +117,10 @@ pub struct XboardCertConfig {
     pub cert_content: String,
     #[serde(deserialize_with = "de_str")]
     pub key_content: String,
+    #[serde(alias = "certFile", alias = "cert_path", deserialize_with = "de_str")]
+    pub cert_file: String,
+    #[serde(alias = "keyFile", alias = "key_path", deserialize_with = "de_str")]
+    pub key_file: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -437,6 +441,15 @@ pub fn parse_config_and_users(
         let mode = cc.cert_mode.trim().to_ascii_lowercase();
         match mode.as_str() {
             "" | "none" => {}
+            "file" | "manual" => {
+                node.cert_mode_override = Some("file".to_owned());
+                if !cc.cert_file.trim().is_empty() {
+                    node.cert_file_override = Some(cc.cert_file.trim().to_owned());
+                }
+                if !cc.key_file.trim().is_empty() {
+                    node.key_file_override = Some(cc.key_file.trim().to_owned());
+                }
+            }
             "content" => {
                 if cc.cert_content.trim().is_empty() || cc.key_content.trim().is_empty() {
                     bail!("cert_mode is content but cert_content or key_content is empty");

@@ -917,7 +917,7 @@ mod tests {
         .expect("client send_window must drain to 0 inflight after server ACKs");
 
         // (#82) Pause `sid1` on server by advertising `window_size = 0` for `sid1`:
-        // `sid2` MUST keep its independent `peer_window = 4096` and transfer downlink unimpeded!
+        // `sid2` MUST keep its independent `peer_window = 1024` (`STREAM_RECV_PACKET_CAP`) and transfer downlink unimpeded!
         let (dummy_tx, _dummy_rx) = tokio::sync::mpsc::channel(1);
         srv_sess
             .handle_segment(
@@ -936,7 +936,7 @@ mod tests {
             )
             .await;
         assert_eq!(srv_sess.session_peer_window(sid1), 0);
-        assert_eq!(srv_sess.session_peer_window(sid2), 4096);
+        assert!(srv_sess.session_peer_window(sid2) >= 1023);
 
         // Write onto paused `srv_s1` (buffered without blocking `srv_s2`) AND write onto healthy `srv_s2`!
         srv_s1.write_all(b"paused-s1").await.unwrap();

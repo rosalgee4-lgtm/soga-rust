@@ -181,8 +181,12 @@ impl NodeRunner {
 
     /// Drains accumulated cycle traffic, alive IPs, and audit logs from `runtime`,
     /// applies configured minimum traffic thresholds, and submits to `panel`
-    /// (`..`, logging warnings without restoring drained traffic on failure to avoid quadratic double-billing).
+    /// (granting up to `shutdown_flush_timeout` when cancellation arrives mid-POST so already-drained
+    /// traffic is not lost on shutdown, without rolling back remote HTTP errors to avoid double-billing).
     async fn execute_submit_tick(&self, ctx: &NodeSharedContext, runtime: &NodeRuntime, tag: &str) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
         let submit_real_ip = ctx.conf.limit.submit_real_ip || ctx.conf.panel.submit_real_ip;
         let _ = Self::submit_min_traffic_bytes(&ctx.conf);
         let filtered = runtime.drain_submit_batch_with_thresholds(
@@ -197,16 +201,29 @@ impl NodeRunner {
         }
 
         let alive_users = filtered.alive_ips.len();
-        match ctx
+        let submit_fut = ctx
             .panel
-            .submit(self.spec.node_id, self.spec.server_type, &filtered)
-            .await
-        {
-            Ok(()) => {
+            .submit(self.spec.node_id, self.spec.server_type, &filtered);
+        tokio::pin!(submit_fut);
+
+        let outcome = tokio::select! {
+            res = &mut submit_fut => Ok(res),
+            _ = self.cancel.cancelled() => {
+                tokio::time::timeout(self.options.shutdown_flush_timeout, &mut submit_fut).await
+            }
+        };
+
+        match outcome {
+            Ok(Ok(())) => {
                 tracing::info!("{tag} push success, alive user: {alive_users}");
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 tracing::warn!("{tag} push failed, alive user: {alive_users}, error: {err:#}");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "{tag} push failed, alive user: {alive_users}, error: request timed out"
+                );
             }
         }
     }
@@ -480,10 +497,12 @@ impl NodeRunner {
                         );
                 }
                 _ = tokio::time::sleep_until(next_submit_at) => {
-                    tokio::select! {
-                        biased;
-                        _ = self.cancel.cancelled() => break,
-                        _ = self.execute_submit_tick(&ctx, &runtime, &tag) => {}
+                    if self.cancel.is_cancelled() {
+                        break;
+                    }
+                    self.execute_submit_tick(&ctx, &runtime, &tag).await;
+                    if self.cancel.is_cancelled() {
+                        break;
                     }
                     next_submit_at = Instant::now()
                         + compute_jittered_interval(
@@ -878,5 +897,173 @@ mod tests {
         rt2.shutdown().await;
         cap_srv.abort();
         services2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_inflight_submit_tick_completes_gracefully_on_cancel_without_dropping_traffic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use soga_proxy::{PanelCredential, ProxyUser};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let panel_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let panel_addr = panel_listener.local_addr().unwrap();
+
+        let traffic_delivered = Arc::new(AtomicUsize::new(0));
+        let traffic_delivered_srv = Arc::clone(&traffic_delivered);
+        let (submit_arrived_tx, submit_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let submit_arrived_slot = Arc::new(tokio::sync::Mutex::new(Some(submit_arrived_tx)));
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = panel_listener.accept().await else {
+                    break;
+                };
+                let delivered = Arc::clone(&traffic_delivered_srv);
+                let arrived_slot = Arc::clone(&submit_arrived_slot);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/traffic") {
+                        if let Some(tx) = arrived_slot.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        // Delay response so `cancel.cancel()` fires while drained POST is mid-flight.
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let body = r#"{"data":"ok","ret":1,"success":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_ok() {
+                            delivered.fetch_add(1, Ordering::SeqCst);
+                        }
+                    } else {
+                        let body = r#"{"data":"ok","ret":1,"success":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "nodes=vless:1\ntype=soga-v1\napi=webapi\nwebapi_url=http://{panel_addr}/\nwebapi_key=k\nlisten=127.0.0.1\nip_user_cache_save_enable=false"
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        let services = Services::new(Arc::clone(&conf)).await.unwrap();
+        let panel = Panel::new(&conf).unwrap();
+        let spec = NodeSpec::new(1, ServerType::Vless);
+
+        let mut pdata = empty_panel_data();
+        pdata.node.port = node_port;
+        pdata.users = vec![ProxyUser {
+            id: 202,
+            speed_limit_bps: 0,
+            device_limit: 0,
+            tcp_limit: 0,
+            credential: PanelCredential::Uuid(
+                "b831381d-6324-4d53-ad4f-000000000202".to_owned(),
+            ),
+        }];
+
+        let rt = NodeRuntime::spawn_or_reconcile(None, spec, &pdata, &services)
+            .await
+            .unwrap();
+
+        // Generate real user traffic in `rt` so `execute_submit_tick` drains a non-empty batch.
+        let echo_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_sa = echo_l.local_addr().unwrap();
+        let echo_h = tokio::spawn(async move {
+            let (mut s, _) = echo_l.accept().await.unwrap();
+            let mut b = Vec::new();
+            s.read_to_end(&mut b).await.unwrap();
+            s.write_all(&b).await.unwrap();
+            let _ = s.shutdown().await;
+        });
+        let vless_out = soga_proxy::protocol::vless::VlessOutbound::new(
+            soga_proxy::protocol::vless::VlessOutboundConfig {
+                server_addr: soga_proxy::TargetAddr::new("127.0.0.1", node_port),
+                uuid: pdata.users[0].credential.parse_uuid_bytes().unwrap(),
+                flow: None,
+                encryption: None,
+            },
+        )
+        .unwrap();
+        let meta = soga_proxy::ConnectionMeta::new("127.0.0.1:50202".parse().unwrap(), "tcp");
+        let mut ps = soga_proxy::OutboundConnector::connect_stream(
+            &vless_out,
+            &soga_proxy::TargetAddr::from(echo_sa),
+            &meta,
+        )
+        .await
+        .unwrap();
+        ps.write_all(&vec![b'A'; 4096]).await.unwrap();
+        ps.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        ps.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed.len(), 4096);
+        echo_h.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let ctx = NodeSharedContext {
+            conf: Arc::clone(&conf),
+            panel,
+        };
+        let (_tx, rx) = watch::channel(ctx.clone());
+        let cancel = CancellationToken::new();
+        let runner = Arc::new(NodeRunner::new(
+            spec,
+            rx,
+            Arc::clone(&services),
+            cancel.clone(),
+            NodeRunnerOptions {
+                shutdown_flush_timeout: Duration::from_secs(2),
+                ..NodeRunnerOptions::default()
+            },
+        ));
+
+        let runner_bg = Arc::clone(&runner);
+        let rt_arc = Arc::new(rt);
+        let rt_bg = Arc::clone(&rt_arc);
+        let submit_task = tokio::spawn(async move {
+            runner_bg.execute_submit_tick(&ctx, &rt_bg, "vless-1").await;
+        });
+
+        // Wait until drained `/traffic` POST is on the wire, then fire `cancel.cancel()`.
+        submit_arrived_rx.await.unwrap();
+        cancel.cancel();
+
+        tokio::time::timeout(Duration::from_secs(1), submit_task)
+            .await
+            .expect("execute_submit_tick must complete within grace timeout")
+            .unwrap();
+        assert_eq!(
+            traffic_delivered.load(Ordering::SeqCst),
+            1,
+            "in-flight drained traffic POST must complete rather than being dropped on cancel"
+        );
+
+        if let Ok(rt_owned) = Arc::try_unwrap(rt_arc) {
+            rt_owned.shutdown().await;
+        }
+        srv.abort();
+        services.shutdown().await;
     }
 }
