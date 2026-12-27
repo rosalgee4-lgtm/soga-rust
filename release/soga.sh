@@ -14,7 +14,7 @@
 
 set -o pipefail
 
-SCRIPT_VERSION="0.0.10"
+SCRIPT_VERSION="0.0.11"
 
 SOGA_REPO="${SOGA_REPO:-rosalgee4-lgtm/soga-rust}"
 SOGA_BRANCH="${SOGA_BRANCH:-main}"

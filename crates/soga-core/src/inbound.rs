@@ -839,13 +839,13 @@ fn prepare_node_inbound_plan(
     let is_quic_inbound = spec.server_type == ServerType::Hysteria
         || (!conf.tunnel.enable && panel_node.transport == TransportKind::Quic)
         || (conf.tunnel.enable && conf.tunnel.tunnel_type.trim().eq_ignore_ascii_case("quic"));
-    if is_quic_inbound {
-        let max_ver = conf.tls.tls_max_version.trim();
-        if !max_ver.is_empty() && max_ver != "1.3" {
-            bail!(
-                "QUIC / Hysteria2 requires TLS 1.3, incompatible with tls_max_version={max_ver}"
-            );
-        }
+    if is_quic_inbound
+        && parse_tls_version_bound(&conf.tls.tls_max_version, 13, "tls_max_version")? < 13
+    {
+        bail!(
+            "QUIC / Hysteria2 requires TLS 1.3, incompatible with tls_max_version={}",
+            conf.tls.tls_max_version.trim()
+        );
     }
 
     // Branch 1: Hysteria2 QUIC + HTTP/3 + Salamander Inbound
@@ -915,12 +915,14 @@ fn prepare_node_inbound_plan(
             (Arc::new(VmessInbound::new(cfg, initial_users)), None, None)
         }
         ServerType::Vless => {
-            let vless = VlessInbound::from_decryption_str(
+            let mut vless = VlessInbound::from_decryption_str(
                 None,
                 &panel_node.decryption,
                 initial_users,
-            )?
-            .with_flow(&panel_node.flow)?;
+            )?;
+            if !(panel_node.flow.trim().is_empty() && panel_node.allow_any_vless_flow) {
+                vless = vless.with_flow(&panel_node.flow)?;
+            }
             (Arc::new(vless), None, None)
         }
         ServerType::Trojan => {
@@ -1300,7 +1302,7 @@ pub async fn start_node_inbound(
         panel_node,
         initial_users,
         tls_material,
-        ip_cache,
+        Arc::clone(&ip_cache),
     )?;
     let cancel = parent_cancel.child_token();
 
@@ -1757,6 +1759,7 @@ pub async fn start_node_inbound(
                             bind_guard.tasks.push(spawn_native_udp_nat_loop(
                                 udp_listener,
                                 udp_codec.clone(),
+                                Arc::clone(&ip_cache),
                                 conf.listen.udp_proxy_protocol,
                                 conf.listen.force_proxy_protocol,
                                 Duration::from_secs((conf.listen.udp_timeout.max(1) as u64) * 60),
@@ -1986,6 +1989,7 @@ async fn handle_accepted_tcp_stream(
 }
 
 const MAX_CONCURRENT_UDP_SLOW_DECRYPT: usize = 256;
+const MAX_CONCURRENT_UDP_CACHED_IP_DECRYPT: usize = 1024;
 const UDP_PP_CACHE_CAPACITY: usize = 8192;
 const UDP_PP_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -2214,6 +2218,7 @@ fn deliver_or_spawn_udp_nat_session(
 fn spawn_native_udp_nat_loop(
     listener: ZeroIdleUdpListener,
     codec: NativeUdpCodec,
+    ip_cache: Arc<IpUserCache>,
     udp_pp_enabled: bool,
     force_pp: bool,
     udp_timeout: Duration,
@@ -2226,6 +2231,7 @@ fn spawn_native_udp_nat_loop(
     let pp_wire_to_peer = Arc::new(UdpPpPeerCache::default());
     let next_gen = Arc::new(AtomicU64::new(1));
     let slow_decrypt_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_SLOW_DECRYPT));
+    let cached_ip_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_CACHED_IP_DECRYPT));
 
     // Periodic SwissTable, SS2022 UDP session, and UDP Proxy Protocol peer cache eviction sweep
     let nat_gc = Arc::clone(&nat_table);
@@ -2294,30 +2300,98 @@ fn spawn_native_udp_nat_loop(
                 raw_pkt.slice_ref(pkt_slice)
             };
 
-            // Fast synchronous poll first for ALL packets (both existing NAT peers and new
-            // `wire_peer`s from `IpUserCache`-cached IPs or single-user nodes) so O(1) hits
-            // never contend for `slow_decrypt_sem` under an unauthenticated UDP flood (#28).
-            let codec_inline = codec.clone();
-            let mut dec_fut: Pin<
-                Box<dyn Future<Output = Result<(Option<u32>, TargetAddr, Bytes, bool)>> + Send>,
-            > = Box::pin(async move {
-                codec_inline
-                    .decrypt_async(pkt_bytes, wire_peer, real_peer.ip())
-                    .await
-            });
+            // 3-tier UDP authentication dispatch (`Q3` + `#28` + bounded tasks):
+            // 1. Known active NAT `(ip, port)` (`peer_sessions` hit): fast inline poll in the recv loop.
+            // 2. New port from an already-authenticated IP (`ip_cache` hit, e.g. CGNAT / relay):
+            //    spawn onto Tokio multi-core pool using `cached_ip_sem` (1024) so up to 64 CGNAT
+            //    trial decryptions never stall `recv_datagram()` (`Q3`), while staying isolated
+            //    from random-IP UDP floods (`#28`) and strictly bounded.
+            // 3. Unknown IP + new port: spawn gated by `slow_decrypt_sem` (256).
+            if peer_sessions.contains_key(&wire_peer) {
+                let codec_inline = codec.clone();
+                let pkt_inline = pkt_bytes.clone();
+                let mut dec_fut: Pin<
+                    Box<dyn Future<Output = Result<(Option<u32>, TargetAddr, Bytes, bool)>> + Send>,
+                > = Box::pin(async move {
+                    codec_inline
+                        .decrypt_async(pkt_inline, wire_peer, real_peer.ip())
+                        .await
+                });
 
-            let mut cx = StdTaskContext::from_waker(noop_waker_ref());
-            match dec_fut.as_mut().poll(&mut cx) {
-                StdPoll::Ready(Ok((uid, target, plain_payload, skip_accounting))) => {
+                let mut cx = StdTaskContext::from_waker(noop_waker_ref());
+                match dec_fut.as_mut().poll(&mut cx) {
+                    StdPoll::Ready(Ok((uid, target, plain_payload, skip_accounting))) => {
+                        deliver_or_spawn_udp_nat_session(
+                            &nat_table,
+                            &peer_sessions,
+                            &next_gen,
+                            &listener,
+                            &codec,
+                            &dispatcher,
+                            &holder_tracker,
+                            &cancel,
+                            local_addr,
+                            wire_peer,
+                            real_peer,
+                            uid,
+                            target,
+                            plain_payload,
+                            skip_accounting,
+                        );
+                        continue;
+                    }
+                    StdPoll::Ready(Err(_)) => continue,
+                    StdPoll::Pending => {}
+                }
+            }
+
+            let is_cached_ip = !ip_cache.get_hints(real_peer.ip()).is_empty();
+            let permit = if is_cached_ip {
+                match Arc::clone(&cached_ip_sem).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                }
+            } else {
+                match Arc::clone(&slow_decrypt_sem).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                }
+            };
+
+            let holder_guard = holder_tracker.track();
+            let tracker_c = Arc::clone(&holder_tracker);
+            let decrypt_cancel = cancel.child_token();
+            let nat_c = Arc::clone(&nat_table);
+            let peers_c = Arc::clone(&peer_sessions);
+            let gen_c = Arc::clone(&next_gen);
+            let listener_c = listener.clone();
+            let codec_c = codec.clone();
+            let codec_dec = codec.clone();
+            let disp_c = Arc::clone(&dispatcher);
+            tokio::spawn(async move {
+                let res = tokio::select! {
+                    biased;
+                    _ = decrypt_cancel.cancelled() => {
+                        drop(permit);
+                        drop(listener_c);
+                        drop(holder_guard);
+                        return;
+                    }
+                    r = codec_dec.decrypt_async(pkt_bytes, wire_peer, real_peer.ip()) => r,
+                };
+                drop(permit);
+                if !decrypt_cancel.is_cancelled()
+                    && let Ok((uid, target, plain_payload, skip_accounting)) = res
+                {
                     deliver_or_spawn_udp_nat_session(
-                        &nat_table,
-                        &peer_sessions,
-                        &next_gen,
-                        &listener,
-                        &codec,
-                        &dispatcher,
-                        &holder_tracker,
-                        &cancel,
+                        &nat_c,
+                        &peers_c,
+                        &gen_c,
+                        &listener_c,
+                        &codec_c,
+                        &disp_c,
+                        &tracker_c,
+                        &decrypt_cancel,
                         local_addr,
                         wire_peer,
                         real_peer,
@@ -2327,58 +2401,9 @@ fn spawn_native_udp_nat_loop(
                         skip_accounting,
                     );
                 }
-                StdPoll::Ready(Err(_)) => continue,
-                StdPoll::Pending => {
-                    let Ok(permit) = Arc::clone(&slow_decrypt_sem).try_acquire_owned() else {
-                        continue;
-                    };
-                    let holder_guard = holder_tracker.track();
-                    let tracker_c = Arc::clone(&holder_tracker);
-                    let decrypt_cancel = cancel.child_token();
-                    let nat_c = Arc::clone(&nat_table);
-                    let peers_c = Arc::clone(&peer_sessions);
-                    let gen_c = Arc::clone(&next_gen);
-                    let listener_c = listener.clone();
-                    let codec_c = codec.clone();
-                    let disp_c = Arc::clone(&dispatcher);
-                    tokio::spawn(async move {
-                        let res = tokio::select! {
-                            biased;
-                            _ = decrypt_cancel.cancelled() => {
-                                drop(permit);
-                                drop(listener_c);
-                                drop(holder_guard);
-                                return;
-                            }
-                            r = dec_fut => r,
-                        };
-                        drop(permit);
-                        if !decrypt_cancel.is_cancelled()
-                            && let Ok((uid, target, plain_payload, skip_accounting)) = res
-                        {
-                            deliver_or_spawn_udp_nat_session(
-                                &nat_c,
-                                &peers_c,
-                                &gen_c,
-                                &listener_c,
-                                &codec_c,
-                                &disp_c,
-                                &tracker_c,
-                                &decrypt_cancel,
-                                local_addr,
-                                wire_peer,
-                                real_peer,
-                                uid,
-                                target,
-                                plain_payload,
-                                skip_accounting,
-                            );
-                        }
-                        drop(listener_c);
-                        drop(holder_guard);
-                    });
-                }
-            }
+                drop(listener_c);
+                drop(holder_guard);
+            });
         }
     })
 }

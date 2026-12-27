@@ -289,6 +289,7 @@ pub struct RedisIpLimiter {
     v4_prefix: AtomicU8,
     v6_prefix: AtomicU8,
     active_subnets: DashMap<(u32, String), ActiveSubnetEntry>,
+    ip_ssr_cids: DashMap<(u32, String), String>,
     pending_ephemeral_seeds: DashMap<(u32, String), Instant>,
     short_cache: DashMap<u32, ShortCacheEntry>,
     hkeys_flight: SingleFlight<u32, Vec<String>>,
@@ -304,6 +305,7 @@ impl RedisIpLimiter {
             v4_prefix: AtomicU8::new(v4_prefix.min(32)),
             v6_prefix: AtomicU8::new(v6_prefix.min(128)),
             active_subnets: DashMap::new(),
+            ip_ssr_cids: DashMap::new(),
             pending_ephemeral_seeds: DashMap::new(),
             short_cache: DashMap::new(),
             hkeys_flight: SingleFlight::new(),
@@ -416,7 +418,18 @@ impl RedisIpLimiter {
             return stream;
         }
 
-        let member = self.device_member_str(client_ip, ssr_cid);
+        let masked_ip = self.mask_subnet_str(client_ip);
+        let member = match ssr_cid {
+            Some(cid) => {
+                let cid_s = cid.to_string();
+                self.ip_ssr_cids
+                    .entry((user_id, masked_ip.clone()))
+                    .or_insert_with(|| cid_s.clone());
+                cid_s
+            }
+            None => masked_ip.clone(),
+        };
+        let paired_ip_for_cid = ssr_cid.map(|_| masked_ip);
         let map_key = (user_id, member.clone());
 
         if self.is_paused() {
@@ -502,6 +515,7 @@ impl RedisIpLimiter {
                 .verify_and_register_background(
                     user_id,
                     sub_check,
+                    paired_ip_for_cid,
                     device_limit,
                     CutoffTrigger::Stream(Some(cutoff_tx)),
                 )
@@ -542,7 +556,18 @@ impl RedisIpLimiter {
             return datagram;
         }
 
-        let member = self.device_member_str(client_ip, ssr_cid);
+        let masked_ip = self.mask_subnet_str(client_ip);
+        let member = match ssr_cid {
+            Some(cid) => {
+                let cid_s = cid.to_string();
+                self.ip_ssr_cids
+                    .entry((user_id, masked_ip.clone()))
+                    .or_insert_with(|| cid_s.clone());
+                cid_s
+            }
+            None => masked_ip.clone(),
+        };
+        let paired_ip_for_cid = ssr_cid.map(|_| masked_ip);
         let map_key = (user_id, member.clone());
 
         if self.is_paused() {
@@ -629,6 +654,7 @@ impl RedisIpLimiter {
                 .verify_and_register_background(
                     user_id,
                     sub_check,
+                    paired_ip_for_cid,
                     device_limit,
                     CutoffTrigger::Datagram(Some(cutoff_bg)),
                 )
@@ -706,6 +732,7 @@ impl RedisIpLimiter {
         self: Arc<Self>,
         user_id: u32,
         subnet: String,
+        paired_ip_for_cid: Option<String>,
         device_limit: u32,
         cutoff_tx: CutoffTrigger,
     ) {
@@ -766,7 +793,30 @@ impl RedisIpLimiter {
             }
         }
 
-        if !distinct.contains(&subnet) && distinct.len() >= device_limit as usize {
+        // Deduplicate SSR single-port `(masked_ip)` (from native UDP) and `(ssr_cid)` (from TCP)
+        // belonging to the same device so one SSR device never occupies 2 global Redis slots (`#13`).
+        let mut covered_ip_slots = 0usize;
+        for field in &distinct {
+            if (field.contains('.') || field.contains(':'))
+                && let Some(bound_cid) = self.ip_ssr_cids.get(&(user_id, field.clone()))
+                && (distinct.contains(bound_cid.value()) || *bound_cid.value() == subnet)
+            {
+                covered_ip_slots += 1;
+            }
+        }
+        let shares_unpaired_ip = paired_ip_for_cid.as_ref().is_some_and(|ip_sub| {
+            distinct.contains(ip_sub)
+                && self
+                    .ip_ssr_cids
+                    .get(&(user_id, ip_sub.clone()))
+                    .is_some_and(|c| *c.value() == subnet && !distinct.contains(&subnet))
+        });
+        let effective_distinct = distinct.len().saturating_sub(covered_ip_slots);
+
+        if !distinct.contains(&subnet)
+            && !shares_unpaired_ip
+            && effective_distinct >= device_limit as usize
+        {
             // suffix at (xref)
             debug!("user {user_id} redis ip full");
             // Exceeded global device limit -> drop verified flag and fire immediate stream/datagram cutoff!

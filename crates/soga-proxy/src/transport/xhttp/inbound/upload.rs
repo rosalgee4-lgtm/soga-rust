@@ -194,6 +194,23 @@ impl PacketReorderQueue {
         self.space_notify.notify_waiters();
     }
 
+    /// Closes an idle uplink queue after downlink EOF grace expiry: delivers clean `EOF` if all
+    /// received packets were contiguous (`packets` empty), or `abort`s if an out-of-order sequence
+    /// gap would otherwise leave readers waiting forever for a missing packet.
+    pub fn finish_or_abort_on_gap(&self) {
+        let mut guard = self.state.lock();
+        if guard.packets.is_empty() {
+            guard.eof = true;
+        } else {
+            guard.aborted = true;
+            guard.packets.clear();
+            guard.buffered_bytes = 0;
+        }
+        drop(guard);
+        self.read_notify.notify_waiters();
+        self.space_notify.notify_waiters();
+    }
+
     pub fn abort(&self) {
         let mut guard = self.state.lock();
         guard.aborted = true;

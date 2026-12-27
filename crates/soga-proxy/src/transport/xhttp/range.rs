@@ -167,11 +167,7 @@ pub fn extract_xhttp_uplink_data(
             let mut unindexed: Vec<&str> = Vec::new();
 
             for (hname, hval) in headers.iter() {
-                let name = hname.as_str();
-                let val_str = hval
-                    .to_str()
-                    .map_err(|_| "non-ASCII XHTTP uplink data header")?;
-                let lower = name.to_ascii_lowercase();
+                let lower = hname.as_str().to_ascii_lowercase();
                 let suffix_idx = lower
                     .strip_prefix(&prefix_a)
                     .or_else(|| prefix_b.and_then(|pb| lower.strip_prefix(pb)))
@@ -181,8 +177,14 @@ pub fn extract_xhttp_uplink_data(
                             .and_then(|num| num.parse::<usize>().ok())
                     });
                 if let Some(idx) = suffix_idx {
+                    let val_str = hval
+                        .to_str()
+                        .map_err(|_| "non-ASCII XHTTP uplink data header")?;
                     indexed.push((idx, val_str.trim()));
                 } else if lower == prefix_a || prefix_b == Some(lower.as_str()) {
+                    let val_str = hval
+                        .to_str()
+                        .map_err(|_| "non-ASCII XHTTP uplink data header")?;
                     unindexed.push(val_str.trim());
                 }
             }

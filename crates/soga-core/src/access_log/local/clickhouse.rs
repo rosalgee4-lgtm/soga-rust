@@ -184,9 +184,14 @@ impl ClickHouseClientState {
             return Ok(());
         }
 
-        let retryable = status.is_server_error()
-            || status == reqwest::StatusCode::REQUEST_TIMEOUT
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        // Only drop permanently malformed or oversized batches (`400`, `413`, `422`);
+        // retain transient auth/routing/server errors (`401`, `403`, `404`, `408`, `429`, `5xx`) for retry (`Q9`).
+        let retryable = !matches!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        );
         let err_body = resp.text().await.unwrap_or_default();
         let snippet: String = err_body.chars().take(512).collect();
         Err((
@@ -556,6 +561,71 @@ mod tests {
             payloads[0]
         );
         assert!(!payloads[0].contains(r#""user_id":1"#));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_q9_clickhouse_401_403_404_retained_for_retry_while_400_413_dropped() {
+        use std::sync::atomic::AtomicU16;
+        use soga_config::{CliArgs, load_with_env};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status_code = Arc::new(AtomicU16::new(401));
+        let sc_srv = Arc::clone(&status_code);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let code = sc_srv.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 2048];
+                    let _ = sock.read(&mut tmp).await;
+                    let resp = format!(
+                        "HTTP/1.1 {code} Err\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let conf_str = format!(
+            "node_id=1\n\
+             access_log_enable=true\n\
+             access_log_mode=clickhouse\n\
+             access_log_clickhouse_addr={addr}\n\
+             access_log_clickhouse_database=soga_logs\n\
+             access_log_clickhouse_table=conn_events\n\
+             access_log_clickhouse_auto_create=false"
+        );
+        let conf = load_with_env(&CliArgs::default(), Some(&conf_str), &[]).unwrap();
+        let mut state = ClickHouseClientState::from_conf(&conf.access_log).unwrap();
+
+        // 401, 403, 404 MUST be retained in `retry_queue` (`Q9`)!
+        for transient_code in [401u16, 403, 404] {
+            state.retry_queue.clear();
+            status_code.store(transient_code, Ordering::SeqCst);
+            let mut batch = vec![sample_record(transient_code as u32)];
+            state.flush_batch(&mut batch).await;
+            assert_eq!(
+                state.retry_queue.len(),
+                1,
+                "HTTP {transient_code} must retain logs in retry_queue (Q9)"
+            );
+        }
+
+        // 400 and 413 MUST be dropped permanently without blocking `retry_queue` (`P11` + `Q9`)!
+        for permanent_code in [400u16, 413] {
+            state.retry_queue.clear();
+            status_code.store(permanent_code, Ordering::SeqCst);
+            let mut batch = vec![sample_record(permanent_code as u32)];
+            state.flush_batch(&mut batch).await;
+            assert!(
+                state.retry_queue.is_empty(),
+                "HTTP {permanent_code} malformed/oversized batch must be dropped (P11/Q9)"
+            );
+        }
 
         srv.abort();
     }

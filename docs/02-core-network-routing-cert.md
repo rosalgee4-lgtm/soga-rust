@@ -98,6 +98,8 @@ out = "direct"
 
 出站健康检查会定期探测可用性，连续失败时把该出站移出候选集合，恢复后再加入。
 
+- `xudp`（布尔值，默认 `false`）：面向 `vmess` 与 `vless` 出站的逐包多目标 UDP 多路复用（XUDP）开关。默认关闭（`false`）时，标准 VMess 与不带 Vision 的 VLESS UDP 连接按协议原始头部绑定至首个目标地址；开启 `xudp = true` 后，每个 UDP 数据报均携带独立目标地址进行封装转发。
+
 ## 3. 协议嗅探与流量审计
 
 - 支持对 TLS ClientHello、HTTP 请求行与 QUIC Initial 报文进行嗅探，提取域名。

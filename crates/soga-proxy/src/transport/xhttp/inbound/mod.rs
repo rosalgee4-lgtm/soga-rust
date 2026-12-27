@@ -61,7 +61,7 @@ fn schedule_post_downlink_eof_cleanup(queue: Arc<PacketReorderQueue>) {
                     break;
                 }
                 if queue.activity_epoch() == prev_epoch {
-                    queue.finish();
+                    queue.finish_or_abort_on_gap();
                     break;
                 }
             }
@@ -2192,7 +2192,22 @@ impl XhttpSessionHub {
                     let next_meta =
                         extract_xhttp_request_meta(&cfg.path, &uri, &map, &cfg.extra);
 
-                    if next_method == "GET" {
+                    let next_has_body = !matches!(blen, H1BodyLen::None | H1BodyLen::Exact(0));
+                    let is_next_get_uplink = next_method == "GET"
+                        && cfg
+                            .extra
+                            .uplink_http_method
+                            .trim()
+                            .eq_ignore_ascii_case("GET")
+                        && (cfg.mode.eq_ignore_ascii_case("stream-one")
+                            || next_meta.session_id.is_none()
+                            || next_meta.seq.is_some()
+                            || next_has_body
+                            || extract_xhttp_uplink_data(&map, &cfg.extra)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|b| !b.is_empty()));
+                    if next_method == "GET" && !is_next_get_uplink {
                         let Some(gsid) = next_meta.session_id else {
                             let _ = stream
                                 .write_all(
@@ -4221,5 +4236,135 @@ mod tests {
             assert_eq!(down, b"n20-get-ok");
             srv_task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_q7_non_ascii_cf_header_n20_h1_keepalive_second_get_upload_and_p2_gap_abort() {
+        use super::super::range::encode_xhttp_uplink_chunk;
+
+        // 1. `Q7` + `N20`: Single persistent HTTP/1.1 Keep-Alive connection performing TWO consecutive
+        //    `GET` uploads (`seq=0` and `seq=1`) + `seq=2` EOF, while carrying raw UTF-8 `CF-IPCity: 北京市`!
+        let mut extra = XhttpExtra::default();
+        extra.uplink_http_method = "GET".to_string();
+        extra.uplink_data_placement = "header".to_string();
+        let cfg = XhttpConfig {
+            host: "h1getka.xhttp.test".to_string(),
+            path: "/v1/h1getka".to_string(),
+            mode: "packet-up".to_string(),
+            accept_proxy_headers: false,
+            extra,
+        };
+        let hub = XhttpSessionHub::new(cfg.clone());
+
+        let (mut cli_down, srv_down) = tokio::io::duplex(32 * 1024);
+        let (mut cli_up, srv_up) = tokio::io::duplex(32 * 1024);
+
+        let hub_d = Arc::clone(&hub);
+        let cfg_d = cfg.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut rx = hub_d
+                .accept_connection(
+                    Box::new(srv_down),
+                    ConnectionMeta::new("127.0.0.1:31400".parse().unwrap(), "tcp"),
+                    cfg_d,
+                )
+                .await
+                .unwrap();
+            let (mut s, _) = rx.recv().await.unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"part1-part2");
+            s.write_all(b"h1-get-ka-ok").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let hub_u = Arc::clone(&hub);
+        let cfg_u = cfg.clone();
+        tokio::spawn(async move {
+            let _ = hub_u
+                .accept_connection(
+                    Box::new(srv_up),
+                    ConnectionMeta::new("127.0.0.1:31401".parse().unwrap(), "tcp"),
+                    cfg_u,
+                )
+                .await;
+        });
+
+        // Attach downlink `GET` (no `seq`, no `X-Data-*`)
+        cli_down
+            .write_all(b"GET /v1/h1getka/sid-q7-n20 HTTP/1.1\r\nHost: h1getka.xhttp.test\r\n\r\n")
+            .await
+            .unwrap();
+
+        async fn drain_h1_200<R: AsyncRead + Unpin>(r: &mut R) {
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 1];
+            while !hdr.ends_with(b"\r\n\r\n") {
+                r.read_exact(&mut b).await.unwrap();
+                hdr.push(b[0]);
+            }
+            let s = String::from_utf8(hdr).unwrap();
+            assert!(s.starts_with("HTTP/1.1 200 OK"), "unexpected response: {s}");
+        }
+        drain_h1_200(&mut cli_down).await;
+
+        // First `GET` upload (`seq = 0`) WITH raw non-ASCII UTF-8 `CF-IPCity: 北京市` header (`Q7`)!
+        let enc0 = encode_xhttp_uplink_chunk(b"part1-");
+        let mut req0 = format!(
+            "GET /v1/h1getka/sid-q7-n20/0 HTTP/1.1\r\nHost: h1getka.xhttp.test\r\nX-Data-0: {enc0}\r\nCF-IPCity: "
+        )
+        .into_bytes();
+        req0.extend_from_slice("北京市\r\n\r\n".as_bytes());
+        cli_up.write_all(&req0).await.unwrap();
+        drain_h1_200(&mut cli_up).await;
+
+        // Second `GET` upload (`seq = 1`) on the SAME HTTP/1.1 Keep-Alive connection (`N20`)!
+        let enc1 = encode_xhttp_uplink_chunk(b"part2");
+        let mut req1 = format!(
+            "GET /v1/h1getka/sid-q7-n20/1 HTTP/1.1\r\nHost: h1getka.xhttp.test\r\nX-Data-0: {enc1}\r\nCF-IPCity: "
+        )
+        .into_bytes();
+        req1.extend_from_slice("上海市\r\n\r\n".as_bytes());
+        cli_up.write_all(&req1).await.unwrap();
+        drain_h1_200(&mut cli_up).await;
+
+        // Third `GET` upload (`seq = 2`, empty EOF) on the SAME HTTP/1.1 Keep-Alive connection!
+        cli_up
+            .write_all(b"GET /v1/h1getka/sid-q7-n20/2 HTTP/1.1\r\nHost: h1getka.xhttp.test\r\n\r\n")
+            .await
+            .unwrap();
+        drain_h1_200(&mut cli_up).await;
+
+        let mut down_body = Vec::new();
+        cli_down.read_to_end(&mut down_body).await.unwrap();
+        assert_eq!(down_body, b"h1-get-ka-ok");
+        srv_task.await.unwrap();
+
+        // 2. `P2` sequence-gap residual: `finish_or_abort_on_gap()` must abort instead of hanging when `seq=1` is missing!
+        let q_gap = PacketReorderQueue::new(8);
+        q_gap.mark_attached();
+        q_gap
+            .push_packet(0, Bytes::from_static(b"chunk0"))
+            .await
+            .unwrap();
+        q_gap
+            .push_packet(2, Bytes::from_static(b"chunk2-after-hole"))
+            .await
+            .unwrap();
+        let (_r_dummy, w_dummy) = tokio::io::duplex(64);
+        let mut stream_gap = XhttpUploadStream::new(Arc::clone(&q_gap), w_dummy);
+        let mut first6 = [0u8; 6];
+        stream_gap.read_exact(&mut first6).await.unwrap();
+        assert_eq!(&first6, b"chunk0");
+
+        // `seq=1` was lost and downlink closed: `finish_or_abort_on_gap()` MUST abort so `read_to_end` errors immediately!
+        q_gap.finish_or_abort_on_gap();
+        assert!(q_gap.is_aborted());
+        let mut tail = Vec::new();
+        let err = tokio::time::timeout(Duration::from_secs(1), stream_gap.read_to_end(&mut tail))
+            .await
+            .expect("finish_or_abort_on_gap must wake reader immediately when seq gap exists")
+            .expect_err("missing packet gap must return ConnectionReset instead of hanging");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
     }
 }

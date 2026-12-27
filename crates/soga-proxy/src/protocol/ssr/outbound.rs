@@ -37,6 +37,7 @@ pub struct SsrOutboundConfig {
     pub uid: u32,
     pub user_password: String,
     pub has_protocol_param: bool,
+    pub client_overhead: u16,
     pub tcp_mss: u16,
     pub chain_f_interval_secs: u64,
 }
@@ -58,6 +59,7 @@ impl SsrOutboundConfig {
             uid,
             user_password: user_password.into(),
             has_protocol_param: true,
+            client_overhead: SSR_CHAIN_DEFAULT_OVERHEAD,
             tcp_mss: SSR_CHAIN_DEFAULT_TCP_MSS,
             chain_f_interval_secs: 86_400,
         }
@@ -80,9 +82,15 @@ impl SsrOutboundConfig {
             uid: rand::random::<u32>(),
             user_password: String::new(),
             has_protocol_param: false,
+            client_overhead: SSR_CHAIN_DEFAULT_OVERHEAD,
             tcp_mss: SSR_CHAIN_DEFAULT_TCP_MSS,
             chain_f_interval_secs: 86_400,
         }
+    }
+
+    pub fn with_client_overhead(mut self, client_overhead: u16) -> Self {
+        self.client_overhead = client_overhead;
+        self
     }
 }
 
@@ -248,7 +256,7 @@ impl SsrOutbound {
                     chain_user_key,
                     self.state.client_id,
                     conn_id,
-                    SSR_CHAIN_DEFAULT_OVERHEAD,
+                    cfg.client_overhead,
                     cfg.tcp_mss,
                     cfg.chain_f_interval_secs,
                     &[],

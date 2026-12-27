@@ -27,16 +27,23 @@ pub struct VmessOutboundConfig {
 
 impl VmessOutboundConfig {
     pub fn options_byte(&self) -> u8 {
+        let sec = self.security.resolved();
+        if sec == VmessSecurity::Zero {
+            return 0;
+        }
         let mut opts = OPT_CHUNK_STREAM;
         if self.chunk_masking {
             opts |= OPT_CHUNK_MASKING;
         }
-        if self.global_padding && self.chunk_masking {
+        if self.global_padding
+            && self.chunk_masking
+            && !matches!(sec, VmessSecurity::None | VmessSecurity::Zero)
+        {
             opts |= OPT_GLOBAL_PADDING;
         }
         if self.authenticated_length
             && matches!(
-                self.security.resolved(),
+                sec,
                 VmessSecurity::Aes128Gcm | VmessSecurity::ChaCha20Poly1305
             )
         {
@@ -215,5 +222,40 @@ impl OutboundConnector for VmessOutbound {
                 self.handshake_datagram(transport, &target).await
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vmess_outbound_none_and_zero_security_omit_global_padding_for_v2ray_interop() {
+        let base = VmessOutboundConfig {
+            server_addr: TargetAddr::new("127.0.0.1", 10086),
+            uuid: [0x11u8; 16],
+            security: VmessSecurity::None,
+            chunk_masking: true,
+            global_padding: true,
+            authenticated_length: true,
+        };
+        let none_opts = base.options_byte();
+        assert_eq!(
+            none_opts & OPT_GLOBAL_PADDING,
+            0,
+            "VMess Security::None must never set OPT_GLOBAL_PADDING (rejected by V2Ray/Xray)"
+        );
+        assert_eq!(none_opts, OPT_CHUNK_STREAM | OPT_CHUNK_MASKING);
+
+        let mut zero_cfg = base.clone();
+        zero_cfg.security = VmessSecurity::Zero;
+        assert_eq!(zero_cfg.options_byte(), 0);
+
+        let mut gcm_cfg = base;
+        gcm_cfg.security = VmessSecurity::Aes128Gcm;
+        assert_eq!(
+            gcm_cfg.options_byte(),
+            OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH
+        );
     }
 }

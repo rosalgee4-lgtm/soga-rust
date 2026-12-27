@@ -123,6 +123,8 @@ pub struct PanelNodeConfig {
     pub ss_simple_obfs: SimpleObfsMode,
     pub single_port_mode: bool,
     pub flow: String,
+    #[serde(default)]
+    pub allow_any_vless_flow: bool,
     pub decryption: String,
     pub server_names: Vec<String>,
     pub private_key: String,
@@ -182,6 +184,7 @@ impl PanelNodeConfig {
             ss_simple_obfs: SimpleObfsMode::None,
             single_port_mode: false,
             flow: String::new(),
+            allow_any_vless_flow: false,
             decryption: String::new(),
             server_names: Vec::new(),
             private_key: String::new(),

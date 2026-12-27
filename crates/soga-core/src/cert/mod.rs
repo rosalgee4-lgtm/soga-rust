@@ -393,10 +393,44 @@ impl CertManager {
         non_blocking_if_missing_or_expired: bool,
     ) -> Result<Option<Arc<ResolvedTlsMaterial>>> {
         let conf = self.conf.load_full();
-        let Some(policy) = resolve_node_cert_policy(&conf, spec, panel_node)? else {
+        let Some(mut policy) = resolve_node_cert_policy(&conf, spec, panel_node)? else {
             self.remove_node(&spec);
             return Ok(None);
         };
+
+        // `P5`: If a panel explicitly pushed a manual `cert_file` / `key_file` path that does not
+        // exist on this node's disk, fall back to local `soga.conf` certificate policy when valid.
+        if let EffectiveCertMode::ManualFile {
+            ref cert_file,
+            ref key_file,
+        } = policy
+            && (panel_node.cert_file_override.is_some()
+                || panel_node.key_file_override.is_some()
+                || panel_node.cert_mode_override.is_some())
+            && (!cert_file.exists() || !key_file.exists())
+        {
+            let mut local_only = panel_node.clone();
+            local_only.cert_mode_override = None;
+            local_only.cert_file_override = None;
+            local_only.key_file_override = None;
+            if let Ok(Some(fallback_policy)) = resolve_node_cert_policy(&conf, spec, &local_only) {
+                let fallback_usable = match &fallback_policy {
+                    EffectiveCertMode::ManualFile {
+                        cert_file: lc,
+                        key_file: lk,
+                    } => lc.exists() && lk.exists(),
+                    _ => true,
+                };
+                if fallback_usable {
+                    warn!(
+                        "{spec} panel manual cert/key ('{}', '{}') not found on disk; falling back to local certificate policy",
+                        cert_file.display(),
+                        key_file.display()
+                    );
+                    policy = fallback_policy;
+                }
+            }
+        }
 
         let key = policy.cache_key();
         if let Some(prev_key) = self.node_bindings.insert(spec, key.clone())

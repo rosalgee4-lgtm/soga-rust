@@ -165,6 +165,8 @@ pub struct RawV2raysocksAuditRule {
 pub struct V2raysocksRoutingRule {
     #[serde(rename = "outboundTag", alias = "outbound_tag", deserialize_with = "de_str")]
     pub outbound_tag: String,
+    #[serde(deserialize_with = "de_str")]
+    pub network: String,
     #[serde(alias = "protocols", deserialize_with = "de_string_vec")]
     pub protocol: Vec<String>,
     #[serde(alias = "domains", deserialize_with = "de_string_vec")]
@@ -525,6 +527,9 @@ pub fn parse_full_pull(
     let mut node = apply_xray_inbound_to_node(server_type, proxy_inbound)?;
     let raw_users = extract_users_array(users_bytes)?;
     let users = convert_v2raysocks_users(server_type, &mut node.flow, raw_users);
+    if server_type == ServerType::Vless && node.flow.is_empty() {
+        node.allow_any_vless_flow = true;
+    }
 
     let mut audit_rules: Vec<PanelAuditRule> = raw_rules
         .into_iter()
@@ -544,6 +549,33 @@ pub fn parse_full_pull(
 
     for rule in routing_rules {
         if !rule.outbound_tag.trim().eq_ignore_ascii_case("block") {
+            continue;
+        }
+        // Skip transport-scoped rules (e.g. `network: "udp"` + `port: "443"` blocking QUIC only)
+        // because `node.block_rules` applies unconditionally across both TCP and UDP (`Q5`).
+        let net_trimmed = rule.network.trim();
+        if !net_trimmed.is_empty() {
+            let has_tcp = net_trimmed
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("tcp"));
+            let has_udp = net_trimmed
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("udp"));
+            if !(has_tcp && has_udp) {
+                continue;
+            }
+        }
+        let has_proto = rule.protocol.iter().any(|s| !s.trim().is_empty());
+        let has_dom = rule.domain.iter().any(|s| !s.trim().is_empty());
+        let has_ip = rule.ip.iter().any(|s| !s.trim().is_empty());
+        let has_port = rule.port.split(',').any(|s| !s.trim().is_empty());
+        let cond_dims = usize::from(has_proto)
+            + usize::from(has_dom)
+            + usize::from(has_ip)
+            + usize::from(has_port);
+        // Xray routing rules evaluate multiple fields with logical AND; never flatten a
+        // multi-condition AND rule into independent global OR blocks (`Q5`).
+        if cond_dims != 1 {
             continue;
         }
         for proto in &rule.protocol {
@@ -613,13 +645,14 @@ mod tests {
                 "streamSettings": { "network": "tcp", "security": "tls" }
             }],
             "routing": {
-                "rules": [{
-                    "outboundTag": "block",
-                    "protocol": ["bittorrent"],
-                    "domain": ["geosite:category-ads-all", "evil.example"],
-                    "ip": ["10.0.0.0/8", "geoip:private"],
-                    "port": "25,465"
-                }]
+                "rules": [
+                    { "outboundTag": "block", "protocol": ["bittorrent"] },
+                    { "outboundTag": "block", "domain": ["geosite:category-ads-all", "evil.example"] },
+                    { "outboundTag": "block", "ip": ["10.0.0.0/8", "geoip:private"] },
+                    { "outboundTag": "block", "port": "25,465" },
+                    { "outboundTag": "block", "network": "udp", "port": "443" },
+                    { "outboundTag": "block", "domain": ["only-on-8080.example"], "port": "8080" }
+                ]
             }
         }"#;
         let raw_users = br#"[{
@@ -640,5 +673,13 @@ mod tests {
         assert!(parsed.node.block_rules.contains(&"geoip:private".to_owned()));
         assert!(parsed.node.block_rules.contains(&"port:25".to_owned()));
         assert!(parsed.node.block_rules.contains(&"port:465".to_owned()));
+        assert!(
+            !parsed.node.block_rules.contains(&"port:443".to_owned()),
+            "UDP-only port 443 rule must not block TCP 443 (Q5)"
+        );
+        assert!(
+            !parsed.node.block_rules.contains(&"only-on-8080.example".to_owned()),
+            "multi-condition AND rule must not be flattened into unconditional domain block (Q5)"
+        );
     }
 }

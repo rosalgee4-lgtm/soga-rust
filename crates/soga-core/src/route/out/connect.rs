@@ -65,6 +65,7 @@ use soga_proxy::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+use tracing::warn;
 
 use super::config::{OutboundKind, RawOut};
 use crate::dns::DnsResolver;
@@ -1486,6 +1487,11 @@ impl CompiledOutbound {
 
         // 3. Hysteria2 QUIC-native outbound (: `allow_insecure = skip_cert_verify`)
         if kind == OutboundKind::Hysteria2 {
+            if raw.send_udp_proxy_protocol {
+                warn!(
+                    "out '{name}' (hysteria2): send_udp_proxy_protocol is not supported over encrypted QUIC tunnel; ignoring"
+                );
+            }
             let sni_host = if !raw.sni.trim().is_empty() {
                 raw.sni.trim().to_string()
             } else {
@@ -1532,6 +1538,11 @@ impl CompiledOutbound {
 
         // 4. Mieru TCP / UDP outbound ( UDP bind + `DnsResolver`)
         if kind == OutboundKind::Mieru {
+            if raw.send_udp_proxy_protocol {
+                warn!(
+                    "out '{name}' (mieru): send_udp_proxy_protocol is not supported over encrypted Mieru tunnel; ignoring"
+                );
+            }
             let dialer_for_probe = Some(Arc::clone(&base_dialer));
             let mieru_net = MieruTransport::from_name(&raw.network)?;
             let mieru_conn: Arc<dyn OutboundConnector> = if mieru_net == MieruTransport::Udp {
@@ -1670,6 +1681,16 @@ impl CompiledOutbound {
                 };
                 let cipher = SsrCipher::from_name(cipher_name)?;
                 let protocol = SsrProtocol::from_name(&raw.protocol)?;
+                let ssr_overhead = if !raw.obfs.trim().is_empty()
+                    && matches!(
+                        SsrObfsKind::parse_name(&raw.obfs),
+                        Ok((SsrObfsKind::Tls12TicketAuth, _))
+                    )
+                {
+                    9
+                } else {
+                    4
+                };
                 let cfg = if raw.protocol_param.trim().is_empty() {
                     SsrOutboundConfig::new_without_protocol_param(
                         server_addr.clone(),
@@ -1677,9 +1698,8 @@ impl CompiledOutbound {
                         raw.password.clone(),
                         protocol,
                     )
-                } else {
-                    let (uid, user_pw) = parse_ssr_protocol_param(&raw.protocol_param)
-                        .ok_or_else(|| anyhow!("ssr protocol_param is not id:password"))?;
+                    .with_client_overhead(ssr_overhead)
+                } else if let Some((uid, user_pw)) = parse_ssr_protocol_param(&raw.protocol_param) {
                     SsrOutboundConfig::new(
                         server_addr.clone(),
                         cipher,
@@ -1688,6 +1708,19 @@ impl CompiledOutbound {
                         uid,
                         user_pw.to_string(),
                     )
+                    .with_client_overhead(ssr_overhead)
+                } else {
+                    warn!(
+                        "out '{name}': ssr protocol_param '{}' is not id:password, falling back to node password",
+                        raw.protocol_param.trim()
+                    );
+                    SsrOutboundConfig::new_without_protocol_param(
+                        server_addr.clone(),
+                        cipher,
+                        raw.password.clone(),
+                        protocol,
+                    )
+                    .with_client_overhead(ssr_overhead)
                 };
                 Arc::new(SsrOutbound::with_lower(cfg, lower))
             }
@@ -2729,5 +2762,54 @@ mod tests {
         assert_eq!(src2, orig2);
 
         srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn test_q4_malformed_ssr_protocol_param_fallback_and_q6_quic_tls13_aliases() {
+        let conf = load_with_env(&CliArgs::default(), Some("nodes=ss:1"), &[]).unwrap();
+        let raw_ssr = RawOut {
+            name: "ssr-bad-param".to_string(),
+            out_type: "ssr".to_string(),
+            server: "127.0.0.1".to_string(),
+            port: PortField::Single(8388),
+            cipher: "aes-128-cfb".to_string(),
+            password: "node-secret".to_string(),
+            protocol: "auth_chain_b".to_string(),
+            protocol_param: "malformed_without_colon".to_string(),
+            obfs: "tls1.2_ticket_auth".to_string(),
+            ..RawOut::default()
+        };
+        let built = CompiledOutbound::build(&raw_ssr, 0, &conf)
+            .expect("malformed SSR protocol_param must fall back without invalidating routes.toml (Q4)");
+        assert_eq!(built.name(), "ssr-bad-param");
+
+        // `Q6`: `tls_max_version = "tls1.3"` and `"TLS1.3"` must be accepted for Hysteria2 / QUIC!
+        for ok_ver in ["1.3", "tls1.3", "TLS1.3"] {
+            let c = load_with_env(
+                &CliArgs::default(),
+                Some(&format!("nodes=hysteria:1\ntls_max_version={ok_ver}")),
+                &[],
+            )
+            .unwrap();
+            let rcgen::CertifiedKey { cert, signing_key } =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+            let mat = Arc::new(
+                crate::cert::ResolvedTlsMaterial::from_pem_str(
+                    &cert.pem(),
+                    &signing_key.serialize_pem(),
+                )
+                .unwrap(),
+            );
+            let mut pnode = soga_panel::PanelNodeConfig::new(soga_config::ServerType::Hysteria, 443);
+            pnode.tls_mode = soga_proxy::TlsMode::Tls;
+            crate::inbound::prevalidate_node_inbound_config(
+                soga_config::NodeSpec::new(1, soga_config::ServerType::Hysteria),
+                &c,
+                &pnode,
+                &[],
+                Some(&mat),
+            )
+            .unwrap_or_else(|e| panic!("tls_max_version={ok_ver} must be accepted (Q6): {e}"));
+        }
     }
 }

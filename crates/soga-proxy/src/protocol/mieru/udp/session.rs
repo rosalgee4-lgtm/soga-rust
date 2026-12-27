@@ -141,12 +141,17 @@ fn seal_udp_segment(
     )
 }
 
+/// Maximum time to hold an out-of-order `CloseSessionRequest` waiting for missing prior segments (`1s`, `Q2`).
+const PENDING_CLOSE_WAIT_CAP: Duration = Duration::from_secs(1);
+/// Maximum time to defer sending a graceful local `CloseSessionRequest` while prior data segments are unACKed (`3s`).
+const GRACEFUL_CLOSE_INFLIGHT_CAP: Duration = Duration::from_secs(3);
+
 struct UdpLogicalSlot {
     handle: LogicalStreamHandle,
     tx_seq: Arc<AtomicU32>,
     next_expected_rx_seq: u32,
     reorder_buf: BTreeMap<u32, Bytes>,
-    pending_close_seq: Option<u32>,
+    pending_close: Option<(u32, Instant)>,
     open_waiter: Option<oneshot::Sender<Result<()>>>,
     local_write_closed: bool,
     close_queued: bool,
@@ -155,10 +160,10 @@ struct UdpLogicalSlot {
 
 impl UdpLogicalSlot {
     fn check_pending_close(&mut self) -> bool {
-        if let Some(close_seq) = self.pending_close_seq
+        if let Some((close_seq, _)) = self.pending_close
             && !wrapping_seq_lt(self.next_expected_rx_seq, close_seq)
         {
-            self.pending_close_seq = None;
+            self.pending_close = None;
             self.peer_closed = true;
             self.handle.mark_remote_closed();
             return true;
@@ -409,6 +414,8 @@ struct SubStreamQueue {
     rx: mpsc::Receiver<StreamWriteEvent>,
     shared: Arc<LogicalStreamShared>,
     pending_data: Option<Bytes>,
+    zero_win_probe_due: Option<Instant>,
+    deferred_close: Option<(bool, Instant)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,9 +584,9 @@ async fn run_udp_session_writer(
     rto_base: Duration,
 ) {
     let mut sub_queues: HashMap<u32, SubStreamQueue> = HashMap::new();
+    let mut reopen_ack_repeats: HashMap<u32, (u8, Instant)> = HashMap::new();
     let mut new_sub_closed = false;
     let mut rr_cursor: usize = 0;
-    let mut last_probe_or_io = Instant::now();
     let mut last_keepalive = Instant::now();
     const ZERO_WINDOW_PROBE_INTERVAL: Duration = Duration::from_millis(200);
     const IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
@@ -596,12 +603,79 @@ async fn run_udp_session_writer(
                     rx: reg.rx,
                     shared: reg.shared,
                     pending_data: None,
+                    zero_win_probe_due: None,
+                    deferred_close: None,
                 },
             );
         }
 
-        // 0. Proactive window-reopen ACK emission when local `poll_read` drains a previously zeroed receive window!
-        let reopened_sids: Vec<u32> = std::mem::take(&mut *reopen_sids_w.lock());
+        // 0a. Expire any out-of-order `CloseSessionRequest` slots whose missing prior data never arrived within 1s (`Q2`).
+        let expired_pending_closes: Vec<(u32, u32)> = {
+            let now = Instant::now();
+            let mut guard = sessions_w.lock();
+            let expired_sids: Vec<u32> = guard
+                .iter()
+                .filter_map(|(&sid, slot)| {
+                    slot.pending_close
+                        .and_then(|(_, dl)| (now >= dl).then_some(sid))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(expired_sids.len());
+            for sid in expired_sids {
+                if let Some(slot) = guard.remove(&sid) {
+                    slot.handle.mark_closed();
+                    let resp_seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
+                    out.push((sid, resp_seq));
+                }
+            }
+            out
+        };
+        if !expired_pending_closes.is_empty() {
+            let cipher_cur = cipher_w.load_full();
+            for (sid, resp_seq) in expired_pending_closes {
+                sub_queues.remove(&sid);
+                send_win_w.lock().remove_session(sid);
+                let resp = SegmentMetadata::new_session_ctrl(
+                    ProtocolType::CloseSessionResponse,
+                    sid,
+                    resp_seq,
+                    now_unix_secs(),
+                );
+                let mut pkt_nonce =
+                    generate_tagged_nonce(Some(username.as_bytes()), pattern_w.as_deref());
+                if let Ok(dgram) =
+                    seal_udp_segment(&cipher_cur, &mut pkt_nonce, resp, &[], pattern_w.as_deref(), false)
+                {
+                    let _ = socket_w.send_to(&dgram, peer_addr).await;
+                }
+            }
+        }
+
+        // 0b. Proactive window-reopen ACK emission (+ 2 bounded follow-up repeats so lost reopen ACKs recover against any peer!).
+        let mut reopened_sids: Vec<u32> = std::mem::take(&mut *reopen_sids_w.lock());
+        for &sid in &reopened_sids {
+            reopen_ack_repeats.insert(sid, (2, Instant::now() + ZERO_WINDOW_PROBE_INTERVAL));
+        }
+        {
+            let now = Instant::now();
+            let mut finished_repeats = Vec::new();
+            for (&sid, (left, due)) in &mut reopen_ack_repeats {
+                if now >= *due {
+                    if !reopened_sids.contains(&sid) {
+                        reopened_sids.push(sid);
+                    }
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        finished_repeats.push(sid);
+                    } else {
+                        *due = now + ZERO_WINDOW_PROBE_INTERVAL * 2;
+                    }
+                }
+            }
+            for sid in finished_repeats {
+                reopen_ack_repeats.remove(&sid);
+            }
+        }
         if !reopened_sids.is_empty() {
             let cipher_cur = cipher_w.load_full();
             let ack_proto = if is_server {
@@ -795,33 +869,59 @@ async fn run_udp_session_writer(
                         // Local stream dropped while paused on `peer_window == 0`: drop unsent chunk
                         // so `CloseSessionRequest` can proceed without hanging.
                         q.pending_data = None;
+                        q.zero_win_probe_due = None;
                     }
 
-                    if q.pending_data.is_some() {
+                    if let Some((full_close, since)) = q.deferred_close {
+                        let aborted = q.shared.closed.load(Ordering::Acquire);
+                        let inflight_remaining = send_win_w.lock().has_inflight_for_session(sid);
+                        if !inflight_remaining || since.elapsed() >= GRACEFUL_CLOSE_INFLIGHT_CAP {
+                            q.deferred_close = None;
+                            ready_action = ReadyAction::SendClose {
+                                full_close: full_close || aborted,
+                            };
+                        }
+                    } else if q.pending_data.is_some() {
                         if send_win_w.lock().can_send_for_session(sid) {
+                            q.zero_win_probe_due = None;
                             ready_action = ReadyAction::SendData(q.pending_data.take().unwrap());
                         }
                     } else {
                         match q.rx.try_recv() {
                             Ok(StreamWriteEvent::Data { payload, .. }) => {
                                 if send_win_w.lock().can_send_for_session(sid) {
+                                    q.zero_win_probe_due = None;
                                     ready_action = ReadyAction::SendData(payload);
                                 } else {
                                     q.pending_data = Some(payload);
                                 }
                             }
                             Ok(StreamWriteEvent::HalfClose { .. }) => {
-                                ready_action = ReadyAction::SendClose { full_close: false };
+                                if send_win_w.lock().has_inflight_for_session(sid) {
+                                    q.deferred_close = Some((false, Instant::now()));
+                                } else {
+                                    ready_action = ReadyAction::SendClose { full_close: false };
+                                }
                             }
                             Ok(StreamWriteEvent::Close { .. }) => {
-                                ready_action = ReadyAction::SendClose { full_close: true };
+                                if send_win_w.lock().has_inflight_for_session(sid) {
+                                    q.deferred_close = Some((true, Instant::now()));
+                                } else {
+                                    ready_action = ReadyAction::SendClose { full_close: true };
+                                }
                             }
                             Err(mpsc::error::TryRecvError::Empty) => {}
                             Err(mpsc::error::TryRecvError::Disconnected) => {
                                 if q.shared.closed.load(Ordering::Acquire) {
-                                    ready_action = ReadyAction::SendClose { full_close: true };
+                                    if send_win_w.lock().has_inflight_for_session(sid) {
+                                        q.deferred_close = Some((true, Instant::now()));
+                                    } else {
+                                        ready_action = ReadyAction::SendClose { full_close: true };
+                                        remove_q = true;
+                                    }
+                                } else {
+                                    remove_q = true;
                                 }
-                                remove_q = true;
                             }
                         }
                     }
@@ -877,67 +977,50 @@ async fn run_udp_session_writer(
 
                 if remove_q {
                     sub_queues.remove(&sid);
+                    reopen_ack_repeats.remove(&sid);
                 }
             }
         }
 
-        if did_work {
-            last_probe_or_io = Instant::now();
-            last_keepalive = last_probe_or_io;
-            rr_cursor = rr_cursor.wrapping_add(1);
-            continue;
+        // 2b. Per-stream zero-window probe (`Q1` + `P3`): runs even while sibling streams are busy (`did_work == true`),
+        //     and ONLY arms `zero_win_probe_due` on streams that are window-blocked with ZERO inflight segments!
+        let now_check = Instant::now();
+        let mut due_zero_win_probes: Vec<u32> = Vec::new();
+        for (&sid, q) in &mut sub_queues {
+            let is_zero_win_no_inflight = if q.pending_data.is_some() {
+                let sw = send_win_w.lock();
+                !sw.can_send_for_session(sid) && !sw.has_inflight_for_session(sid)
+            } else {
+                false
+            };
+            if is_zero_win_no_inflight {
+                match q.zero_win_probe_due {
+                    None => {
+                        q.zero_win_probe_due = Some(now_check + ZERO_WINDOW_PROBE_INTERVAL);
+                    }
+                    Some(due) if now_check >= due => {
+                        q.zero_win_probe_due = Some(now_check + ZERO_WINDOW_PROBE_INTERVAL);
+                        due_zero_win_probes.push(sid);
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                q.zero_win_probe_due = None;
+            }
         }
 
-        // 2b. Zero-window probe (`P3`: recovers lost proactive window-reopen ACKs) and
-        //     idle keepalive (`Section 四.4`: keeps open streams alive past the 60s UDP idle timeout).
-        let now_check = Instant::now();
-        let blocked_zero_win_sids: Vec<u32> = if now_check.saturating_duration_since(last_probe_or_io)
-            >= ZERO_WINDOW_PROBE_INTERVAL
-        {
-            sub_queues
-                .iter()
-                .filter_map(|(&sid, q)| {
-                    if q.pending_data.is_some() {
-                        let sw = send_win_w.lock();
-                        (!sw.can_send_for_session(sid) && !sw.has_inflight_for_session(sid))
-                            .then_some(sid)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let keepalive_sid: Option<u32> = if blocked_zero_win_sids.is_empty()
-            && !is_server
-            && now_check.saturating_duration_since(last_keepalive) >= IDLE_KEEPALIVE_INTERVAL
-        {
-            sessions_w
-                .lock()
-                .iter()
-                .find_map(|(&sid, slot)| (!slot.peer_closed && !slot.close_queued).then_some(sid))
-        } else {
-            None
-        };
-
-        if !blocked_zero_win_sids.is_empty() || keepalive_sid.is_some() {
-            last_probe_or_io = now_check;
-            if keepalive_sid.is_some() {
-                last_keepalive = now_check;
-            }
+        if !due_zero_win_probes.is_empty() {
             let cipher_cur = cipher_w.load_full();
             let data_proto = if is_server {
                 ProtocolType::DataServerToClient
             } else {
                 ProtocolType::DataClientToServer
             };
-            for sid in blocked_zero_win_sids.into_iter().chain(keepalive_sid) {
-                let slot_ack = sessions_w
-                    .lock()
-                    .get(&sid)
-                    .map(|s| (s.next_expected_rx_seq, s.advertised_window()));
+            for sid in due_zero_win_probes {
+                let slot_ack = sessions_w.lock().get(&sid).and_then(|s| {
+                    (!s.peer_closed && s.open_waiter.is_none())
+                        .then(|| (s.next_expected_rx_seq, s.advertised_window()))
+                });
                 if let Some((unack_seq, win_sz)) = slot_ack {
                     let probe = SegmentMetadata::new_data(
                         data_proto,
@@ -963,6 +1046,52 @@ async fn run_udp_session_writer(
             }
         }
 
+        if did_work {
+            last_keepalive = Instant::now();
+            rr_cursor = rr_cursor.wrapping_add(1);
+            continue;
+        }
+
+        // 2c. Bidirectional idle `Ack` keepalive (`Q8` + `Section 四.4`):
+        //     - Skips half-open sessions (`slot.open_waiter.is_none()`, `Q8`);
+        //     - Emits standard `Ack` on both server and client so official Mieru clients and servers
+        //       keep idle streams alive past 60s without refreshing server's own dead-peer eviction clock.
+        if now_check.saturating_duration_since(last_keepalive) >= IDLE_KEEPALIVE_INTERVAL {
+            let ka_target = sessions_w.lock().iter().find_map(|(&sid, slot)| {
+                (!slot.peer_closed && !slot.close_queued && slot.open_waiter.is_none())
+                    .then(|| (sid, slot.next_expected_rx_seq, slot.advertised_window()))
+            });
+            last_keepalive = now_check;
+            if let Some((sid, unack_seq, win_sz)) = ka_target {
+                let cipher_cur = cipher_w.load_full();
+                let ack_proto = if is_server {
+                    ProtocolType::AckServerToClient
+                } else {
+                    ProtocolType::AckClientToServer
+                };
+                let ack = SegmentMetadata::new_data(
+                    ack_proto,
+                    sid,
+                    0,
+                    unack_seq,
+                    win_sz,
+                    now_unix_secs(),
+                );
+                let mut pkt_nonce =
+                    generate_tagged_nonce(Some(username.as_bytes()), pattern_w.as_deref());
+                if let Ok(dgram) = seal_udp_segment(
+                    &cipher_cur,
+                    &mut pkt_nonce,
+                    ack,
+                    &[],
+                    pattern_w.as_deref(),
+                    false,
+                ) {
+                    let _ = socket_w.send_to(&dgram, peer_addr).await;
+                }
+            }
+        }
+
         if new_sub_closed
             && sub_queues.is_empty()
             && send_win_w.lock().total_inflight == 0
@@ -980,25 +1109,47 @@ async fn run_udp_session_writer(
             continue;
         }
 
-        // Re-check if an ACK opened window concurrently right before `win_notified.enable()`
+        // Re-check if an ACK opened window or cleared inflight for a deferred close right before `win_notified.enable()`
         let any_unblocked = sub_queues.iter().any(|(&sid, q)| {
-            q.pending_data.is_some()
-                && (q.shared.closed.load(Ordering::Acquire)
-                    || send_win_w.lock().can_send_for_session(sid))
+            let aborted = q.shared.closed.load(Ordering::Acquire);
+            (q.pending_data.is_some()
+                && (aborted || send_win_w.lock().can_send_for_session(sid)))
+                || (q.deferred_close.is_some()
+                    && !send_win_w.lock().has_inflight_for_session(sid))
         });
         if any_unblocked {
             continue;
         }
 
-        let has_blocked_pending = sub_queues.values().any(|q| q.pending_data.is_some());
-        let has_open_client_sessions = !is_server && !sessions_w.lock().is_empty();
         let next_deadline = {
             let mut dl = send_win_w.lock().next_rto_instant();
-            if has_blocked_pending {
-                let probe_dl = last_probe_or_io + ZERO_WINDOW_PROBE_INTERVAL;
-                dl = Some(dl.map_or(probe_dl, |cur| cur.min(probe_dl)));
+            for q in sub_queues.values() {
+                if let Some(probe_dl) = q.zero_win_probe_due {
+                    dl = Some(dl.map_or(probe_dl, |cur| cur.min(probe_dl)));
+                }
+                if let Some((_, since)) = q.deferred_close {
+                    let close_dl = since + GRACEFUL_CLOSE_INFLIGHT_CAP;
+                    dl = Some(dl.map_or(close_dl, |cur| cur.min(close_dl)));
+                }
             }
-            if has_open_client_sessions {
+            for &(_, rep_dl) in reopen_ack_repeats.values() {
+                dl = Some(dl.map_or(rep_dl, |cur| cur.min(rep_dl)));
+            }
+            let (has_established_sessions, min_pending_close_dl) = {
+                let guard = sessions_w.lock();
+                let has_est = guard
+                    .values()
+                    .any(|s| !s.peer_closed && !s.close_queued && s.open_waiter.is_none());
+                let min_pc = guard
+                    .values()
+                    .filter_map(|s| s.pending_close.map(|(_, d)| d))
+                    .min();
+                (has_est, min_pc)
+            };
+            if let Some(pc_dl) = min_pending_close_dl {
+                dl = Some(dl.map_or(pc_dl, |cur| cur.min(pc_dl)));
+            }
+            if has_established_sessions {
                 let ka_dl = last_keepalive + IDLE_KEEPALIVE_INTERVAL;
                 dl = Some(dl.map_or(ka_dl, |cur| cur.min(ka_dl)));
             }
@@ -1042,7 +1193,7 @@ async fn run_udp_session_writer(
                 }
             }
             for (&sid, q) in &mut sub_queues {
-                if q.pending_data.is_none() {
+                if q.pending_data.is_none() && q.deferred_close.is_none() {
                     match q.rx.poll_recv(cx) {
                         Poll::Ready(Some(ev)) => return Poll::Ready(WaitWake::SubEvent(sid, ev)),
                         Poll::Ready(None) => return Poll::Ready(WaitWake::SubDisconnected(sid)),
@@ -1064,6 +1215,8 @@ async fn run_udp_session_writer(
                         rx: reg.rx,
                         shared: reg.shared,
                         pending_data: None,
+                        zero_win_probe_due: None,
+                        deferred_close: None,
                     },
                 );
             }
@@ -1100,7 +1253,11 @@ async fn run_udp_session_writer(
                     if let Some(ref ts) = active_w {
                         ts.store(now_unix_secs(), Ordering::Relaxed);
                     }
-                    if transmit_udp_close_event(
+                    if send_win_w.lock().has_inflight_for_session(sid) {
+                        if let Some(q) = sub_queues.get_mut(&sid) {
+                            q.deferred_close = Some((false, Instant::now()));
+                        }
+                    } else if transmit_udp_close_event(
                         peer_addr,
                         &username,
                         &cipher_w,
@@ -1115,47 +1272,62 @@ async fn run_udp_session_writer(
                     .await
                     {
                         sub_queues.remove(&sid);
+                        reopen_ack_repeats.remove(&sid);
                     }
                 }
                 StreamWriteEvent::Close { .. } => {
                     if let Some(ref ts) = active_w {
                         ts.store(now_unix_secs(), Ordering::Relaxed);
                     }
-                    let _ = transmit_udp_close_event(
-                        peer_addr,
-                        &username,
-                        &cipher_w,
-                        pattern_w.as_deref(),
-                        &socket_w,
-                        &sessions_w,
-                        &send_win_w,
-                        rto_base,
-                        sid,
-                        true,
-                    )
-                    .await;
-                    sub_queues.remove(&sid);
+                    if send_win_w.lock().has_inflight_for_session(sid) {
+                        if let Some(q) = sub_queues.get_mut(&sid) {
+                            q.deferred_close = Some((true, Instant::now()));
+                        }
+                    } else {
+                        let _ = transmit_udp_close_event(
+                            peer_addr,
+                            &username,
+                            &cipher_w,
+                            pattern_w.as_deref(),
+                            &socket_w,
+                            &sessions_w,
+                            &send_win_w,
+                            rto_base,
+                            sid,
+                            true,
+                        )
+                        .await;
+                        sub_queues.remove(&sid);
+                        reopen_ack_repeats.remove(&sid);
+                    }
                 }
             },
             WaitWake::SubDisconnected(sid) => {
                 let closed_by_drop = sub_queues
                     .get(&sid)
                     .is_some_and(|q| q.shared.closed.load(Ordering::Acquire));
-                sub_queues.remove(&sid);
-                if closed_by_drop {
-                    let _ = transmit_udp_close_event(
-                        peer_addr,
-                        &username,
-                        &cipher_w,
-                        pattern_w.as_deref(),
-                        &socket_w,
-                        &sessions_w,
-                        &send_win_w,
-                        rto_base,
-                        sid,
-                        true,
-                    )
-                    .await;
+                if closed_by_drop && send_win_w.lock().has_inflight_for_session(sid) {
+                    if let Some(q) = sub_queues.get_mut(&sid) {
+                        q.deferred_close = Some((true, Instant::now()));
+                    }
+                } else {
+                    sub_queues.remove(&sid);
+                    reopen_ack_repeats.remove(&sid);
+                    if closed_by_drop {
+                        let _ = transmit_udp_close_event(
+                            peer_addr,
+                            &username,
+                            &cipher_w,
+                            pattern_w.as_deref(),
+                            &socket_w,
+                            &sessions_w,
+                            &send_win_w,
+                            rto_base,
+                            sid,
+                            true,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1663,7 +1835,7 @@ impl MieruServerUdpSession {
                                 tx_seq,
                                 next_expected_rx_seq: seg.meta.seq.wrapping_add(1),
                                 reorder_buf: BTreeMap::new(),
-                                pending_close_seq: None,
+                                pending_close: None,
                                 open_waiter: None,
                                 local_write_closed: false,
                                 close_queued: false,
@@ -1698,6 +1870,61 @@ impl MieruServerUdpSession {
                     now_unix_secs(),
                 );
                 self.send_ctrl_datagram(resp_meta).await;
+
+                // Retransmit `OpenSessionResponse` up to 2 times if an official Mieru client sent an
+                // empty `OpenSessionRequest` and the initial UDP response datagram was lost in transit.
+                if is_new && seg.payload.is_empty() {
+                    let initial_rx_seq = seg.meta.seq.wrapping_add(1);
+                    let sessions_retry = Arc::clone(&self.sessions);
+                    let cipher_retry = Arc::clone(&self.cipher);
+                    let pattern_retry = self.pattern.clone();
+                    let socket_retry = Arc::clone(&self.socket);
+                    let peer_retry = self.peer_addr;
+                    let user_retry = self.username.clone();
+                    let cancel_retry = self.cancel.clone();
+                    tokio::spawn(async move {
+                        let mut wait_dur = MIERU_UDP_INITIAL_RTO;
+                        for _ in 0..2 {
+                            tokio::select! {
+                                _ = cancel_retry.cancelled() => return,
+                                _ = tokio::time::sleep(wait_dur) => {}
+                            }
+                            let still_waiting_first_data = sessions_retry
+                                .lock()
+                                .get(&sid)
+                                .is_some_and(|s| {
+                                    !s.peer_closed
+                                        && s.next_expected_rx_seq == initial_rx_seq
+                                        && s.reorder_buf.is_empty()
+                                });
+                            if !still_waiting_first_data {
+                                return;
+                            }
+                            let retry_meta = SegmentMetadata::new_session_ctrl(
+                                ProtocolType::OpenSessionResponse,
+                                sid,
+                                resp_seq,
+                                now_unix_secs(),
+                            );
+                            let mut pkt_nonce = generate_tagged_nonce(
+                                Some(user_retry.as_bytes()),
+                                pattern_retry.as_deref(),
+                            );
+                            let cipher_cur = cipher_retry.load_full();
+                            if let Ok(dgram) = seal_udp_segment(
+                                &cipher_cur,
+                                &mut pkt_nonce,
+                                retry_meta,
+                                &[],
+                                pattern_retry.as_deref(),
+                                false,
+                            ) {
+                                let _ = socket_retry.send_to(&dgram, peer_retry).await;
+                            }
+                            wait_dur = (wait_dur * 2).min(MIERU_UDP_MAX_RTO);
+                        }
+                    });
+                }
 
                 if is_new {
                     if !seg.payload.is_empty() {
@@ -1804,10 +2031,15 @@ impl MieruServerUdpSession {
                     if let Some(slot) = guard.get_mut(&sid) {
                         let _ = slot.flush_reordered();
                         if seg.meta.seq != 0 && wrapping_seq_lt(slot.next_expected_rx_seq, seg.meta.seq) {
-                            slot.pending_close_seq = Some(match slot.pending_close_seq {
-                                Some(prev) if wrapping_seq_lt(prev, seg.meta.seq) => prev,
-                                _ => seg.meta.seq,
+                            let dl = Instant::now() + PENDING_CLOSE_WAIT_CAP;
+                            slot.pending_close = Some(match slot.pending_close {
+                                Some((prev, prev_dl)) if wrapping_seq_lt(prev, seg.meta.seq) => {
+                                    (prev, prev_dl)
+                                }
+                                Some((_, prev_dl)) => (seg.meta.seq, prev_dl),
+                                None => (seg.meta.seq, dl),
                             });
+                            self.window_notify.notify_one();
                             CloseReqOutcome::DeferredAck(
                                 slot.next_expected_rx_seq,
                                 slot.advertised_window(),
@@ -2120,10 +2352,17 @@ impl MieruClientUdpUnderlay {
                                 if seg.meta.seq != 0
                                     && wrapping_seq_lt(slot.next_expected_rx_seq, seg.meta.seq)
                                 {
-                                    slot.pending_close_seq = Some(match slot.pending_close_seq {
-                                        Some(prev) if wrapping_seq_lt(prev, seg.meta.seq) => prev,
-                                        _ => seg.meta.seq,
+                                    let dl = Instant::now() + PENDING_CLOSE_WAIT_CAP;
+                                    slot.pending_close = Some(match slot.pending_close {
+                                        Some((prev, prev_dl))
+                                            if wrapping_seq_lt(prev, seg.meta.seq) =>
+                                        {
+                                            (prev, prev_dl)
+                                        }
+                                        Some((_, prev_dl)) => (seg.meta.seq, prev_dl),
+                                        None => (seg.meta.seq, dl),
                                     });
+                                    win_notify_r.notify_one();
                                     ClientCloseOutcome::DeferredAck(
                                         slot.next_expected_rx_seq,
                                         slot.advertised_window(),
@@ -2309,7 +2548,7 @@ impl MieruClientUdpUnderlay {
                 tx_seq,
                 next_expected_rx_seq: 0,
                 reorder_buf: BTreeMap::new(),
-                pending_close_seq: None,
+                pending_close: None,
                 open_waiter: Some(open_tx),
                 local_write_closed: false,
                 close_queued: false,
@@ -2733,5 +2972,207 @@ mod tests {
         drop(cli_underlay);
         srv_sess.shutdown_and_wait().await;
         srv_rx_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_mieru_udp_q1_high_rtt_no_cpu_spin_and_q2_missing_tail_1s_timeout() {
+        use crate::protocol::mieru::secret::{
+            derive_master_secret, derive_time_bucket_cipher, round_two_minute_slot,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let cli_addr = cli_sock.local_addr().unwrap();
+
+        let slot = round_two_minute_slot(now_unix_secs() as i64);
+        let master = derive_master_secret("q1_user", "q1_pw");
+        let cipher = Arc::new(derive_time_bucket_cipher(&master, slot).unwrap());
+
+        // Set `initial_rto = 1500ms` (>> 200ms zero-window probe interval) to simulate a >200ms RTT link!
+        let srv_sess = MieruServerUdpSession::with_initial_rto(
+            cli_addr,
+            srv_addr,
+            77,
+            "q1_user".to_string(),
+            Arc::clone(&cipher),
+            None,
+            Arc::clone(&srv_sock),
+            Duration::from_millis(1500),
+        );
+        let (outcomes_tx, mut outcomes_rx) = mpsc::channel(16);
+
+        // 1. Open session `sid = 1` via direct segment injection so we control client ACKs manually!
+        let open_seg = DecodedSegment {
+            meta: SegmentMetadata::new_session_ctrl(
+                ProtocolType::OpenSessionRequest,
+                1,
+                0,
+                now_unix_secs(),
+            ),
+            payload: Bytes::from_static(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x00, 0x50]),
+        };
+        srv_sess.handle_segment(open_seg, &outcomes_tx).await;
+        let InboundOutcome::Stream {
+            stream: mut srv_stream,
+            ..
+        } = outcomes_rx.recv().await.unwrap()
+        else {
+            panic!("expected server stream");
+        };
+
+        // Drain initial `OpenSessionResponse` + `SOCKS5 reply`
+        let mut pkt_buf = vec![0u8; 4096];
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(Duration::from_secs(1), cli_sock.recv_from(&mut pkt_buf))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // Write `80 * 1200B` (`> cwnd = 64`), filling `cwnd` with 63 more inflight segments AND leaving
+        // `pending_data.is_some()` in `sub_queues` while peer has NOT ACKed for > 350ms (`> 200ms`!).
+        let big_payload = vec![0x55u8; 80 * 1200];
+        let writer_task = tokio::spawn(async move {
+            let _ = srv_stream.write_all(&big_payload).await;
+            srv_stream
+        });
+
+        // Drain the initial cwnd burst (within 60ms)
+        let mut initial_pkts = 0usize;
+        while let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(60), cli_sock.recv_from(&mut pkt_buf)).await
+        {
+            initial_pkts += 1;
+        }
+        assert!(initial_pkts >= 60, "expected initial cwnd burst, got {initial_pkts}");
+
+        // Wait 320ms (`> 200ms` zero-window probe interval, `< 1500ms` RTO):
+        // Because `has_inflight_for_session(1) == true`, ZERO probes/retransmits may be emitted and writer MUST sleep cleanly (`Q1`)!
+        let mut extra_pkts_during_high_rtt = 0usize;
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(320) {
+            if let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_millis(40), cli_sock.recv_from(&mut pkt_buf))
+                    .await
+            {
+                extra_pkts_during_high_rtt += 1;
+            }
+        }
+        assert_eq!(
+            extra_pkts_during_high_rtt, 0,
+            "cwnd-full stream with inflight segments must never fire 200ms zero-window probes or spin (Q1)"
+        );
+
+        // 2. `Q2`: Inject out-of-order `CloseSessionRequest(seq=5)` WITHOUT ever sending `seq=1..4`!
+        //    Verify session automatically expires after `PENDING_CLOSE_WAIT_CAP` (~1s) instead of hanging!
+        let abandoned_close = DecodedSegment {
+            meta: SegmentMetadata::new_session_ctrl(
+                ProtocolType::CloseSessionRequest,
+                1,
+                5,
+                now_unix_secs(),
+            ),
+            payload: Bytes::new(),
+        };
+        srv_sess.handle_segment(abandoned_close, &outcomes_tx).await;
+        assert!(srv_sess.contains_session_id(1));
+
+        tokio::time::timeout(Duration::from_millis(1600), async {
+            while srv_sess.contains_session_id(1) {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("out-of-order CloseSessionRequest with permanently lost prior packet must expire within ~1s (Q2)");
+
+        writer_task.abort();
+
+        // 3. `Section 四.3`: Write + `shutdown()` + `drop(stream)` while inflight data is unACKed MUST
+        //    hold `CloseSessionRequest` until the peer ACKs the inflight `Data` segment!
+        let open_seg2 = DecodedSegment {
+            meta: SegmentMetadata::new_session_ctrl(
+                ProtocolType::OpenSessionRequest,
+                2,
+                0,
+                now_unix_secs(),
+            ),
+            payload: Bytes::from_static(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x00, 0x50]),
+        };
+        srv_sess.handle_segment(open_seg2, &outcomes_tx).await;
+        let InboundOutcome::Stream {
+            stream: mut srv_s2, ..
+        } = outcomes_rx.recv().await.unwrap()
+        else {
+            panic!("expected server stream 2");
+        };
+        // Drain initial `OpenSessionResponse` + `SOCKS5 reply(seq=1)`
+        while let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(40), cli_sock.recv_from(&mut pkt_buf)).await
+        {
+        }
+        srv_s2.write_all(b"final-tail-payload").await.unwrap();
+        srv_s2.shutdown().await.unwrap();
+        drop(srv_s2);
+
+        // Server MUST emit `DataServerToClient(seq=2)` WITHOUT emitting `CloseSessionRequest` yet!
+        let mut saw_data_seq2 = false;
+        let mut saw_premature_close = false;
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(120), cli_sock.recv_from(&mut pkt_buf)).await
+        {
+            if let Ok(seg) = crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n])
+                && seg.meta.session_id == 2
+            {
+                if seg.meta.protocol == ProtocolType::DataServerToClient && seg.meta.seq == 2 {
+                    saw_data_seq2 = true;
+                } else if seg.meta.protocol == ProtocolType::CloseSessionRequest {
+                    saw_premature_close = true;
+                }
+            }
+        }
+        assert!(saw_data_seq2, "expected DataServerToClient(seq=2)");
+        assert!(
+            !saw_premature_close,
+            "CloseSessionRequest must wait until inflight Data(seq=1..2) is ACKed"
+        );
+
+        // Now peer ACKs `unack_seq = 3`: server MUST immediately emit `CloseSessionRequest`!
+        srv_sess
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_data(
+                        ProtocolType::AckClientToServer,
+                        2,
+                        0,
+                        3,
+                        4096,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::new(),
+                },
+                &outcomes_tx,
+            )
+            .await;
+
+        let mut saw_close_after_ack = false;
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(120), cli_sock.recv_from(&mut pkt_buf)).await
+        {
+            if let Ok(seg) = crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n])
+                && seg.meta.session_id == 2
+                && seg.meta.protocol == ProtocolType::CloseSessionRequest
+            {
+                saw_close_after_ack = true;
+                break;
+            }
+        }
+        assert!(
+            saw_close_after_ack,
+            "CloseSessionRequest must be sent promptly once inflight data is ACKed"
+        );
+
+        srv_sess.shutdown_and_wait().await;
     }
 }
