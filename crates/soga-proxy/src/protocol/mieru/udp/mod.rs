@@ -841,7 +841,7 @@ mod tests {
             Arc::clone(&cipher),
             None,
             Arc::clone(&srv_sock),
-            Duration::from_millis(120),
+            Duration::from_millis(320),
         );
         assert_eq!(sess.cwnd(), MIERU_UDP_INIT_CWND);
         assert_eq!(sess.inflight_count(), 0);
@@ -902,14 +902,14 @@ mod tests {
             server_stream
         });
 
-        // Drain incoming packets for 45ms (well before 120ms RTO): server MUST stop at `cwnd = 65` segments!
-        let mut first_burst_seqs = Vec::new();
+        // Drain incoming packets for 50ms (well before 320ms RTO): server MUST stop at `cwnd = 65` unique segments!
+        let mut first_burst_seqs = std::collections::BTreeSet::new();
         while let Ok(Ok((n, _))) =
-            tokio::time::timeout(Duration::from_millis(45), cli_sock.recv_from(&mut pkt_buf)).await
+            tokio::time::timeout(Duration::from_millis(50), cli_sock.recv_from(&mut pkt_buf)).await
         {
             let seg = decode_udp_datagram(&cipher, &pkt_buf[..n]).unwrap();
             if seg.meta.protocol == ProtocolType::DataServerToClient {
-                first_burst_seqs.push(seg.meta.seq);
+                first_burst_seqs.insert(seg.meta.seq);
             }
         }
         assert_eq!(
@@ -917,10 +917,15 @@ mod tests {
             cwnd_after_handshake_ack,
             "server UDP sender must halt at send window ({cwnd_after_handshake_ack}) without blind flooding"
         );
+        assert_eq!(
+            *first_burst_seqs.iter().next_back().unwrap(),
+            1 + cwnd_after_handshake_ack as u32,
+            "server must never emit sequence numbers beyond cwnd window"
+        );
         assert_eq!(sess.inflight_count(), cwnd_after_handshake_ack);
 
-        // 3. Wait past 120ms RTO without ACKing -> verify `* 0.7` multiplicative congestion backoff!
-        tokio::time::sleep(Duration::from_millis(110)).await;
+        // 3. Wait past 320ms RTO without ACKing -> verify `* 0.7` multiplicative congestion backoff!
+        tokio::time::sleep(Duration::from_millis(340)).await;
         while let Ok(Ok(_)) =
             tokio::time::timeout(Duration::from_millis(20), cli_sock.recv_from(&mut pkt_buf)).await
         {
