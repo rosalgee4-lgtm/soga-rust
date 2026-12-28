@@ -66,7 +66,6 @@ impl VmessSecurity {
             3 => Ok(Self::Aes128Gcm),
             4 => Ok(Self::ChaCha20Poly1305),
             5 => Ok(Self::None),
-            6 => Ok(Self::Zero),
             other => bail!("unsupported vmess security code: {other}"),
         }
     }
@@ -92,7 +91,12 @@ impl VmessSecurity {
 
     #[inline]
     pub const fn as_byte(self) -> u8 {
-        self.resolved() as u8
+        match self.resolved() {
+            // In VMess wire headers, `"zero"` sends security code `5` (`None`) paired with `options = 0`
+            // (`OPT_CHUNK_STREAM` cleared); security byte `6` is not a valid VMess wire code.
+            Self::Zero => Self::None as u8,
+            other => other as u8,
+        }
     }
 }
 

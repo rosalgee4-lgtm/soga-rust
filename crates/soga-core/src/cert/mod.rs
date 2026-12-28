@@ -398,12 +398,16 @@ impl CertManager {
             return Ok(None);
         };
 
-        // `P5`: If a panel explicitly pushed a manual `cert_file` / `key_file` path that does not
-        // exist on this node's disk, fall back to local `soga.conf` certificate policy when valid.
-        if let EffectiveCertMode::ManualFile {
-            ref cert_file,
-            ref key_file,
-        } = policy
+        // `P5` + `R4`: If a panel explicitly pushed a manual `cert_file` / `key_file` path that does
+        // not exist on this node's disk, fall back to local `soga.conf` certificate policy ONLY during
+        // initial startup (`!non_blocking_if_missing_or_expired`). Once a node is already running with
+        // an active TLS listener (`non_blocking_if_missing_or_expired == true`), never replace a
+        // transiently missing/rotating file with a local `self`-signed fallback (`R4`).
+        if !non_blocking_if_missing_or_expired
+            && let EffectiveCertMode::ManualFile {
+                ref cert_file,
+                ref key_file,
+            } = policy
             && (panel_node.cert_file_override.is_some()
                 || panel_node.key_file_override.is_some()
                 || panel_node.cert_mode_override.is_some())
@@ -1336,6 +1340,51 @@ mod tests {
             .unwrap()
             .expect("fresh disk cert loaded");
         assert_eq!(loaded.fingerprint_sha256, fresh.fingerprint_sha256);
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_r4_running_node_missing_panel_manual_cert_does_not_fallback_to_self_signed() {
+        let dir = std::env::temp_dir().join(format!(
+            "soga_cert_r4_no_live_fallback_{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let conf = Arc::new(
+            load_with_env(
+                &CliArgs::default(),
+                Some(&format!(
+                    "node_id=9\nlog_file_dir={}\ncert_mode=self\ncert_domain=local-self.example.com",
+                    dir.display()
+                )),
+                &[],
+            )
+            .unwrap(),
+        );
+        let mgr = CertManager::new(conf);
+        let spec = NodeSpec::new(9, ServerType::Vless);
+        let mut pnode = PanelNodeConfig::new(ServerType::Vless, 443);
+        pnode.tls_mode = TlsMode::Tls;
+        pnode.host = "panel-rot.example.com".to_owned();
+        pnode.cert_mode_override = Some("file".to_owned());
+        pnode.cert_file_override = Some(dir.join("rotating-missing.crt").to_string_lossy().into_owned());
+        pnode.key_file_override = Some(dir.join("rotating-missing.key").to_string_lossy().into_owned());
+
+        // 1. Initial startup (`non_blocking_if_missing_or_expired == false`): allowed to fall back to local policy (`P5`).
+        let startup_mat = mgr
+            .resolve_for_node_with_mode(spec, &pnode, false)
+            .await
+            .expect("initial startup should fall back to local policy when panel cert file does not exist")
+            .expect("expected local fallback TLS material");
+        assert!(!startup_mat.certs.is_empty());
+
+        // 2. Running node hot reload (`non_blocking_if_missing_or_expired == true`): MUST NOT fall back to self-signed (`R4`)!
+        let live_res = mgr.resolve_for_node_with_mode(spec, &pnode, true).await;
+        assert!(
+            live_res.is_err(),
+            "already-running node must return Err (so NodeManager retains live TLS cert) instead of swapping to self-signed"
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

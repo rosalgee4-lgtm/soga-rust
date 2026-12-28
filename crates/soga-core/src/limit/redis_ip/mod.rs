@@ -278,6 +278,12 @@ impl Drop for RedisIpDatagram {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SsrIpCidBinding {
+    cid: String,
+    updated_at: Instant,
+}
+
 /// Cross-node Redis 8.0+ (`HSETEX`) global online IP / device limiter (`soga_conn_{uid}`).
 ///
 /// never issues `HDEL` on `soga_conn_*` (only `HKEYS` + single-field `HSETEX` on admission,
@@ -289,7 +295,7 @@ pub struct RedisIpLimiter {
     v4_prefix: AtomicU8,
     v6_prefix: AtomicU8,
     active_subnets: DashMap<(u32, String), ActiveSubnetEntry>,
-    ip_ssr_cids: DashMap<(u32, String), String>,
+    ip_ssr_cids: DashMap<(u32, String), SsrIpCidBinding>,
     pending_ephemeral_seeds: DashMap<(u32, String), Instant>,
     short_cache: DashMap<u32, ShortCacheEntry>,
     hkeys_flight: SingleFlight<u32, Vec<String>>,
@@ -378,6 +384,42 @@ impl RedisIpLimiter {
             .insert((user_id, member), expires_at);
     }
 
+    fn bind_ip_ssr_cid(&self, user_id: u32, masked_ip: &str, cid_s: &str) {
+        let now = Instant::now();
+        // Ensure a single `cid` never stays bound to multiple IPs if the client roamed networks (`R2`).
+        self.ip_ssr_cids
+            .retain(|(uid, ip), b| !(*uid == user_id && b.cid == cid_s && ip != masked_ip));
+        // Always overwrite `(user_id, masked_ip)` with the latest authenticated `cid` so client restarts
+        // immediately update the pairing (`R2`).
+        self.ip_ssr_cids.insert(
+            (user_id, masked_ip.to_owned()),
+            SsrIpCidBinding {
+                cid: cid_s.to_owned(),
+                updated_at: now,
+            },
+        );
+    }
+
+    fn prune_expired_ssr_cids(&self, now: Instant) {
+        let ttl = Duration::from_secs(self.expiry_secs.load(Ordering::Relaxed));
+        self.ip_ssr_cids.retain(|(uid, ip), b| {
+            let ip_active = self
+                .active_subnets
+                .get(&(*uid, ip.clone()))
+                .is_some_and(|s| s.refcount > 0);
+            let cid_active = self
+                .active_subnets
+                .get(&(*uid, b.cid.clone()))
+                .is_some_and(|s| s.refcount > 0);
+            if ip_active || cid_active {
+                b.updated_at = now;
+                true
+            } else {
+                now.saturating_duration_since(b.updated_at) < ttl
+            }
+        });
+    }
+
     pub(crate) fn decrement_subnet(&self, user_id: u32, subnet: String) {
         let key = (user_id, subnet);
         let mut became_zero = false;
@@ -390,6 +432,7 @@ impl RedisIpLimiter {
         if became_zero {
             // relies strictly on HSETEX field TTL expiry; never sends HDEL on soga_conn_*.
             self.active_subnets.remove_if(&key, |_, v| v.refcount == 0);
+            self.prune_expired_ssr_cids(Instant::now());
         }
     }
 
@@ -422,14 +465,12 @@ impl RedisIpLimiter {
         let member = match ssr_cid {
             Some(cid) => {
                 let cid_s = cid.to_string();
-                self.ip_ssr_cids
-                    .entry((user_id, masked_ip.clone()))
-                    .or_insert_with(|| cid_s.clone());
+                self.bind_ip_ssr_cid(user_id, &masked_ip, &cid_s);
                 cid_s
             }
             None => masked_ip.clone(),
         };
-        let paired_ip_for_cid = ssr_cid.map(|_| masked_ip);
+        let _ = &masked_ip;
         let map_key = (user_id, member.clone());
 
         if self.is_paused() {
@@ -515,7 +556,6 @@ impl RedisIpLimiter {
                 .verify_and_register_background(
                     user_id,
                     sub_check,
-                    paired_ip_for_cid,
                     device_limit,
                     CutoffTrigger::Stream(Some(cutoff_tx)),
                 )
@@ -560,14 +600,12 @@ impl RedisIpLimiter {
         let member = match ssr_cid {
             Some(cid) => {
                 let cid_s = cid.to_string();
-                self.ip_ssr_cids
-                    .entry((user_id, masked_ip.clone()))
-                    .or_insert_with(|| cid_s.clone());
+                self.bind_ip_ssr_cid(user_id, &masked_ip, &cid_s);
                 cid_s
             }
             None => masked_ip.clone(),
         };
-        let paired_ip_for_cid = ssr_cid.map(|_| masked_ip);
+        let _ = &masked_ip;
         let map_key = (user_id, member.clone());
 
         if self.is_paused() {
@@ -654,7 +692,6 @@ impl RedisIpLimiter {
                 .verify_and_register_background(
                     user_id,
                     sub_check,
-                    paired_ip_for_cid,
                     device_limit,
                     CutoffTrigger::Datagram(Some(cutoff_bg)),
                 )
@@ -732,7 +769,6 @@ impl RedisIpLimiter {
         self: Arc<Self>,
         user_id: u32,
         subnet: String,
-        paired_ip_for_cid: Option<String>,
         device_limit: u32,
         cutoff_tx: CutoffTrigger,
     ) {
@@ -794,29 +830,29 @@ impl RedisIpLimiter {
         }
 
         // Deduplicate SSR single-port `(masked_ip)` (from native UDP) and `(ssr_cid)` (from TCP)
-        // belonging to the same device so one SSR device never occupies 2 global Redis slots (`#13`).
-        let mut covered_ip_slots = 0usize;
+        // belonging to the same device so one SSR device never occupies 2 global Redis slots (`#13`),
+        // while pruning expired bindings and capping each distinct `cid` to covering at most 1 IP (`R2`).
+        self.prune_expired_ssr_cids(now);
+        let mut covered_cids: HashSet<String> = HashSet::new();
         for field in &distinct {
             if (field.contains('.') || field.contains(':'))
-                && let Some(bound_cid) = self.ip_ssr_cids.get(&(user_id, field.clone()))
-                && (distinct.contains(bound_cid.value()) || *bound_cid.value() == subnet)
+                && let Some(bound) = self.ip_ssr_cids.get(&(user_id, field.clone()))
+                && (distinct.contains(&bound.cid) || bound.cid == subnet)
             {
-                covered_ip_slots += 1;
+                covered_cids.insert(bound.cid.clone());
             }
         }
-        let shares_unpaired_ip = paired_ip_for_cid.as_ref().is_some_and(|ip_sub| {
-            distinct.contains(ip_sub)
-                && self
-                    .ip_ssr_cids
-                    .get(&(user_id, ip_sub.clone()))
-                    .is_some_and(|c| *c.value() == subnet && !distinct.contains(&subnet))
-        });
+        if (subnet.contains('.') || subnet.contains(':'))
+            && !distinct.contains(&subnet)
+            && let Some(bound) = self.ip_ssr_cids.get(&(user_id, subnet.clone()))
+            && distinct.contains(&bound.cid)
+        {
+            covered_cids.insert(bound.cid.clone());
+        }
+        let covered_ip_slots = covered_cids.len();
         let effective_distinct = distinct.len().saturating_sub(covered_ip_slots);
 
-        if !distinct.contains(&subnet)
-            && !shares_unpaired_ip
-            && effective_distinct >= device_limit as usize
-        {
+        if !distinct.contains(&subnet) && effective_distinct >= device_limit as usize {
             // suffix at (xref)
             debug!("user {user_id} redis ip full");
             // Exceeded global device limit -> drop verified flag and fire immediate stream/datagram cutoff!
@@ -868,6 +904,7 @@ impl RedisIpLimiter {
 
         let now = Instant::now();
         self.pending_ephemeral_seeds.retain(|_, &mut exp| now < exp);
+        self.prune_expired_ssr_cids(now);
 
         let mut active_by_user: HashMap<u32, HashSet<String>> = HashMap::new();
         let mut synced_active_keys: Vec<(u32, String)> = Vec::new();
@@ -1367,6 +1404,143 @@ mod tests {
 
         drop(alive_stream);
         assert!(lim.active_subnets.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_r2_ssr_cid_overwrites_on_client_restart_and_prevents_3_devices_on_limit_2() {
+        use parking_lot::Mutex as SyncMutex;
+        use tokio::io::BufReader;
+        use tokio::io::AsyncBufReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redis_hash: Arc<SyncMutex<HashSet<String>>> = Arc::new(SyncMutex::new(HashSet::new()));
+        let hash_srv = Arc::clone(&redis_hash);
+
+        let server = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let hash_conn = Arc::clone(&hash_srv);
+                tokio::spawn(async move {
+                    let (rh, mut wh) = sock.into_split();
+                    let mut reader = BufReader::new(rh);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Some(argc_str) = line.trim().strip_prefix('*') else {
+                            line.clear();
+                            continue;
+                        };
+                        let argc: usize = argc_str.parse().unwrap();
+                        let mut cmd = Vec::with_capacity(argc);
+                        for _ in 0..argc {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let blen: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
+                            let mut raw = vec![0u8; blen + 2];
+                            if reader.read_exact(&mut raw).await.is_err() {
+                                return;
+                            }
+                            cmd.push(String::from_utf8_lossy(&raw[..blen]).into_owned());
+                        }
+                        line.clear();
+                        match cmd[0].to_ascii_uppercase().as_str() {
+                            "CLIENT" | "SELECT" => {
+                                let _ = wh.write_all(b"+OK\r\n").await;
+                            }
+                            "PING" => {
+                                let _ = wh.write_all(b"+PONG\r\n").await;
+                            }
+                            "HKEYS" => {
+                                let keys: Vec<String> = hash_conn.lock().iter().cloned().collect();
+                                let mut resp = format!("*{}\r\n", keys.len()).into_bytes();
+                                for k in keys {
+                                    resp.extend_from_slice(
+                                        format!("${}\r\n{}\r\n", k.len(), k).as_bytes(),
+                                    );
+                                }
+                                let _ = wh.write_all(&resp).await;
+                            }
+                            "HSETEX" => {
+                                // HSETEX key EX ttl FIELDS n f1 v1 ...
+                                let mut idx = 6;
+                                while idx + 1 < cmd.len() {
+                                    hash_conn.lock().insert(cmd[idx].clone());
+                                    idx += 2;
+                                }
+                                let _ = wh.write_all(b":1\r\n").await;
+                            }
+                            _ => {
+                                let _ = wh.write_all(b"+OK\r\n").await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let conf = RedisIpLimitConf {
+            enable: true,
+            addr: addr.to_string(),
+            password: String::new(),
+            db: 0,
+            tls: false,
+            expiry: 2,
+        };
+        let lim = RedisIpLimiter::new(&conf, 24, 64).unwrap();
+
+        // 1. Device 1 (`198.51.100.10`) connects SSR TCP (`cid = 1001`) + native UDP (`None`) under `device_limit = 1`,
+        //    then restarts SSR client (`cid = 1002`) while `"198.51.100.0"` is still in Redis!
+        let ip1: IpAddr = "198.51.100.10".parse().unwrap();
+        let (c1, _s1) = tokio::io::duplex(512);
+        let tcp_old = lim.wrap_stream_with_cid(Box::new(c1), 88, ip1, 1, Some(1001));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(tcp_old);
+        // Simulate old TCP cid aged out of Redis while UDP `"198.51.100.0"` remains active in Redis
+        {
+            let mut h = redis_hash.lock();
+            h.clear();
+            h.insert("198.51.100.0".to_owned());
+        }
+        lim.short_cache.clear();
+
+        let (c2, mut s2) = tokio::io::duplex(512);
+        let mut tcp_restarted = lim.wrap_stream_with_cid(Box::new(c2), 88, ip1, 1, Some(1002));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // `ip_ssr_cids` MUST have overwritten `1001` -> `1002`, so `tcp_restarted` is NOT cut off (`R2`)!
+        s2.write_all(b"still-alive").await.unwrap();
+        let mut buf = [0u8; 11];
+        tcp_restarted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"still-alive");
+
+        // 2. Suppose `cid = 1002` roams to `203.0.113.20` under `device_limit = 2`, while a 2nd device stays on
+        //    `198.51.100.10` (UDP) and a 3rd device tries from `192.0.2.30`: 3rd device MUST be rejected (`R2`)!
+        let ip2: IpAddr = "203.0.113.20".parse().unwrap();
+        let ip3: IpAddr = "192.0.2.30".parse().unwrap();
+        let (c_roam, _s_roam) = tokio::io::duplex(512);
+        let _roamed = lim.wrap_stream_with_cid(Box::new(c_roam), 88, ip2, 2, Some(1002));
+        {
+            let mut h = redis_hash.lock();
+            h.clear();
+            h.insert("198.51.100.0".to_owned()); // Device A (UDP on IP1)
+            h.insert("203.0.113.0".to_owned());  // Device B (UDP on IP2, paired with cid 1002)
+            h.insert("1002".to_owned());         // Device B (TCP cid 1002 on IP2)
+        }
+        lim.short_cache.clear();
+
+        let (c_third, mut s_third) = tokio::io::duplex(512);
+        let mut third_dev = lim.wrap_stream(Box::new(c_third), 88, ip3, 2);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        s_third.write_all(b"x").await.unwrap();
+        let mut b1 = [0u8; 4];
+        assert!(
+            third_dev.read(&mut b1).await.is_err(),
+            "3rd device must be cut off under device_limit=2 even after cid roamed IPs (R2)"
+        );
+
         server.abort();
     }
 }

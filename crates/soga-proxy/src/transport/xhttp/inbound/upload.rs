@@ -195,11 +195,22 @@ impl PacketReorderQueue {
     }
 
     /// Closes an idle uplink queue after downlink EOF grace expiry: delivers clean `EOF` if all
-    /// received packets were contiguous (`packets` empty), or `abort`s if an out-of-order sequence
-    /// gap would otherwise leave readers waiting forever for a missing packet.
+    /// remaining buffered packets form a contiguous sequence starting at `next_seq` (and reaching
+    /// `eof_seq` if declared), or `abort`s only when an actual missing-packet gap exists (`R3`).
     pub fn finish_or_abort_on_gap(&self) {
         let mut guard = self.state.lock();
-        if guard.packets.is_empty() {
+        let contiguous_from_next = match guard.packets.last_key_value() {
+            None => true,
+            Some((&last_k, _)) => {
+                let first_k = *guard.packets.first_key_value().unwrap().0;
+                first_k == guard.next_seq
+                    && last_k.saturating_sub(guard.next_seq) + 1 == guard.packets.len() as u64
+            }
+        };
+        let reaches_eof_seq = guard
+            .eof_seq
+            .is_none_or(|eof_s| guard.next_seq + (guard.packets.len() as u64) == eof_s);
+        if contiguous_from_next && reaches_eof_seq {
             guard.eof = true;
         } else {
             guard.aborted = true;
@@ -556,5 +567,51 @@ mod tests {
             .expect_err("expected ConnectionReset when downlink disconnects");
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         assert!(queue.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn test_r3_finish_or_abort_on_gap_preserves_contiguous_buffered_packets_and_aborts_real_gaps() {
+        // 1. Contiguous unread packets `seq = 1, 2` remaining after slow reader consumed `seq = 0`:
+        //    `finish_or_abort_on_gap()` MUST deliver clean EOF after `1, 2` are drained (`R3`)!
+        let q_ok = PacketReorderQueue::new(8);
+        q_ok.mark_attached();
+        q_ok.push_packet(0, Bytes::from_static(b"chunk0|")).await.unwrap();
+        q_ok.push_packet(1, Bytes::from_static(b"chunk1|")).await.unwrap();
+        q_ok.push_packet(2, Bytes::from_static(b"chunk2")).await.unwrap();
+
+        let (dup_a, _dup_b) = tokio::io::duplex(64);
+        let mut s_ok = XhttpUploadStream::new(Arc::clone(&q_ok), dup_a);
+        let mut first = [0u8; 7];
+        s_ok.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"chunk0|");
+
+        // Downlink finishes while `seq = 1, 2` are still sitting unread in `q_ok.packets`!
+        q_ok.finish_or_abort_on_gap();
+        assert!(
+            !q_ok.is_aborted(),
+            "contiguous unread packets must NOT be mistaken for a sequence gap (R3)"
+        );
+
+        let mut rest = Vec::new();
+        s_ok.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"chunk1|chunk2");
+
+        // 2. Real missing packet gap (`seq = 1` missing, `seq = 2` buffered): MUST abort!
+        let q_gap = PacketReorderQueue::new(8);
+        q_gap.mark_attached();
+        q_gap.push_packet(0, Bytes::from_static(b"head")).await.unwrap();
+        q_gap.push_packet(2, Bytes::from_static(b"after-gap")).await.unwrap();
+
+        let (dup_c, _dup_d) = tokio::io::duplex(64);
+        let mut s_gap = XhttpUploadStream::new(Arc::clone(&q_gap), dup_c);
+        let mut head = [0u8; 4];
+        s_gap.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"head");
+
+        q_gap.finish_or_abort_on_gap();
+        assert!(q_gap.is_aborted(), "missing next_seq=1 must abort queue");
+        let mut tail = Vec::new();
+        let err = s_gap.read_to_end(&mut tail).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
     }
 }

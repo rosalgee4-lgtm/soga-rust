@@ -50,6 +50,7 @@ pub const MIERU_UDP_INITIAL_RTO: Duration = Duration::from_millis(400);
 pub const MIERU_UDP_DEFAULT_MAX_FRAGMENT: usize = 1200;
 
 const MIERU_UDP_MAX_RTO: Duration = Duration::from_millis(2000);
+const MIERU_UDP_OPEN_MAX_RETRIES: u8 = 4;
 const MIERU_UDP_MAX_RETRIES: u8 = 8;
 /// Safe wire UDP payload ceiling (`1500 MTU - 40B IPv6 - 8B UDP = 1452B`) preventing IP fragmentation.
 const MIERU_UDP_WIRE_PAYLOAD_CAP: usize = 1452;
@@ -188,11 +189,21 @@ impl UdpLogicalSlot {
                 return false;
             }
             self.next_expected_rx_seq = self.next_expected_rx_seq.wrapping_add(1);
+            if let Some((_, ref mut dl)) = self.pending_close {
+                *dl = Instant::now() + PENDING_CLOSE_WAIT_CAP;
+            }
             self.flush_reordered()
         } else if seq.wrapping_sub(self.next_expected_rx_seq) < (1u32 << 30)
             && self.reorder_buf.len() < MAX_REORDER_BUFFER
         {
-            self.reorder_buf.entry(seq).or_insert(payload);
+            if let std::collections::btree_map::Entry::Vacant(v) = self.reorder_buf.entry(seq) {
+                v.insert(payload);
+                if let Some((close_seq, ref mut dl)) = self.pending_close
+                    && wrapping_seq_lt(seq, close_seq)
+                {
+                    *dl = Instant::now() + PENDING_CLOSE_WAIT_CAP;
+                }
+            }
             false
         } else {
             false
@@ -214,11 +225,27 @@ impl UdpLogicalSlot {
 
 #[derive(Clone, Debug)]
 enum InflightKind {
+    OpenSessionResponse,
     Data {
         payload: Bytes,
         low_entropy: bool,
     },
     CloseSessionRequest,
+}
+
+impl InflightKind {
+    #[inline]
+    const fn is_data(&self) -> bool {
+        matches!(self, Self::Data { .. })
+    }
+
+    #[inline]
+    const fn max_retries(&self) -> u8 {
+        match self {
+            Self::OpenSessionResponse => MIERU_UDP_OPEN_MAX_RETRIES,
+            Self::Data { .. } | Self::CloseSessionRequest => MIERU_UDP_MAX_RETRIES,
+        }
+    }
 }
 
 struct InflightSegment {
@@ -233,7 +260,9 @@ struct InflightSegment {
 struct UdpSendWindow {
     cwnd: usize,
     peer_windows: HashMap<u32, usize>,
+    last_ack_progress: HashMap<u32, Instant>,
     total_inflight: usize,
+    data_inflight: usize,
     by_session: HashMap<u32, BTreeMap<u32, InflightSegment>>,
 }
 
@@ -242,7 +271,9 @@ impl UdpSendWindow {
         Self {
             cwnd: MIERU_UDP_INIT_CWND,
             peer_windows: HashMap::new(),
+            last_ack_progress: HashMap::new(),
             total_inflight: 0,
+            data_inflight: 0,
             by_session: HashMap::new(),
         }
     }
@@ -256,7 +287,7 @@ impl UdpSendWindow {
 
     #[inline]
     fn can_send_global(&self) -> bool {
-        self.total_inflight < self.global_window_limit()
+        self.data_inflight < self.global_window_limit()
     }
 
     #[inline]
@@ -265,6 +296,11 @@ impl UdpSendWindow {
             .get(&sid)
             .copied()
             .unwrap_or(MIERU_UDP_MAX_CWND)
+    }
+
+    #[inline]
+    fn last_progress_for(&self, sid: u32) -> Option<Instant> {
+        self.last_ack_progress.get(&sid).copied()
     }
 
     #[inline]
@@ -282,31 +318,52 @@ impl UdpSendWindow {
     }
 
     #[inline]
+    fn session_data_inflight(&self, sid: u32) -> usize {
+        self.by_session
+            .get(&sid)
+            .map_or(0, |m| m.values().filter(|s| s.kind.is_data()).count())
+    }
+
+    #[inline]
     fn has_inflight_for_session(&self, sid: u32) -> bool {
         self.session_inflight(sid) > 0
     }
 
     #[inline]
     fn can_send_for_session(&self, sid: u32) -> bool {
-        self.can_send_global() && self.session_inflight(sid) < self.peer_window_for(sid)
+        self.can_send_global() && self.session_data_inflight(sid) < self.peer_window_for(sid)
     }
 
     fn record_sent(&mut self, seg: InflightSegment) {
+        let is_data = seg.kind.is_data();
         let prev = self
             .by_session
             .entry(seg.session_id)
             .or_default()
             .insert(seg.seq, seg);
-        if prev.is_none() {
-            self.total_inflight += 1;
+        match prev {
+            None => {
+                self.total_inflight += 1;
+                if is_data {
+                    self.data_inflight += 1;
+                }
+            }
+            Some(old) => match (old.kind.is_data(), is_data) {
+                (false, true) => self.data_inflight += 1,
+                (true, false) => self.data_inflight = self.data_inflight.saturating_sub(1),
+                _ => {}
+            },
         }
     }
 
     fn remove_session(&mut self, sid: u32) -> bool {
         self.peer_windows.remove(&sid);
+        self.last_ack_progress.remove(&sid);
         if let Some(map) = self.by_session.remove(&sid) {
             let n = map.len();
+            let n_data = map.values().filter(|s| s.kind.is_data()).count();
             self.total_inflight = self.total_inflight.saturating_sub(n);
+            self.data_inflight = self.data_inflight.saturating_sub(n_data);
             return n > 0;
         }
         false
@@ -315,7 +372,9 @@ impl UdpSendWindow {
     fn clear_all(&mut self) {
         self.by_session.clear();
         self.peer_windows.clear();
+        self.last_ack_progress.clear();
         self.total_inflight = 0;
+        self.data_inflight = 0;
     }
 
     /// Updates per-session `peer_window` and acknowledges segments with `seq < unack_seq`.
@@ -326,6 +385,7 @@ impl UdpSendWindow {
         self.peer_windows.insert(sid, usize::from(advertised_win));
 
         let mut acked = 0usize;
+        let mut acked_data = 0usize;
         let mut now_empty = true;
         if let Some(map) = self.by_session.get_mut(&sid) {
             let acked_seqs: Vec<u32> = map
@@ -334,8 +394,11 @@ impl UdpSendWindow {
                 .filter(|&seq| wrapping_seq_lt(seq, unack_seq))
                 .collect();
             for seq in acked_seqs {
-                if map.remove(&seq).is_some() {
+                if let Some(removed) = map.remove(&seq) {
                     acked += 1;
+                    if removed.kind.is_data() {
+                        acked_data += 1;
+                    }
                 }
             }
             now_empty = map.is_empty();
@@ -344,8 +407,12 @@ impl UdpSendWindow {
             }
         }
         self.total_inflight = self.total_inflight.saturating_sub(acked);
+        self.data_inflight = self.data_inflight.saturating_sub(acked_data);
         if acked > 0 {
-            self.cwnd = (self.cwnd + acked).clamp(MIERU_UDP_MIN_CWND, MIERU_UDP_MAX_CWND);
+            self.last_ack_progress.insert(sid, Instant::now());
+        }
+        if acked_data > 0 {
+            self.cwnd = (self.cwnd + acked_data).clamp(MIERU_UDP_MIN_CWND, MIERU_UDP_MAX_CWND);
         }
         let wake = acked > 0
             || (!prev_can_send_sid && self.can_send_for_session(sid))
@@ -367,13 +434,15 @@ impl UdpSendWindow {
     ) -> (Vec<(u32, u32, InflightKind)>, Vec<u32>) {
         let mut retransmits = Vec::new();
         let mut dead_sids = Vec::new();
-        let mut saw_timeout = false;
+        let mut saw_data_timeout = false;
 
         for (&sid, map) in &mut self.by_session {
             for seg in map.values_mut() {
                 if now >= seg.sent_at + seg.rto {
-                    saw_timeout = true;
-                    if seg.retries >= MIERU_UDP_MAX_RETRIES {
+                    if seg.kind.is_data() {
+                        saw_data_timeout = true;
+                    }
+                    if seg.retries >= seg.kind.max_retries() {
                         if !dead_sids.contains(&sid) {
                             dead_sids.push(sid);
                         }
@@ -387,7 +456,7 @@ impl UdpSendWindow {
             }
         }
 
-        if saw_timeout {
+        if saw_data_timeout {
             // Multiplicative congestion backoff (`cwnd * 0.7`, clamped to `[16, 4096]`).
             self.cwnd =
                 ((self.cwnd as f64 * 0.7) as usize).clamp(MIERU_UDP_MIN_CWND, MIERU_UDP_MAX_CWND);
@@ -622,8 +691,16 @@ async fn run_udp_session_writer(
                 .collect();
             let mut out = Vec::with_capacity(expired_sids.len());
             for sid in expired_sids {
-                if let Some(slot) = guard.remove(&sid) {
-                    slot.handle.mark_closed();
+                if let Some(mut slot) = guard.remove(&sid) {
+                    let truncated = slot.pending_close.is_some_and(|(close_seq, _)| {
+                        wrapping_seq_lt(slot.next_expected_rx_seq, close_seq)
+                    });
+                    if truncated {
+                        slot.handle.mark_aborted();
+                    } else {
+                        slot.peer_closed = true;
+                        slot.handle.mark_remote_closed();
+                    }
                     let resp_seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
                     out.push((sid, resp_seq));
                 }
@@ -766,7 +843,11 @@ async fn run_udp_session_writer(
                             "mieru udp session retransmission limit exceeded"
                         )));
                     }
-                    slot.handle.mark_remote_closed();
+                    if slot.peer_closed {
+                        slot.handle.mark_remote_closed();
+                    } else {
+                        slot.handle.mark_aborted();
+                    }
                 }
             }
         }
@@ -780,6 +861,32 @@ async fn run_udp_session_writer(
             };
             for (sid, seq, kind) in retransmits {
                 match kind {
+                    InflightKind::OpenSessionResponse => {
+                        if !sessions_w.lock().contains_key(&sid) {
+                            send_win_w.lock().remove_session(sid);
+                            continue;
+                        }
+                        let meta = SegmentMetadata::new_session_ctrl(
+                            ProtocolType::OpenSessionResponse,
+                            sid,
+                            seq,
+                            now_unix_secs(),
+                        );
+                        let mut pkt_nonce = generate_tagged_nonce(
+                            Some(username.as_bytes()),
+                            pattern_w.as_deref(),
+                        );
+                        if let Ok(dgram) = seal_udp_segment(
+                            &cipher_cur,
+                            &mut pkt_nonce,
+                            meta,
+                            &[],
+                            pattern_w.as_deref(),
+                            false,
+                        ) {
+                            let _ = socket_w.send_to(&dgram, peer_addr).await;
+                        }
+                    }
                     InflightKind::Data {
                         payload,
                         low_entropy,
@@ -874,8 +981,15 @@ async fn run_udp_session_writer(
 
                     if let Some((full_close, since)) = q.deferred_close {
                         let aborted = q.shared.closed.load(Ordering::Acquire);
-                        let inflight_remaining = send_win_w.lock().has_inflight_for_session(sid);
-                        if !inflight_remaining || since.elapsed() >= GRACEFUL_CLOSE_INFLIGHT_CAP {
+                        let (inflight_remaining, effective_since) = {
+                            let sw = send_win_w.lock();
+                            let rem = sw.has_inflight_for_session(sid);
+                            let prog = sw.last_progress_for(sid).map_or(since, |p| since.max(p));
+                            (rem, prog)
+                        };
+                        if !inflight_remaining
+                            || effective_since.elapsed() >= GRACEFUL_CLOSE_INFLIGHT_CAP
+                        {
                             q.deferred_close = None;
                             ready_action = ReadyAction::SendClose {
                                 full_close: full_close || aborted,
@@ -1123,12 +1237,16 @@ async fn run_udp_session_writer(
 
         let next_deadline = {
             let mut dl = send_win_w.lock().next_rto_instant();
-            for q in sub_queues.values() {
+            for (&sid, q) in &sub_queues {
                 if let Some(probe_dl) = q.zero_win_probe_due {
                     dl = Some(dl.map_or(probe_dl, |cur| cur.min(probe_dl)));
                 }
                 if let Some((_, since)) = q.deferred_close {
-                    let close_dl = since + GRACEFUL_CLOSE_INFLIGHT_CAP;
+                    let eff_since = send_win_w
+                        .lock()
+                        .last_progress_for(sid)
+                        .map_or(since, |p| since.max(p));
+                    let close_dl = eff_since + GRACEFUL_CLOSE_INFLIGHT_CAP;
                     dl = Some(dl.map_or(close_dl, |cur| cur.min(close_dl)));
                 }
             }
@@ -1392,6 +1510,7 @@ pub struct MieruServerUdpSession {
     last_active_secs: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
+    rto_base: Duration,
     session_handshake_timeout: Duration,
     writer_exited: Arc<AtomicBool>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1542,6 +1661,7 @@ impl MieruServerUdpSession {
             last_active_secs,
             closed,
             cancel,
+            rto_base,
             session_handshake_timeout: MIERU_SESSION_HANDSHAKE_TIMEOUT,
             writer_exited,
             writer_task: Mutex::new(Some(writer_handle)),
@@ -1863,6 +1983,17 @@ impl MieruServerUdpSession {
                     return;
                 }
 
+                if is_new {
+                    self.send_window.lock().record_sent(InflightSegment {
+                        session_id: sid,
+                        seq: resp_seq,
+                        kind: InflightKind::OpenSessionResponse,
+                        sent_at: Instant::now(),
+                        rto: self.rto_base,
+                        retries: 0,
+                    });
+                }
+
                 let resp_meta = SegmentMetadata::new_session_ctrl(
                     ProtocolType::OpenSessionResponse,
                     sid,
@@ -1870,60 +2001,8 @@ impl MieruServerUdpSession {
                     now_unix_secs(),
                 );
                 self.send_ctrl_datagram(resp_meta).await;
-
-                // Retransmit `OpenSessionResponse` up to 2 times if an official Mieru client sent an
-                // empty `OpenSessionRequest` and the initial UDP response datagram was lost in transit.
-                if is_new && seg.payload.is_empty() {
-                    let initial_rx_seq = seg.meta.seq.wrapping_add(1);
-                    let sessions_retry = Arc::clone(&self.sessions);
-                    let cipher_retry = Arc::clone(&self.cipher);
-                    let pattern_retry = self.pattern.clone();
-                    let socket_retry = Arc::clone(&self.socket);
-                    let peer_retry = self.peer_addr;
-                    let user_retry = self.username.clone();
-                    let cancel_retry = self.cancel.clone();
-                    tokio::spawn(async move {
-                        let mut wait_dur = MIERU_UDP_INITIAL_RTO;
-                        for _ in 0..2 {
-                            tokio::select! {
-                                _ = cancel_retry.cancelled() => return,
-                                _ = tokio::time::sleep(wait_dur) => {}
-                            }
-                            let still_waiting_first_data = sessions_retry
-                                .lock()
-                                .get(&sid)
-                                .is_some_and(|s| {
-                                    !s.peer_closed
-                                        && s.next_expected_rx_seq == initial_rx_seq
-                                        && s.reorder_buf.is_empty()
-                                });
-                            if !still_waiting_first_data {
-                                return;
-                            }
-                            let retry_meta = SegmentMetadata::new_session_ctrl(
-                                ProtocolType::OpenSessionResponse,
-                                sid,
-                                resp_seq,
-                                now_unix_secs(),
-                            );
-                            let mut pkt_nonce = generate_tagged_nonce(
-                                Some(user_retry.as_bytes()),
-                                pattern_retry.as_deref(),
-                            );
-                            let cipher_cur = cipher_retry.load_full();
-                            if let Ok(dgram) = seal_udp_segment(
-                                &cipher_cur,
-                                &mut pkt_nonce,
-                                retry_meta,
-                                &[],
-                                pattern_retry.as_deref(),
-                                false,
-                            ) {
-                                let _ = socket_retry.send_to(&dgram, peer_retry).await;
-                            }
-                            wait_dur = (wait_dur * 2).min(MIERU_UDP_MAX_RTO);
-                        }
-                    });
+                if is_new {
+                    self.window_notify.notify_one();
                 }
 
                 if is_new {
@@ -3174,5 +3253,171 @@ mod tests {
         );
 
         srv_sess.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn test_r1_progress_resets_close_wait_and_truncation_errors_and_open_resp_retransmits_with_payload() {
+        use tokio::io::AsyncReadExt;
+
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let cli_addr = cli_sock.local_addr().unwrap();
+
+        let slot = round_two_minute_slot(now_unix_secs() as i64);
+        let master = derive_master_secret("r1_user", "r1_pw");
+        let cipher = Arc::new(derive_time_bucket_cipher(&master, slot).unwrap());
+
+        let srv_sess = MieruServerUdpSession::with_initial_rto(
+            cli_addr,
+            srv_addr,
+            91,
+            "r1_user".to_string(),
+            Arc::clone(&cipher),
+            None,
+            Arc::clone(&srv_sock),
+            Duration::from_millis(90),
+        );
+        let (outcomes_tx, mut outcomes_rx) = mpsc::channel(16);
+
+        // 1. `Section 四-2`: `OpenSessionRequest` carrying non-empty payload MUST still enqueue
+        //    `OpenSessionResponse(seq=0)` into `send_window` and retransmit it when unACKed!
+        let open_with_payload = DecodedSegment {
+            meta: SegmentMetadata::new_session_ctrl(
+                ProtocolType::OpenSessionRequest,
+                1,
+                0,
+                now_unix_secs(),
+            ),
+            payload: Bytes::from_static(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x00, 0x50]),
+        };
+        srv_sess
+            .handle_segment(open_with_payload, &outcomes_tx)
+            .await;
+        let InboundOutcome::Stream {
+            stream: mut srv_stream,
+            ..
+        } = outcomes_rx.recv().await.unwrap()
+        else {
+            panic!("expected server stream");
+        };
+
+        // Wait for initial `OpenSessionResponse` + at least 1 RTO retransmission of `OpenSessionResponse`!
+        let mut pkt_buf = vec![0u8; 4096];
+        let mut open_resp_count = 0usize;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(450) && open_resp_count < 2 {
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(150), cli_sock.recv_from(&mut pkt_buf))
+                    .await
+                && let Ok(seg) =
+                    crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n])
+                && seg.meta.session_id == 1
+                && seg.meta.protocol == ProtocolType::OpenSessionResponse
+            {
+                open_resp_count += 1;
+            }
+        }
+        assert!(
+            open_resp_count >= 2,
+            "OpenSessionResponse must be retransmitted via send_window even when OpenSessionRequest carried payload"
+        );
+
+        // Acknowledge `OpenSessionResponse(seq=0)` and `SOCKS5 reply(seq=1)` (`unack_seq = 2`)
+        srv_sess
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_data(
+                        ProtocolType::AckClientToServer,
+                        1,
+                        0,
+                        2,
+                        4096,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::new(),
+                },
+                &outcomes_tx,
+            )
+            .await;
+
+        // 2. `R1`: Out-of-order `CloseSessionRequest(seq=4)` (`next_expected_rx_seq == 1`, missing `1, 2, 3`):
+        //    - Drip `seq=1` at +650ms and `seq=2` at +1300ms (`> 1000ms` total elapsed!): timer MUST reset on progress!
+        //    - Leave `seq=3` permanently lost -> after 1s of no progress, reader MUST receive `Err(UnexpectedEof)`!
+        srv_sess
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionRequest,
+                        1,
+                        4,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::new(),
+                },
+                &outcomes_tx,
+            )
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert!(srv_sess.contains_session_id(1));
+        srv_sess
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_data(
+                        ProtocolType::DataClientToServer,
+                        1,
+                        1,
+                        2,
+                        4096,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::from_static(b"part1|"),
+                },
+                &outcomes_tx,
+            )
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert!(
+            srv_sess.contains_session_id(1),
+            "pending_close timer must reset on forward packet progress past 1.3s total elapsed (R1)"
+        );
+        srv_sess
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_data(
+                        ProtocolType::DataClientToServer,
+                        1,
+                        2,
+                        2,
+                        4096,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::from_static(b"part2"),
+                },
+                &outcomes_tx,
+            )
+            .await;
+
+        // Now stall completely (never send `seq=3`): reader drains `"part1|part2"` and then MUST error with UnexpectedEof!
+        let mut received = Vec::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(3), srv_stream.read_to_end(&mut received))
+                .await
+                .expect("stalled truncated close must time out within ~1s after last progress");
+        let err = read_res.expect_err("truncated Mieru UDP stream must return Err(UnexpectedEof), not clean Ok (R1)");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(received, b"part1|part2");
+
+        // 3. `R6`: After `shutdown_and_wait()`, no detached retry task holds `Arc<UdpSocket>`!
+        drop(srv_stream);
+        srv_sess.shutdown_and_wait().await;
+        drop(srv_sess);
+        assert_eq!(
+            Arc::strong_count(&srv_sock),
+            1,
+            "shutdown_and_wait must release all server UdpSocket references with zero detached retry tasks (R6)"
+        );
     }
 }

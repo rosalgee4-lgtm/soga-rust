@@ -73,6 +73,8 @@ pub struct LogicalStreamShared {
     pub remote_closed: AtomicBool,
     /// Full stream closure (`MieruLogicalStream::drop` or underlay teardown).
     pub closed: AtomicBool,
+    /// Stream terminated abnormally with missing data before `CloseSessionRequest` or after RTO exhaustion (`R1`).
+    pub read_aborted: AtomicBool,
     pub max_fragment: usize,
 }
 
@@ -88,6 +90,7 @@ impl LogicalStreamShared {
             write_closed: AtomicBool::new(false),
             remote_closed: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            read_aborted: AtomicBool::new(false),
             max_fragment: max_fragment.max(512).min(MIERU_MAX_STREAM_WRITE_CHUNK),
         })
     }
@@ -230,6 +233,13 @@ impl LogicalStreamHandle {
         let _ = self.tx.lock().take();
         self.shared.drained_notify.notify_waiters();
     }
+
+    /// Marks the stream abnormally truncated (`R1`), causing `poll_read` to surface `UnexpectedEof`
+    /// after any already-buffered contiguous prefix is consumed.
+    pub fn mark_aborted(&self) {
+        self.shared.read_aborted.store(true, Ordering::Release);
+        self.mark_closed();
+    }
 }
 
 /// Multiplexed Mieru session stream implementing [`AsyncRead`] and [`AsyncWrite`]
@@ -353,7 +363,15 @@ impl AsyncRead for MieruLogicalStream {
                     }
                     self.read_buf = chunk;
                 }
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(None) => {
+                    if self.shared.read_aborted.load(Ordering::Acquire) {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "mieru udp stream truncated before close sequence",
+                        )));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
