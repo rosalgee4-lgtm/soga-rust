@@ -298,6 +298,8 @@ pub struct CertManager {
     acme_task_mutex: Mutex<()>,
     managed: DashMap<String, ManagedPolicyEntry>,
     node_bindings: DashMap<NodeSpec, String>,
+    pending_bindings: DashMap<NodeSpec, String>,
+    fallback_nodes: DashMap<NodeSpec, ()>,
     backoff: DashMap<String, FailureBackoff>,
     bg_renewing: DashMap<String, ()>,
     weak_self: OnceLock<Weak<Self>>,
@@ -310,6 +312,8 @@ impl CertManager {
             acme_task_mutex: Mutex::new(()),
             managed: DashMap::new(),
             node_bindings: DashMap::new(),
+            pending_bindings: DashMap::new(),
+            fallback_nodes: DashMap::new(),
             backoff: DashMap::new(),
             bg_renewing: DashMap::new(),
             weak_self: OnceLock::new(),
@@ -332,6 +336,10 @@ impl CertManager {
         self.node_bindings
             .iter()
             .any(|entry| entry.value() == key)
+            || self
+                .pending_bindings
+                .iter()
+                .any(|entry| entry.value() == key)
     }
 
     fn prune_key_if_unreferenced(&self, key: &str) {
@@ -344,8 +352,14 @@ impl CertManager {
     /// Unbinds `spec` when a node stops or is removed, pruning any certificate policy entry
     /// no longer referenced by any active node so stale certificates are never renewed in the background.
     pub fn remove_node(&self, spec: &NodeSpec) {
-        if let Some((_, old_key)) = self.node_bindings.remove(spec) {
+        self.fallback_nodes.remove(spec);
+        let old_pending = self.pending_bindings.remove(spec).map(|(_, k)| k);
+        let old_active = self.node_bindings.remove(spec).map(|(_, k)| k);
+        if let Some(old_key) = old_active {
             self.prune_key_if_unreferenced(&old_key);
+        }
+        if let Some(pend_key) = old_pending {
+            self.prune_key_if_unreferenced(&pend_key);
         }
     }
 
@@ -398,12 +412,16 @@ impl CertManager {
             return Ok(None);
         };
 
-        // `P5` + `R4`: If a panel explicitly pushed a manual `cert_file` / `key_file` path that does
-        // not exist on this node's disk, fall back to local `soga.conf` certificate policy ONLY during
-        // initial startup (`!non_blocking_if_missing_or_expired`). Once a node is already running with
-        // an active TLS listener (`non_blocking_if_missing_or_expired == true`), never replace a
-        // transiently missing/rotating file with a local `self`-signed fallback (`R4`).
-        if !non_blocking_if_missing_or_expired
+        // `P5` + `R4` + `S1`:
+        // - Allow falling back to local `soga.conf` certificate policy during initial startup
+        //   (`!non_blocking_if_missing_or_expired`) OR when this node is ALREADY running on the
+        //   local fallback certificate (`was_using_fallback`), so fallback ACME certificates stay
+        //   registered for renewal and topology hot-rebinds continue working (`S1`).
+        // - Forbid switching a running node that previously loaded a real panel certificate over
+        //   to a local `self`-signed fallback during transient cert-file rotation (`R4`).
+        let was_using_fallback = self.fallback_nodes.contains_key(&spec);
+        let mut used_fallback = false;
+        if (!non_blocking_if_missing_or_expired || was_using_fallback)
             && let EffectiveCertMode::ManualFile {
                 ref cert_file,
                 ref key_file,
@@ -426,25 +444,54 @@ impl CertManager {
                     _ => true,
                 };
                 if fallback_usable {
-                    warn!(
-                        "{spec} panel manual cert/key ('{}', '{}') not found on disk; falling back to local certificate policy",
-                        cert_file.display(),
-                        key_file.display()
-                    );
+                    if !was_using_fallback {
+                        warn!(
+                            "{spec} panel manual cert/key ('{}', '{}') not found on disk; falling back to local certificate policy",
+                            cert_file.display(),
+                            key_file.display()
+                        );
+                    }
                     policy = fallback_policy;
+                    used_fallback = true;
                 }
             }
         }
 
         let key = policy.cache_key();
+        let is_acme = matches!(
+            policy,
+            EffectiveCertMode::AcmeHttp01 { .. } | EffectiveCertMode::AcmeDns01 { .. }
+        );
+        if is_acme && non_blocking_if_missing_or_expired {
+            if let Some(prev_pend) = self.pending_bindings.insert(spec, key.clone())
+                && prev_pend != key
+            {
+                self.prune_key_if_unreferenced(&prev_pend);
+            }
+        }
+
+        // Only commit `node_bindings` and prune the previous active certificate key AFTER the new
+        // certificate material resolves successfully (`S1`).
+        let material = self
+            .resolve_policy(&key, &policy, false, non_blocking_if_missing_or_expired)
+            .await?;
+
+        if used_fallback {
+            self.fallback_nodes.insert(spec, ());
+        } else {
+            self.fallback_nodes.remove(&spec);
+        }
+        let prev_pend = self.pending_bindings.remove(&spec).map(|(_, k)| k);
         if let Some(prev_key) = self.node_bindings.insert(spec, key.clone())
             && prev_key != key
         {
             self.prune_key_if_unreferenced(&prev_key);
         }
-        let material = self
-            .resolve_policy(&key, &policy, false, non_blocking_if_missing_or_expired)
-            .await?;
+        if let Some(pk) = prev_pend
+            && pk != key
+        {
+            self.prune_key_if_unreferenced(&pk);
+        }
         Ok(Some(material))
     }
 
@@ -1347,7 +1394,7 @@ mod tests {
     #[tokio::test]
     async fn test_r4_running_node_missing_panel_manual_cert_does_not_fallback_to_self_signed() {
         let dir = std::env::temp_dir().join(format!(
-            "soga_cert_r4_no_live_fallback_{}",
+            "soga_cert_r4_s1_fallback_{}",
             uuid::Uuid::new_v4()
         ));
         tokio::fs::create_dir_all(&dir).await.unwrap();
@@ -1363,28 +1410,102 @@ mod tests {
             .unwrap(),
         );
         let mgr = CertManager::new(conf);
-        let spec = NodeSpec::new(9, ServerType::Vless);
-        let mut pnode = PanelNodeConfig::new(ServerType::Vless, 443);
-        pnode.tls_mode = TlsMode::Tls;
-        pnode.host = "panel-rot.example.com".to_owned();
-        pnode.cert_mode_override = Some("file".to_owned());
-        pnode.cert_file_override = Some(dir.join("rotating-missing.crt").to_string_lossy().into_owned());
-        pnode.key_file_override = Some(dir.join("rotating-missing.key").to_string_lossy().into_owned());
 
-        // 1. Initial startup (`non_blocking_if_missing_or_expired == false`): allowed to fall back to local policy (`P5`).
+        // Part A (`P5` + `S1`): Node `spec_fb` starts when panel `cert_file` does not exist on disk ->
+        // falls back to local policy on startup (`P5`), AND on subsequent running-node pulls (`true`)
+        // MUST continue using and retaining the fallback binding for renewal (`S1`) until the real panel
+        // file actually appears on disk!
+        let spec_fb = NodeSpec::new(9, ServerType::Vless);
+        let fb_crt = dir.join("panel-missing-later-present.crt");
+        let fb_key = dir.join("panel-missing-later-present.key");
+        let mut pnode_fb = PanelNodeConfig::new(ServerType::Vless, 443);
+        pnode_fb.tls_mode = TlsMode::Tls;
+        pnode_fb.host = "panel-fb.example.com".to_owned();
+        pnode_fb.cert_mode_override = Some("file".to_owned());
+        pnode_fb.cert_file_override = Some(fb_crt.to_string_lossy().into_owned());
+        pnode_fb.key_file_override = Some(fb_key.to_string_lossy().into_owned());
+
         let startup_mat = mgr
-            .resolve_for_node_with_mode(spec, &pnode, false)
+            .resolve_for_node_with_mode(spec_fb, &pnode_fb, false)
             .await
             .expect("initial startup should fall back to local policy when panel cert file does not exist")
             .expect("expected local fallback TLS material");
-        assert!(!startup_mat.certs.is_empty());
+        let fb_bound_key = mgr
+            .node_bindings
+            .get(&spec_fb)
+            .expect("fallback node binding recorded")
+            .clone();
+        assert!(mgr.managed.contains_key(&fb_bound_key));
 
-        // 2. Running node hot reload (`non_blocking_if_missing_or_expired == true`): MUST NOT fall back to self-signed (`R4`)!
-        let live_res = mgr.resolve_for_node_with_mode(spec, &pnode, true).await;
+        let second_pull_mat = mgr
+            .resolve_for_node_with_mode(spec_fb, &pnode_fb, true)
+            .await
+            .expect("running node already on fallback must keep resolving fallback policy (S1)")
+            .expect("expected fallback TLS material on running pull");
+        assert_eq!(second_pull_mat.fingerprint_sha256, startup_mat.fingerprint_sha256);
+        assert_eq!(
+            mgr.node_bindings.get(&spec_fb).as_deref().map(String::as_str),
+            Some(fb_bound_key.as_str()),
+            "fallback certificate must remain bound in node_bindings and managed for renewal (S1)"
+        );
+        assert!(mgr.managed.contains_key(&fb_bound_key));
+
+        // Once the panel's real `cert_file` / `key_file` finally appears on disk, `spec_fb` switches to it!
+        let panel_real =
+            self_signed::generate_self_signed(&["panel-fb.example.com".to_owned()], "ec-256")
+                .unwrap();
+        atomic_write_cert_pair(&fb_crt, &fb_key, &panel_real.cert_pem, &panel_real.key_pem)
+            .await
+            .unwrap();
+        let promoted_mat = mgr
+            .resolve_for_node_with_mode(spec_fb, &pnode_fb, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted_mat.fingerprint_sha256, panel_real.fingerprint_sha256);
+        assert!(!mgr.fallback_nodes.contains_key(&spec_fb));
+
+        // Part B (`R4` + `S1` delayed rebind): Node `spec_real` starts with an EXISTING real panel cert file;
+        // when that file transiently disappears during external rotation while running (`true`), it MUST
+        // return `Err` (never downgrading to self-signed `R4`) AND preserve `node_bindings` / `managed`!
+        let spec_real = NodeSpec::new(10, ServerType::Vless);
+        let rot_crt = dir.join("rotating-real.crt");
+        let rot_key = dir.join("rotating-real.key");
+        let real_pair =
+            self_signed::generate_self_signed(&["panel-rot.example.com".to_owned()], "ec-256")
+                .unwrap();
+        atomic_write_cert_pair(&rot_crt, &rot_key, &real_pair.cert_pem, &real_pair.key_pem)
+            .await
+            .unwrap();
+
+        let mut pnode_real = PanelNodeConfig::new(ServerType::Vless, 8443);
+        pnode_real.tls_mode = TlsMode::Tls;
+        pnode_real.host = "panel-rot.example.com".to_owned();
+        pnode_real.cert_mode_override = Some("file".to_owned());
+        pnode_real.cert_file_override = Some(rot_crt.to_string_lossy().into_owned());
+        pnode_real.key_file_override = Some(rot_key.to_string_lossy().into_owned());
+
+        let loaded_real = mgr
+            .resolve_for_node_with_mode(spec_real, &pnode_real, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_real.fingerprint_sha256, real_pair.fingerprint_sha256);
+        let real_bound_key = mgr.node_bindings.get(&spec_real).unwrap().clone();
+
+        // Simulate transient missing file mid-rotation while node is running
+        tokio::fs::remove_file(&rot_crt).await.unwrap();
+        let live_res = mgr.resolve_for_node_with_mode(spec_real, &pnode_real, true).await;
         assert!(
             live_res.is_err(),
-            "already-running node must return Err (so NodeManager retains live TLS cert) instead of swapping to self-signed"
+            "running node on real panel cert must return Err instead of swapping to self-signed fallback (R4)"
         );
+        assert_eq!(
+            mgr.node_bindings.get(&spec_real).as_deref().map(String::as_str),
+            Some(real_bound_key.as_str()),
+            "failed resolution must not overwrite node_bindings or prune active certificate entry (S1)"
+        );
+        assert!(mgr.managed.contains_key(&real_bound_key));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

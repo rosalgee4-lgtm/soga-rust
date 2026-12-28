@@ -296,6 +296,7 @@ pub struct RedisIpLimiter {
     v6_prefix: AtomicU8,
     active_subnets: DashMap<(u32, String), ActiveSubnetEntry>,
     ip_ssr_cids: DashMap<(u32, String), SsrIpCidBinding>,
+    ssr_cid_ips: DashMap<(u32, String), String>,
     pending_ephemeral_seeds: DashMap<(u32, String), Instant>,
     short_cache: DashMap<u32, ShortCacheEntry>,
     hkeys_flight: SingleFlight<u32, Vec<String>>,
@@ -312,6 +313,7 @@ impl RedisIpLimiter {
             v6_prefix: AtomicU8::new(v6_prefix.min(128)),
             active_subnets: DashMap::new(),
             ip_ssr_cids: DashMap::new(),
+            ssr_cid_ips: DashMap::new(),
             pending_ephemeral_seeds: DashMap::new(),
             short_cache: DashMap::new(),
             hkeys_flight: SingleFlight::new(),
@@ -386,22 +388,63 @@ impl RedisIpLimiter {
 
     fn bind_ip_ssr_cid(&self, user_id: u32, masked_ip: &str, cid_s: &str) {
         let now = Instant::now();
-        // Ensure a single `cid` never stays bound to multiple IPs if the client roamed networks (`R2`).
-        self.ip_ssr_cids
-            .retain(|(uid, ip), b| !(*uid == user_id && b.cid == cid_s && ip != masked_ip));
-        // Always overwrite `(user_id, masked_ip)` with the latest authenticated `cid` so client restarts
-        // immediately update the pairing (`R2`).
-        self.ip_ssr_cids.insert(
-            (user_id, masked_ip.to_owned()),
+        let ip_key = (user_id, masked_ip.to_owned());
+        // `S3`: Fast O(1) path when `(user_id, masked_ip)` is already bound to `cid_s`: skip all map mutations/scans.
+        if let Some(mut cur) = self.ip_ssr_cids.get_mut(&ip_key)
+            && cur.cid == cid_s
+        {
+            cur.updated_at = now;
+            return;
+        }
+
+        // O(1) reverse-index lookup to evict any previous IP bound to the same `(user_id, cid_s)` after roaming (`R2` + `S3`).
+        let cid_key = (user_id, cid_s.to_owned());
+        if let Some(prev_ip) = self
+            .ssr_cid_ips
+            .insert(cid_key, masked_ip.to_owned())
+            && prev_ip != masked_ip
+        {
+            self.ip_ssr_cids
+                .remove_if(&(user_id, prev_ip), |_, b| b.cid == cid_s);
+        }
+
+        // Overwrite `(user_id, masked_ip)` with the new `cid_s` and O(1)-unlink any displaced old `cid`.
+        if let Some(displaced) = self.ip_ssr_cids.insert(
+            ip_key,
             SsrIpCidBinding {
                 cid: cid_s.to_owned(),
                 updated_at: now,
             },
-        );
+        ) && displaced.cid != cid_s
+        {
+            self.ssr_cid_ips
+                .remove_if(&(user_id, displaced.cid), |_, ip| ip == masked_ip);
+        }
+    }
+
+    #[inline]
+    fn is_ssr_binding_alive(
+        &self,
+        user_id: u32,
+        ip: &str,
+        binding: &SsrIpCidBinding,
+        now: Instant,
+        ttl: Duration,
+    ) -> bool {
+        now.saturating_duration_since(binding.updated_at) < ttl
+            || self
+                .active_subnets
+                .get(&(user_id, ip.to_owned()))
+                .is_some_and(|s| s.refcount > 0)
+            || self
+                .active_subnets
+                .get(&(user_id, binding.cid.clone()))
+                .is_some_and(|s| s.refcount > 0)
     }
 
     fn prune_expired_ssr_cids(&self, now: Instant) {
         let ttl = Duration::from_secs(self.expiry_secs.load(Ordering::Relaxed));
+        let mut evicted: Vec<(u32, String, String)> = Vec::new();
         self.ip_ssr_cids.retain(|(uid, ip), b| {
             let ip_active = self
                 .active_subnets
@@ -414,10 +457,17 @@ impl RedisIpLimiter {
             if ip_active || cid_active {
                 b.updated_at = now;
                 true
+            } else if now.saturating_duration_since(b.updated_at) < ttl {
+                true
             } else {
-                now.saturating_duration_since(b.updated_at) < ttl
+                evicted.push((*uid, b.cid.clone(), ip.clone()));
+                false
             }
         });
+        for (uid, cid, ip) in evicted {
+            self.ssr_cid_ips
+                .remove_if(&(uid, cid), |_, cur_ip| *cur_ip == ip);
+        }
     }
 
     pub(crate) fn decrement_subnet(&self, user_id: u32, subnet: String) {
@@ -431,8 +481,8 @@ impl RedisIpLimiter {
         }
         if became_zero {
             // relies strictly on HSETEX field TTL expiry; never sends HDEL on soga_conn_*.
+            // (`S3`: expired SSR cid mappings are pruned exclusively by the periodic background timer.)
             self.active_subnets.remove_if(&key, |_, v| v.refcount == 0);
-            self.prune_expired_ssr_cids(Instant::now());
         }
     }
 
@@ -831,12 +881,13 @@ impl RedisIpLimiter {
 
         // Deduplicate SSR single-port `(masked_ip)` (from native UDP) and `(ssr_cid)` (from TCP)
         // belonging to the same device so one SSR device never occupies 2 global Redis slots (`#13`),
-        // while pruning expired bindings and capping each distinct `cid` to covering at most 1 IP (`R2`).
-        self.prune_expired_ssr_cids(now);
+        // checking per-entry freshness in O(1) without scanning the map (`R2` + `S3`).
+        let ttl = Duration::from_secs(self.expiry_secs.load(Ordering::Relaxed));
         let mut covered_cids: HashSet<String> = HashSet::new();
         for field in &distinct {
             if (field.contains('.') || field.contains(':'))
                 && let Some(bound) = self.ip_ssr_cids.get(&(user_id, field.clone()))
+                && self.is_ssr_binding_alive(user_id, field, bound.value(), now, ttl)
                 && (distinct.contains(&bound.cid) || bound.cid == subnet)
             {
                 covered_cids.insert(bound.cid.clone());
@@ -845,6 +896,7 @@ impl RedisIpLimiter {
         if (subnet.contains('.') || subnet.contains(':'))
             && !distinct.contains(&subnet)
             && let Some(bound) = self.ip_ssr_cids.get(&(user_id, subnet.clone()))
+            && self.is_ssr_binding_alive(user_id, &subnet, bound.value(), now, ttl)
             && distinct.contains(&bound.cid)
         {
             covered_cids.insert(bound.cid.clone());
@@ -1540,6 +1592,28 @@ mod tests {
             third_dev.read(&mut b1).await.is_err(),
             "3rd device must be cut off under device_limit=2 even after cid roamed IPs (R2)"
         );
+
+        // 3. `S3`: Verify O(1) reverse index `ssr_cid_ips` stays strictly synchronized on cid replacement,
+        //    IP roaming, and periodic timer `prune_expired_ssr_cids` cleanup without per-disconnect scans!
+        assert_eq!(
+            lim.ssr_cid_ips
+                .get(&(88, "1002".to_owned()))
+                .as_deref()
+                .map(String::as_str),
+            Some("203.0.113.0")
+        );
+        assert!(
+            !lim.ssr_cid_ips.contains_key(&(88, "1001".to_owned())),
+            "displaced old cid 1001 must be unlinked in O(1) from ssr_cid_ips"
+        );
+        drop(_roamed);
+        drop(tcp_restarted);
+        drop(third_dev);
+        // Immediately after disconnect (`decrement_subnet`), periodic timer hasn't run yet (`S3`)
+        let future_now = Instant::now() + Duration::from_secs(5);
+        lim.prune_expired_ssr_cids(future_now);
+        assert!(lim.ip_ssr_cids.is_empty());
+        assert!(lim.ssr_cid_ips.is_empty());
 
         server.abort();
     }

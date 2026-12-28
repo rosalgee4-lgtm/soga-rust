@@ -50,8 +50,8 @@ pub const MIERU_UDP_INITIAL_RTO: Duration = Duration::from_millis(400);
 pub const MIERU_UDP_DEFAULT_MAX_FRAGMENT: usize = 1200;
 
 const MIERU_UDP_MAX_RTO: Duration = Duration::from_millis(2000);
-const MIERU_UDP_OPEN_MAX_RETRIES: u8 = 4;
 const MIERU_UDP_MAX_RETRIES: u8 = 8;
+const MIERU_UDP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 /// Safe wire UDP payload ceiling (`1500 MTU - 40B IPv6 - 8B UDP = 1452B`) preventing IP fragmentation.
 const MIERU_UDP_WIRE_PAYLOAD_CAP: usize = 1452;
 /// Per-logical-session outbound write queue capacity.
@@ -154,6 +154,7 @@ struct UdpLogicalSlot {
     reorder_buf: BTreeMap<u32, Bytes>,
     pending_close: Option<(u32, Instant)>,
     open_waiter: Option<oneshot::Sender<Result<()>>>,
+    last_tx_at: Instant,
     local_write_closed: bool,
     close_queued: bool,
     peer_closed: bool,
@@ -241,10 +242,7 @@ impl InflightKind {
 
     #[inline]
     const fn max_retries(&self) -> u8 {
-        match self {
-            Self::OpenSessionResponse => MIERU_UDP_OPEN_MAX_RETRIES,
-            Self::Data { .. } | Self::CloseSessionRequest => MIERU_UDP_MAX_RETRIES,
-        }
+        MIERU_UDP_MAX_RETRIES
     }
 }
 
@@ -502,8 +500,9 @@ async fn transmit_udp_data_segment(
     session_id: u32,
     payload: Bytes,
 ) {
-    let slot_info = sessions.lock().get(&session_id).and_then(|s| {
+    let slot_info = sessions.lock().get_mut(&session_id).and_then(|s| {
         (!s.local_write_closed).then(|| {
+            s.last_tx_at = Instant::now();
             (
                 s.tx_seq.fetch_add(1, Ordering::Relaxed),
                 s.next_expected_rx_seq,
@@ -651,14 +650,13 @@ async fn run_udp_session_writer(
     cancel_w: CancellationToken,
     exited_w: Option<Arc<AtomicBool>>,
     rto_base: Duration,
+    keepalive_interval: Duration,
 ) {
     let mut sub_queues: HashMap<u32, SubStreamQueue> = HashMap::new();
     let mut reopen_ack_repeats: HashMap<u32, (u8, Instant)> = HashMap::new();
     let mut new_sub_closed = false;
     let mut rr_cursor: usize = 0;
-    let mut last_keepalive = Instant::now();
     const ZERO_WINDOW_PROBE_INTERVAL: Duration = Duration::from_millis(200);
-    const IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
     loop {
         if cancel_w.is_cancelled() {
@@ -769,6 +767,9 @@ async fn run_udp_session_writer(
                         } else {
                             let closed_now = slot.flush_reordered();
                             let win_sz = slot.advertised_window();
+                            if win_sz > 0 {
+                                slot.last_tx_at = Instant::now();
+                            }
                             let ack = (win_sz > 0).then_some((slot.next_expected_rx_seq, win_sz));
                             let cseq = closed_now
                                 .then(|| slot.tx_seq.fetch_add(1, Ordering::Relaxed));
@@ -834,19 +835,49 @@ async fn run_udp_session_writer(
         };
 
         if !dead_sids.is_empty() {
-            let mut guard = sessions_w.lock();
-            for &dead_sid in &dead_sids {
-                sub_queues.remove(&dead_sid);
-                if let Some(mut slot) = guard.remove(&dead_sid) {
-                    if let Some(waiter) = slot.open_waiter.take() {
-                        let _ = waiter.send(Err(anyhow::anyhow!(
-                            "mieru udp session retransmission limit exceeded"
-                        )));
+            let dead_close_notifies: Vec<(u32, u32)> = {
+                let mut guard = sessions_w.lock();
+                let mut out = Vec::with_capacity(dead_sids.len());
+                for &dead_sid in &dead_sids {
+                    sub_queues.remove(&dead_sid);
+                    reopen_ack_repeats.remove(&dead_sid);
+                    if let Some(mut slot) = guard.remove(&dead_sid) {
+                        if let Some(waiter) = slot.open_waiter.take() {
+                            let _ = waiter.send(Err(anyhow::anyhow!(
+                                "mieru udp session retransmission limit exceeded"
+                            )));
+                        }
+                        if slot.peer_closed {
+                            slot.handle.mark_remote_closed();
+                        } else {
+                            slot.handle.mark_aborted();
+                        }
+                        let close_seq = slot.tx_seq.fetch_add(1, Ordering::Relaxed);
+                        out.push((dead_sid, close_seq));
                     }
-                    if slot.peer_closed {
-                        slot.handle.mark_remote_closed();
-                    } else {
-                        slot.handle.mark_aborted();
+                }
+                out
+            };
+            if !dead_close_notifies.is_empty() {
+                let cipher_cur = cipher_w.load_full();
+                for (dead_sid, close_seq) in dead_close_notifies {
+                    let resp = SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionResponse,
+                        dead_sid,
+                        close_seq,
+                        now_unix_secs(),
+                    );
+                    let mut pkt_nonce =
+                        generate_tagged_nonce(Some(username.as_bytes()), pattern_w.as_deref());
+                    if let Ok(dgram) = seal_udp_segment(
+                        &cipher_cur,
+                        &mut pkt_nonce,
+                        resp,
+                        &[],
+                        pattern_w.as_deref(),
+                        false,
+                    ) {
+                        let _ = socket_w.send_to(&dgram, peer_addr).await;
                     }
                 }
             }
@@ -1131,9 +1162,11 @@ async fn run_udp_session_writer(
                 ProtocolType::DataClientToServer
             };
             for sid in due_zero_win_probes {
-                let slot_ack = sessions_w.lock().get(&sid).and_then(|s| {
-                    (!s.peer_closed && s.open_waiter.is_none())
-                        .then(|| (s.next_expected_rx_seq, s.advertised_window()))
+                let slot_ack = sessions_w.lock().get_mut(&sid).and_then(|s| {
+                    (!s.peer_closed && s.open_waiter.is_none()).then(|| {
+                        s.last_tx_at = now_check;
+                        (s.next_expected_rx_seq, s.advertised_window())
+                    })
                 });
                 if let Some((unack_seq, win_sz)) = slot_ack {
                     let probe = SegmentMetadata::new_data(
@@ -1160,29 +1193,33 @@ async fn run_udp_session_writer(
             }
         }
 
-        if did_work {
-            last_keepalive = Instant::now();
-            rr_cursor = rr_cursor.wrapping_add(1);
-            continue;
-        }
-
-        // 2c. Bidirectional idle `Ack` keepalive (`Q8` + `Section 四.4`):
-        //     - Skips half-open sessions (`slot.open_waiter.is_none()`, `Q8`);
-        //     - Emits standard `Ack` on both server and client so official Mieru clients and servers
-        //       keep idle streams alive past 60s without refreshing server's own dead-peer eviction clock.
-        if now_check.saturating_duration_since(last_keepalive) >= IDLE_KEEPALIVE_INTERVAL {
-            let ka_target = sessions_w.lock().iter().find_map(|(&sid, slot)| {
-                (!slot.peer_closed && !slot.close_queued && slot.open_waiter.is_none())
-                    .then(|| (sid, slot.next_expected_rx_seq, slot.advertised_window()))
-            });
-            last_keepalive = now_check;
-            if let Some((sid, unack_seq, win_sz)) = ka_target {
-                let cipher_cur = cipher_w.load_full();
-                let ack_proto = if is_server {
-                    ProtocolType::AckServerToClient
-                } else {
-                    ProtocolType::AckClientToServer
-                };
+        // 2c. Per-session bidirectional idle `Ack` keepalive (`Q8` + `Section 四`):
+        //     - Tracks `slot.last_tx_at` independently per `sid` so busy sibling streams never starve
+        //       idle streams and multiple concurrent idle streams ALL receive periodic `Ack`s before 60s;
+        //     - Skips half-open sessions (`slot.open_waiter.is_none()`, `Q8`).
+        let due_keepalives: Vec<(u32, u32, u16)> = {
+            let mut guard = sessions_w.lock();
+            let mut due = Vec::new();
+            for (&sid, slot) in guard.iter_mut() {
+                if !slot.peer_closed
+                    && !slot.close_queued
+                    && slot.open_waiter.is_none()
+                    && now_check.saturating_duration_since(slot.last_tx_at) >= keepalive_interval
+                {
+                    slot.last_tx_at = now_check;
+                    due.push((sid, slot.next_expected_rx_seq, slot.advertised_window()));
+                }
+            }
+            due
+        };
+        if !due_keepalives.is_empty() {
+            let cipher_cur = cipher_w.load_full();
+            let ack_proto = if is_server {
+                ProtocolType::AckServerToClient
+            } else {
+                ProtocolType::AckClientToServer
+            };
+            for (sid, unack_seq, win_sz) in due_keepalives {
                 let ack = SegmentMetadata::new_data(
                     ack_proto,
                     sid,
@@ -1204,6 +1241,11 @@ async fn run_udp_session_writer(
                     let _ = socket_w.send_to(&dgram, peer_addr).await;
                 }
             }
+        }
+
+        if did_work {
+            rr_cursor = rr_cursor.wrapping_add(1);
+            continue;
         }
 
         if new_sub_closed
@@ -1253,22 +1295,23 @@ async fn run_udp_session_writer(
             for &(_, rep_dl) in reopen_ack_repeats.values() {
                 dl = Some(dl.map_or(rep_dl, |cur| cur.min(rep_dl)));
             }
-            let (has_established_sessions, min_pending_close_dl) = {
+            let (min_keepalive_dl, min_pending_close_dl) = {
                 let guard = sessions_w.lock();
-                let has_est = guard
+                let min_ka = guard
                     .values()
-                    .any(|s| !s.peer_closed && !s.close_queued && s.open_waiter.is_none());
+                    .filter(|s| !s.peer_closed && !s.close_queued && s.open_waiter.is_none())
+                    .map(|s| s.last_tx_at + keepalive_interval)
+                    .min();
                 let min_pc = guard
                     .values()
                     .filter_map(|s| s.pending_close.map(|(_, d)| d))
                     .min();
-                (has_est, min_pc)
+                (min_ka, min_pc)
             };
             if let Some(pc_dl) = min_pending_close_dl {
                 dl = Some(dl.map_or(pc_dl, |cur| cur.min(pc_dl)));
             }
-            if has_established_sessions {
-                let ka_dl = last_keepalive + IDLE_KEEPALIVE_INTERVAL;
+            if let Some(ka_dl) = min_keepalive_dl {
                 dl = Some(dl.map_or(ka_dl, |cur| cur.min(ka_dl)));
             }
             dl
@@ -1605,6 +1648,35 @@ impl MieruServerUdpSession {
         socket: Arc<UdpSocket>,
         initial_rto: Duration,
     ) -> Arc<Self> {
+        Self::with_initial_rto_user_context_and_keepalive(
+            peer_addr,
+            local_addr,
+            user_id,
+            username,
+            master_secret,
+            user_cancel,
+            cipher,
+            pattern,
+            socket,
+            initial_rto,
+            MIERU_UDP_KEEPALIVE_INTERVAL,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_initial_rto_user_context_and_keepalive(
+        peer_addr: SocketAddr,
+        local_addr: SocketAddr,
+        user_id: u32,
+        username: String,
+        master_secret: Option<[u8; 32]>,
+        user_cancel: Option<CancellationToken>,
+        cipher: Arc<AeadCipher>,
+        pattern: Option<Arc<TrafficPattern>>,
+        socket: Arc<UdpSocket>,
+        initial_rto: Duration,
+        keepalive_interval: Duration,
+    ) -> Arc<Self> {
         let sessions: Arc<Mutex<HashMap<u32, UdpLogicalSlot>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let send_window = Arc::new(Mutex::new(UdpSendWindow::new()));
@@ -1640,6 +1712,7 @@ impl MieruServerUdpSession {
             cancel.clone(),
             Some(Arc::clone(&writer_exited)),
             rto_base,
+            keepalive_interval,
         ));
 
         Arc::new(Self {
@@ -1957,6 +2030,7 @@ impl MieruServerUdpSession {
                                 reorder_buf: BTreeMap::new(),
                                 pending_close: None,
                                 open_waiter: None,
+                                last_tx_at: Instant::now(),
                                 local_write_closed: false,
                                 close_queued: false,
                                 peer_closed: false,
@@ -2054,24 +2128,38 @@ impl MieruServerUdpSession {
                 }
                 self.on_peer_ack(sid, seg.meta.unack_seq, seg.meta.window_size);
 
-                let (ack_state, close_done_seq) = {
+                let (ack_state, close_done_seq, unknown_sid) = {
                     let mut guard = self.sessions.lock();
                     if let Some(slot) = guard.get_mut(&sid) {
                         let mut closed_now = false;
                         if !slot.peer_closed && !seg.payload.is_empty() {
                             closed_now = slot.feed_ordered(seg.meta.seq, seg.payload);
                         }
+                        slot.last_tx_at = Instant::now();
                         let ack = (slot.next_expected_rx_seq, slot.advertised_window());
                         let cseq = closed_now
                             .then(|| slot.tx_seq.fetch_add(1, Ordering::Relaxed));
                         if closed_now {
                             guard.remove(&sid);
                         }
-                        (Some(ack), cseq)
+                        (Some(ack), cseq, false)
                     } else {
-                        (None, None)
+                        // Only reply `CloseSessionResponse` when `unack_seq != 0` (proving the client
+                        // considers this session already established from before a server restart or
+                        // eviction), so an ECMP-reordered `Data(seq=1, unack_seq=0)` arriving ahead of
+                        // `OpenSessionRequest(seq=0)` never prematurely aborts a brand-new session.
+                        (None, None, sid != 0 && seg.meta.unack_seq != 0)
                     }
                 };
+                if unknown_sid {
+                    let resp = SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionResponse,
+                        sid,
+                        0,
+                        now_unix_secs(),
+                    );
+                    self.send_ctrl_datagram(resp).await;
+                }
                 if let Some((cum_ack, win_sz)) = ack_state {
                     let ack = SegmentMetadata::new_data(
                         ProtocolType::AckServerToClient,
@@ -2098,7 +2186,17 @@ impl MieruServerUdpSession {
                 }
             }
             ProtocolType::AckClientToServer => {
-                self.on_peer_ack(sid, seg.meta.unack_seq, seg.meta.window_size);
+                if sid != 0 && seg.meta.unack_seq != 0 && !self.sessions.lock().contains_key(&sid) {
+                    let resp = SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionResponse,
+                        sid,
+                        0,
+                        now_unix_secs(),
+                    );
+                    self.send_ctrl_datagram(resp).await;
+                } else {
+                    self.on_peer_ack(sid, seg.meta.unack_seq, seg.meta.window_size);
+                }
             }
             ProtocolType::CloseSessionRequest => {
                 enum CloseReqOutcome {
@@ -2277,6 +2375,7 @@ impl MieruClientUdpUnderlay {
             cancel.clone(),
             None,
             rto_base,
+            MIERU_UDP_KEEPALIVE_INTERVAL,
         ));
 
         // Receiver loop handling `AckServerToClient`, piggybacked data ACKs, and reliable close
@@ -2317,10 +2416,12 @@ impl MieruClientUdpUnderlay {
                                 if !seg.payload.is_empty() {
                                     let _ = slot.handle.try_deliver(seg.payload.clone());
                                 }
+                                slot.last_tx_at = Instant::now();
                                 slot.open_waiter.take()
                             })
                         };
                         if let Some(w) = waiter {
+                            win_notify_r.notify_one();
                             if seg.meta.status == 0 {
                                 let _ = w.send(Ok(()));
                             } else {
@@ -2347,6 +2448,7 @@ impl MieruClientUdpUnderlay {
                                 if !slot.peer_closed && !seg.payload.is_empty() {
                                     closed_now = slot.feed_ordered(seg.meta.seq, seg.payload);
                                 }
+                                slot.last_tx_at = Instant::now();
                                 let ack = (slot.next_expected_rx_seq, slot.advertised_window());
                                 let cseq = closed_now
                                     .then(|| slot.tx_seq.fetch_add(1, Ordering::Relaxed));
@@ -2629,6 +2731,7 @@ impl MieruClientUdpUnderlay {
                 reorder_buf: BTreeMap::new(),
                 pending_close: None,
                 open_waiter: Some(open_tx),
+                last_tx_at: Instant::now(),
                 local_write_closed: false,
                 close_queued: false,
                 peer_closed: false,
@@ -3419,5 +3522,246 @@ mod tests {
             1,
             "shutdown_and_wait must release all server UdpSocket references with zero detached retry tasks (R6)"
         );
+    }
+
+    #[tokio::test]
+    async fn test_s2_8_retries_close_notify_per_session_keepalive_and_unknown_sid_close_resp() {
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cli_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let cli_addr = cli_sock.local_addr().unwrap();
+
+        let slot = round_two_minute_slot(now_unix_secs() as i64);
+        let master = derive_master_secret("s2_user", "s2_pw");
+        let cipher = Arc::new(derive_time_bucket_cipher(&master, slot).unwrap());
+
+        let srv_sess = MieruServerUdpSession::with_initial_rto_user_context_and_keepalive(
+            cli_addr,
+            srv_addr,
+            99,
+            "s2_user".to_string(),
+            None,
+            None,
+            Arc::clone(&cipher),
+            None,
+            Arc::clone(&srv_sock),
+            Duration::from_millis(15),
+            Duration::from_millis(90),
+        );
+        let (outcomes_tx, mut outcomes_rx) = mpsc::channel(16);
+        let mut pkt_buf = vec![0u8; 4096];
+
+        // 1. Unknown `sid` `DataClientToServer(77)` and `AckClientToServer(78)` (e.g. after soga restart)
+        //    MUST immediately elicit `CloseSessionResponse` so official Mieru clients don't stall for 60s!
+        srv_sess
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_data(
+                        ProtocolType::DataClientToServer,
+                        77,
+                        1,
+                        1,
+                        4096,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::from_static(b"stale-conn-data"),
+                },
+                &outcomes_tx,
+            )
+            .await;
+        let (n77, _) = tokio::time::timeout(Duration::from_millis(200), cli_sock.recv_from(&mut pkt_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let seg77 = crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n77]).unwrap();
+        assert_eq!(seg77.meta.protocol, ProtocolType::CloseSessionResponse);
+        assert_eq!(seg77.meta.session_id, 77);
+
+        srv_sess
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_data(
+                        ProtocolType::AckClientToServer,
+                        78,
+                        0,
+                        1,
+                        4096,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::new(),
+                },
+                &outcomes_tx,
+            )
+            .await;
+        let (n78, _) = tokio::time::timeout(Duration::from_millis(200), cli_sock.recv_from(&mut pkt_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let seg78 = crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n78]).unwrap();
+        assert_eq!(seg78.meta.protocol, ProtocolType::CloseSessionResponse);
+        assert_eq!(seg78.meta.session_id, 78);
+        assert!(srv_sess.send_window.lock().peer_windows.is_empty());
+
+        // Verify an ECMP-reordered `DataClientToServer(unack_seq = 0)` arriving ahead of `OpenSessionRequest`
+        // is ignored without sending a premature `CloseSessionResponse`:
+        srv_sess
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_data(
+                        ProtocolType::DataClientToServer,
+                        79,
+                        1,
+                        0,
+                        4096,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::from_static(b"reordered-opening-chunk"),
+                },
+                &outcomes_tx,
+            )
+            .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), cli_sock.recv_from(&mut pkt_buf))
+                .await
+                .is_err(),
+            "reordered Data(unack_seq=0) ahead of OpenSessionRequest must not trigger CloseSessionResponse"
+        );
+
+        // 2. Per-session independent keepalive: open `sid=1` and `sid=2`, ACK their initial segments,
+        //    and verify BOTH `sid=1` and `sid=2` receive `AckServerToClient` keepalives!
+        let mut live_streams = Vec::new();
+        for sid in [1u32, 2u32] {
+            srv_sess
+                .handle_segment(
+                    DecodedSegment {
+                        meta: SegmentMetadata::new_session_ctrl(
+                            ProtocolType::OpenSessionRequest,
+                            sid,
+                            0,
+                            now_unix_secs(),
+                        ),
+                        payload: Bytes::from_static(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x00, 0x50]),
+                    },
+                    &outcomes_tx,
+                )
+                .await;
+            let InboundOutcome::Stream { stream, .. } = outcomes_rx.recv().await.unwrap() else {
+                panic!("expected stream for sid {sid}");
+            };
+            live_streams.push(stream);
+        }
+        // Wait slightly for `SOCKS5 reply(seq=1)` on both `sid=1` and `sid=2`, then ACK `unack_seq=2`
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for sid in [1u32, 2u32] {
+            srv_sess
+                .handle_segment(
+                    DecodedSegment {
+                        meta: SegmentMetadata::new_data(
+                            ProtocolType::AckClientToServer,
+                            sid,
+                            0,
+                            2,
+                            4096,
+                            now_unix_secs(),
+                        ),
+                        payload: Bytes::new(),
+                    },
+                    &outcomes_tx,
+                )
+                .await;
+        }
+        // Drain initial handshake/reply packets
+        while let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(25), cli_sock.recv_from(&mut pkt_buf)).await
+        {
+        }
+
+        // Over the next 260ms (`keepalive_interval = 90ms`), BOTH idle `sid=1` and `sid=2` MUST emit `AckServerToClient`!
+        let mut ka_sid1 = false;
+        let mut ka_sid2 = false;
+        let ka_start = Instant::now();
+        while ka_start.elapsed() < Duration::from_millis(280) && !(ka_sid1 && ka_sid2) {
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(80), cli_sock.recv_from(&mut pkt_buf))
+                    .await
+                && let Ok(seg) =
+                    crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n])
+                && seg.meta.protocol == ProtocolType::AckServerToClient
+            {
+                if seg.meta.session_id == 1 {
+                    ka_sid1 = true;
+                } else if seg.meta.session_id == 2 {
+                    ka_sid2 = true;
+                }
+            }
+        }
+        assert!(
+            ka_sid1 && ka_sid2,
+            "every idle session on the connection must receive its own periodic Ack keepalive (got sid1={ka_sid1}, sid2={ka_sid2})"
+        );
+
+        // 3. `S2`: Open `sid=3` and never ACK `OpenSessionResponse`: verify 8 retries (`9` total sends)
+        //    followed by an explicit `CloseSessionResponse(sid=3)` notification when `sid=3` is evicted!
+        let srv_sess_s2 = MieruServerUdpSession::with_initial_rto_user_context_and_keepalive(
+            cli_addr,
+            srv_addr,
+            100,
+            "s2_user".to_string(),
+            None,
+            None,
+            Arc::clone(&cipher),
+            None,
+            Arc::clone(&srv_sock),
+            Duration::from_millis(10),
+            Duration::from_secs(20),
+        );
+        // Shrink handshake timeout above max backoff or supply payload so inner handshake doesn't race RTO
+        srv_sess_s2
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_session_ctrl(
+                        ProtocolType::OpenSessionRequest,
+                        3,
+                        0,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::from_static(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x00, 0x50]),
+                },
+                &outcomes_tx,
+            )
+            .await;
+        let _s3_outcome = outcomes_rx.recv().await.unwrap();
+
+        let mut open_sends_sid3 = 0usize;
+        let mut saw_close_notify_sid3 = false;
+        let s2_start = Instant::now();
+        while s2_start.elapsed() < Duration::from_secs(5) && !saw_close_notify_sid3 {
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(250), cli_sock.recv_from(&mut pkt_buf))
+                    .await
+                && let Ok(seg) =
+                    crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n])
+                && seg.meta.session_id == 3
+            {
+                if seg.meta.protocol == ProtocolType::OpenSessionResponse {
+                    open_sends_sid3 += 1;
+                } else if seg.meta.protocol == ProtocolType::CloseSessionResponse {
+                    saw_close_notify_sid3 = true;
+                }
+            }
+        }
+        assert_eq!(
+            open_sends_sid3,
+            1 + usize::from(MIERU_UDP_MAX_RETRIES),
+            "OpenSessionResponse must retry 8 times matching Data segments (S2)"
+        );
+        assert!(
+            saw_close_notify_sid3,
+            "evicting a dead session after max retries must send CloseSessionResponse notification (S2)"
+        );
+
+        drop(live_streams);
+        srv_sess.shutdown_and_wait().await;
+        srv_sess_s2.shutdown_and_wait().await;
     }
 }

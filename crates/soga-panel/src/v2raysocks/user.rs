@@ -562,6 +562,10 @@ pub fn parse_full_pull(
                 .split(',')
                 .any(|t| t.trim().eq_ignore_ascii_case("udp"));
             if !(has_tcp && has_udp) {
+                warn!(
+                    "v2raysocks: skipping transport-scoped block routing rule (network='{}')",
+                    net_trimmed
+                );
                 continue;
             }
         }
@@ -574,8 +578,12 @@ pub fn parse_full_pull(
             + usize::from(has_ip)
             + usize::from(has_port);
         // Xray routing rules evaluate multiple fields with logical AND; never flatten a
-        // multi-condition AND rule into independent global OR blocks (`Q5`).
+        // multi-condition AND rule into independent global OR blocks (`Q5` + `R5`).
         if cond_dims != 1 {
+            warn!(
+                "v2raysocks: skipping unsupported block routing rule with {} condition dimensions (protocol={}, domain={}, ip={}, port={})",
+                cond_dims, has_proto, has_dom, has_ip, has_port
+            );
             continue;
         }
         for proto in &rule.protocol {
