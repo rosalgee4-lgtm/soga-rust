@@ -1487,6 +1487,11 @@ impl CompiledOutbound {
 
         // 3. Hysteria2 QUIC-native outbound (: `allow_insecure = skip_cert_verify`)
         if kind == OutboundKind::Hysteria2 {
+            if send_tcp_pp.is_some() {
+                warn!(
+                    "out '{name}' (hysteria2): send_tcp_proxy_protocol is not supported over encrypted QUIC tunnel; ignoring"
+                );
+            }
             if raw.send_udp_proxy_protocol {
                 warn!(
                     "out '{name}' (hysteria2): send_udp_proxy_protocol is not supported over encrypted QUIC tunnel; ignoring"
@@ -1525,7 +1530,7 @@ impl CompiledOutbound {
                 use_tls: true,
                 skip_cert_verify: raw.skip_cert_verify,
                 sni: Some(sni_host),
-                send_tcp_pp,
+                send_tcp_pp: None,
                 send_udp_ppv2: false,
                 probe_target: Some(server_addr),
                 probe_is_udp_only: true,
@@ -1538,6 +1543,11 @@ impl CompiledOutbound {
 
         // 4. Mieru TCP / UDP outbound ( UDP bind + `DnsResolver`)
         if kind == OutboundKind::Mieru {
+            if send_tcp_pp.is_some() {
+                warn!(
+                    "out '{name}' (mieru): send_tcp_proxy_protocol is not supported over encrypted Mieru tunnel; ignoring"
+                );
+            }
             if raw.send_udp_proxy_protocol {
                 warn!(
                     "out '{name}' (mieru): send_udp_proxy_protocol is not supported over encrypted Mieru tunnel; ignoring"
@@ -1571,7 +1581,7 @@ impl CompiledOutbound {
                 use_tls: false,
                 skip_cert_verify: false,
                 sni: None,
-                send_tcp_pp,
+                send_tcp_pp: None,
                 send_udp_ppv2: false,
                 probe_target: Some(server_addr),
                 probe_is_udp_only: mieru_net == MieruTransport::Udp,
@@ -2810,6 +2820,28 @@ mod tests {
                 Some(&mat),
             )
             .unwrap_or_else(|e| panic!("tls_max_version={ok_ver} must be accepted (Q6): {e}"));
+        }
+
+        // Hysteria2 and Mieru outbounds must ignore `send_tcp_proxy_protocol` instead of injecting PP inside the tunnel.
+        for (otype, net) in [("hysteria2", ""), ("mieru", "tcp"), ("mieru", "udp")] {
+            let raw_tunnel = RawOut {
+                name: format!("{otype}-{net}-pp"),
+                out_type: otype.to_string(),
+                server: "127.0.0.1".to_string(),
+                port: PortField::Single(8443),
+                username: "u1".to_string(),
+                password: "pw1".to_string(),
+                network: net.to_string(),
+                send_tcp_proxy_protocol: 2,
+                send_udp_proxy_protocol: true,
+                ..RawOut::default()
+            };
+            let built_tunnel = CompiledOutbound::build(&raw_tunnel, 0, &conf).unwrap();
+            assert!(
+                built_tunnel.send_tcp_pp.is_none(),
+                "{otype} ({net}) outbound must not send inner TCP Proxy Protocol to target website"
+            );
+            assert!(!built_tunnel.send_udp_ppv2);
         }
     }
 }

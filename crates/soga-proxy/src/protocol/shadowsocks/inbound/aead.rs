@@ -17,9 +17,9 @@ use tokio::sync::oneshot;
 use super::ERR_SS_IP_FORBIDDEN;
 use crate::buffer::SlidingReadBuf;
 use crate::candidates::{
-    BanTracker, InflightIpMap, InflightRole, TRIAL_CANCEL_POLL_STRIDE,
+    BanTracker, InflightIpMap, InflightLeaderState, InflightRole, TRIAL_CANCEL_POLL_STRIDE,
     acquire_trial_permit_within_deadline, acquire_udp_trial_permit_within_deadline,
-    global_udp_trial_semaphore, is_uid_excluded, recv_inflight_leader_uid,
+    global_udp_trial_semaphore, is_uid_excluded, recv_inflight_leader_state,
 };
 use crate::chain::AuthFailedWithStream;
 use crate::ip_cache::IpUserCache;
@@ -189,14 +189,14 @@ pub async fn handle_aead_tcp_stream(
     let mut leader_guard = if matched.is_none() {
         match inflight.acquire_or_subscribe(client_ip) {
             InflightRole::Leader(guard) => Some(guard),
-            InflightRole::Follower(mut rx) => match recv_inflight_leader_uid(&mut rx).await {
-                None => {
+            InflightRole::Follower(mut rx) => match recv_inflight_leader_state(&mut rx).await {
+                InflightLeaderState::Exhausted => {
                     return Err(AuthFailedWithStream::into_anyhow(
                         stream,
                         "no shadowsocks aead user matched",
                     ));
                 }
-                Some(leader_uid) => {
+                InflightLeaderState::Matched(leader_uid) => {
                     if !is_uid_excluded(leader_uid, &excluded_uids)
                         && let Some(user) = snap.by_uid.get(&leader_uid)
                     {
@@ -212,6 +212,7 @@ pub async fn handle_aead_tcp_stream(
                     }
                     None
                 }
+                InflightLeaderState::Aborted | InflightLeaderState::Pending => None,
             },
         }
     } else {
@@ -222,7 +223,7 @@ pub async fn handle_aead_tcp_stream(
     if matched.is_none() {
         let Some(permit) = acquire_trial_permit_within_deadline().await else {
             if let Some(guard) = leader_guard.take() {
-                guard.finish(None);
+                guard.finish_aborted();
             }
             return Err(AuthFailedWithStream::into_anyhow(
                 stream,
@@ -233,7 +234,7 @@ pub async fn handle_aead_tcp_stream(
         if ban_tracker.is_banned(client_ip) {
             drop(permit);
             if let Some(guard) = leader_guard.take() {
-                guard.finish(None);
+                guard.finish_aborted();
             }
             tracing::warn!("{ERR_SS_IP_FORBIDDEN}: {client_ip}");
             return Err(AuthFailedWithStream::into_anyhow(
@@ -282,13 +283,13 @@ pub async fn handle_aead_tcp_stream(
                 ip_cache.record(client_ip, u.uid);
                 ban_tracker.clear(client_ip);
                 if let Some(guard) = leader_guard.take() {
-                    guard.finish(Some(u.uid));
+                    guard.finish_matched(u.uid);
                 }
                 matched = Some((u, c, n, l));
             }
             Ok(TcpTrialScan::Exhausted) => {
                 if let Some(guard) = leader_guard.take() {
-                    guard.finish(None);
+                    guard.finish_exhausted();
                 }
                 if ban_tracker.record_fail(client_ip) {
                     tracing::warn!("{ERR_SS_IP_FORBIDDEN}: {client_ip}");
@@ -300,7 +301,7 @@ pub async fn handle_aead_tcp_stream(
             }
             Ok(TcpTrialScan::Cancelled) | Err(_) => {
                 if let Some(guard) = leader_guard.take() {
-                    guard.finish(None);
+                    guard.finish_aborted();
                 }
                 let err_msg = if ban_tracker.is_banned(client_ip) {
                     ERR_SS_IP_FORBIDDEN
@@ -503,9 +504,9 @@ pub async fn decrypt_aead_udp_packet_async(
     // Stage 5: Same-IP `InflightIpMap` Singleflight Leader/Follower election.
     let mut leader_guard = match inflight.acquire_or_subscribe(client_ip) {
         InflightRole::Leader(guard) => Some(guard),
-        InflightRole::Follower(mut rx) => match recv_inflight_leader_uid(&mut rx).await {
-            None => bail!("no shadowsocks aead user matched udp packet"),
-            Some(leader_uid) => {
+        InflightRole::Follower(mut rx) => match recv_inflight_leader_state(&mut rx).await {
+            InflightLeaderState::Exhausted => bail!("no shadowsocks aead user matched udp packet"),
+            InflightLeaderState::Matched(leader_uid) => {
                 if !is_uid_excluded(leader_uid, &excluded_uids)
                     && let Some(user) = snap.by_uid.get(&leader_uid)
                 {
@@ -518,13 +519,14 @@ pub async fn decrypt_aead_udp_packet_async(
                 }
                 None
             }
+            InflightLeaderState::Aborted | InflightLeaderState::Pending => None,
         },
     };
 
     // Stage 6 & Stage 7: Timer-free dedicated UDP trial semaphore acquisition.
     let Some(permit) = acquire_udp_trial_permit_within_deadline().await else {
         if let Some(guard) = leader_guard.take() {
-            guard.finish(None);
+            guard.finish_aborted();
         }
         bail!("shadowsocks aead udp trial queue timeout");
     };
@@ -532,7 +534,7 @@ pub async fn decrypt_aead_udp_packet_async(
     if ban_tracker.is_banned(client_ip) {
         drop(permit);
         if let Some(guard) = leader_guard.take() {
-            guard.finish(None);
+            guard.finish_aborted();
         }
         bail!("{ERR_SS_IP_FORBIDDEN}");
     }
@@ -572,13 +574,13 @@ pub async fn decrypt_aead_udp_packet_async(
             ip_cache.record(client_ip, uid);
             ban_tracker.clear(client_ip);
             if let Some(guard) = leader_guard.take() {
-                guard.finish(Some(uid));
+                guard.finish_matched(uid);
             }
             Ok((uid, addr, payload))
         }
         UdpTrialScan::CancelledByBan => {
             if let Some(guard) = leader_guard.take() {
-                guard.finish(None);
+                guard.finish_aborted();
             }
             if ban_tracker.is_banned(client_ip) {
                 bail!("{ERR_SS_IP_FORBIDDEN}");
@@ -587,10 +589,7 @@ pub async fn decrypt_aead_udp_packet_async(
         }
         UdpTrialScan::Exhausted => {
             if let Some(guard) = leader_guard.take() {
-                guard.finish(None);
-            }
-            if ban_tracker.record_fail(client_ip) {
-                tracing::warn!("{ERR_SS_IP_FORBIDDEN}: {client_ip}");
+                guard.finish_exhausted();
             }
             bail!("no shadowsocks aead user matched udp packet")
         }
@@ -654,9 +653,6 @@ pub fn decrypt_aead_udp_packet(
         failed_trials += 1;
     }
 
-    if ban_tracker.record_fail(client_ip) {
-        tracing::warn!("{ERR_SS_IP_FORBIDDEN}: {client_ip}");
-    }
     bail!("no shadowsocks aead user matched udp packet")
 }
 
@@ -803,5 +799,39 @@ mod tests {
         assert_eq!(uid, 42);
         assert_eq!(dst, TargetAddr::new("8.8.8.8", 53));
         assert_eq!(&body[..], b"udp-dns");
+
+        // Spoofed UDP garbage packets MUST NOT trigger `BanTracker::record_fail` (`0xcaaac0` is TCP-only in `soga_orig`).
+        let strict_ban = Arc::new(BanTracker::new(BanConfig {
+            enable: true,
+            max_fails: 1,
+            window: Duration::from_secs(60),
+            ban_duration: Duration::from_secs(600),
+        }));
+        let victim_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+        let bad_udp = Bytes::from_static(&[0xAA; 64]);
+        let snap2 = Arc::new(SsAeadUserSnapshot::from_users(&users, kind, None));
+        for _ in 0..4 {
+            assert!(
+                decrypt_aead_udp_packet_async(
+                    kind,
+                    Arc::clone(&snap2),
+                    &ip_cache,
+                    &inflight,
+                    &strict_ban,
+                    victim_ip,
+                    bad_udp.clone(),
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                decrypt_aead_udp_packet(kind, &snap2, &ip_cache, &strict_ban, victim_ip, &bad_udp)
+                    .is_err()
+            );
+        }
+        assert!(
+            !strict_ban.is_banned(victim_ip),
+            "spoofed UDP authentication failures must never ban victim IP"
+        );
     }
 }

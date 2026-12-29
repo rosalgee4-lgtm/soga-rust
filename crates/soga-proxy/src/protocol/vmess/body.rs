@@ -244,7 +244,9 @@ impl VmessBodyCodec {
             }
         );
         if let Some(mask_gen) = &mut self.mask {
-            if (self.options & OPT_GLOBAL_PADDING) != 0 {
+            if (self.options & (OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING))
+                == (OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING)
+            {
                 pad_len = (mask_gen.next_u16() % 64) as usize;
             }
             if !is_auth_len && (self.options & OPT_CHUNK_MASKING) != 0 {

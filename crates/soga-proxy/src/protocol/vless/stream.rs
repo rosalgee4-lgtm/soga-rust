@@ -77,18 +77,13 @@ impl<S: AsyncWrite + Unpin> VlessStream<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessStream<S> {
+impl<S: AsyncRead + Unpin> AsyncRead for VlessStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if !this.coalesce_buf.is_empty()
-            && let Poll::Ready(Ok(())) = this.poll_drain_coalesced(cx)
-        {
-            let _ = Pin::new(&mut this.inner).poll_flush(cx);
-        }
 
         if let ClientResponseState::WaitHeader { buf: sbuf } = &mut this.client_resp {
             match sbuf.poll_fill_exact(cx, &mut this.inner, 2) {
@@ -517,5 +512,54 @@ impl<S: AsyncStream + 'static> AsyncDatagram for VlessXudpDatagram<S> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_vless_stream_split_poll_read_never_steals_write_waker_when_backpressured() {
+        // Tiny 4-byte duplex pipe forces immediate write backpressure (`Poll::Pending`) on first coalesced write.
+        let (mut cli_pipe, srv_pipe) = tokio::io::duplex(4);
+        let srv_vless = VlessStream::new_server(srv_pipe);
+        let (mut srv_rd, mut srv_wr) = tokio::io::split(srv_vless);
+
+        // Writer task queues `[0x00, 0x00] + b"0123456789"` (12B > 4B) and parks in `flush()`.
+        let writer_task = tokio::spawn(async move {
+            srv_wr.write_all(b"0123456789").await.unwrap();
+            srv_wr.flush().await.unwrap();
+            srv_wr
+        });
+
+        // Yield so `writer_task` registers its write waker in `duplex`, then start a concurrent `poll_read`
+        // on `srv_rd` (which uses a separate reader task waker via `tokio::io::split`).
+        tokio::task::yield_now().await;
+        let reader_task = tokio::spawn(async move {
+            let mut rbuf = [0u8; 4];
+            srv_rd.read_exact(&mut rbuf).await.unwrap();
+            rbuf
+        });
+        tokio::task::yield_now().await;
+
+        // Drain all 12 bytes from client side; if `poll_read` stole the write waker, `writer_task` would deadlock!
+        let mut received = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(2), cli_pipe.read_exact(&mut received))
+            .await
+            .expect("VlessStream writer hung because poll_read stole the write waker")
+            .unwrap();
+        assert_eq!(&received[..2], &[0x00, 0x00]);
+        assert_eq!(&received[2..], b"0123456789");
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_task)
+            .await
+            .expect("VlessStream flush must complete once pipe drains")
+            .unwrap();
+        cli_pipe.write_all(b"ping").await.unwrap();
+        let rbuf = reader_task.await.unwrap();
+        assert_eq!(&rbuf, b"ping");
     }
 }

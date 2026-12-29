@@ -101,7 +101,7 @@ impl RouteProtoMask {
             match tok.to_ascii_lowercase().as_str() {
                 "tcp" => tcp = true,
                 "udp" => udp = true,
-                _ => bail!("invalid route protocol: {spec}, only support tcp, udp"),
+                _ => bail!("invalid route protocol: {spec}, only support tcp/udp"),
             }
         }
         Ok(match (tcp, udp) {

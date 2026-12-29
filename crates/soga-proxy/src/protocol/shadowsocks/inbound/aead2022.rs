@@ -476,12 +476,7 @@ pub fn decrypt_ss2022_udp_packet(
             ban_tracker.clear(client_ip);
             Ok(ok)
         }
-        Err((err, should_record_fail)) => {
-            if should_record_fail {
-                record_ss2022_fail(ban_tracker, client_ip);
-            }
-            Err(err)
-        }
+        Err((err, _should_record_fail)) => Err(err),
     }
 }
 

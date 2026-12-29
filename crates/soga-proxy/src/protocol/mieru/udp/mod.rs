@@ -142,7 +142,6 @@ pub async fn authenticate_udp_datagram(
 
     // Stage 3: Pre-auth read-only replay probe over nonce[0..16]
     if replay_filter.check_readonly(&packet[..16], now_secs) {
-        ban_tracker.record_fail(client_ip);
         bail!("mieru udp packet nonce replayed");
     }
 
@@ -157,7 +156,6 @@ pub async fn authenticate_udp_datagram(
                 try_udp_user_entry(entry, force_user_hint, packet, now_secs)
             {
                 if !replay_filter.check_and_insert(&packet[..16], now_secs) {
-                    ban_tracker.record_fail(client_ip);
                     bail!("mieru udp packet nonce replayed");
                 }
                 ip_cache.record(client_ip, hint_uid);
@@ -181,7 +179,6 @@ pub async fn authenticate_udp_datagram(
                         try_udp_user_entry(entry, force_user_hint, packet, now_secs)
                     {
                         if !replay_filter.check_and_insert(&packet[..16], now_secs) {
-                            ban_tracker.record_fail(client_ip);
                             bail!("mieru udp packet nonce replayed");
                         }
                         ip_cache.record(client_ip, leader_uid);
@@ -200,7 +197,6 @@ pub async fn authenticate_udp_datagram(
         if let Some(guard) = leader_guard.take() {
             guard.finish_exhausted();
         }
-        ban_tracker.record_fail(client_ip);
         bail!("mieru udp decrypt failed: no matching user");
     }
 
@@ -296,7 +292,6 @@ pub async fn authenticate_udp_datagram(
                 guard.finish_matched(uid);
             }
             if !replay_filter.check_and_insert(&packet[..16], now_secs) {
-                ban_tracker.record_fail(client_ip);
                 bail!("mieru udp packet nonce replayed");
             }
             ip_cache.record(client_ip, uid);
@@ -307,14 +302,12 @@ pub async fn authenticate_udp_datagram(
             if let Some(guard) = leader_guard.take() {
                 guard.finish_exhausted();
             }
-            ban_tracker.record_fail(client_ip);
             bail!("user hint required but not present")
         }
         Ok(UdpScanOutcome::NoMatch) => {
             if let Some(guard) = leader_guard.take() {
                 guard.finish_exhausted();
             }
-            ban_tracker.record_fail(client_ip);
             bail!("mieru udp decrypt failed: no matching user")
         }
         Ok(UdpScanOutcome::Cancelled) | Err(_) => {
@@ -1054,7 +1047,7 @@ mod tests {
         // Both CGNAT users reside in `ip_cache.get_hints(cgnat_ip)` in MRU order `[60, 25]`!
         assert_eq!(ip_cache.get_hints(cgnat_ip).as_slice(), &[60, 25]);
 
-        // Concurrent wrong-password burst from attacker IP coalesces via Singleflight and triggers BanTracker
+        // Spoofed UDP wrong-password bursts must NOT ban the source IP, while pre-banned TCP IPs are still dropped.
         let attacker_ip: IpAddr = "203.0.113.199".parse().unwrap();
         for round in 0..3u8 {
             let bad_pkt = [0x30 + round; MIERU_MIN_PACKET_LEN];
@@ -1073,6 +1066,26 @@ mod tests {
                 .is_err()
             );
         }
+        assert!(!ban_tracker.is_banned(attacker_ip));
+
+        // Once banned by TCP wrong-password attempts, UDP packets from that IP are immediately rejected.
+        for _ in 0..3 {
+            ban_tracker.record_fail(attacker_ip);
+        }
         assert!(ban_tracker.is_banned(attacker_ip));
+        assert!(
+            authenticate_udp_datagram(
+                &snap,
+                attacker_ip,
+                false,
+                &replay,
+                &ip_cache,
+                &ban_tracker,
+                &inflight,
+                &[0x99; MIERU_MIN_PACKET_LEN],
+            )
+            .await
+            .is_err()
+        );
     }
 }

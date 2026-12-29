@@ -575,7 +575,7 @@ mod tests {
         let attacker_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88));
         let udp_dst = TargetAddr::new("8.8.8.8", 53);
 
-        // 1st and 2nd failed UDP attempts increment counter; 3rd failure (`count > max_fails=2`) triggers ban.
+        // Spoofed UDP bad packets must NOT ban the source IP (`BanTracker::record_fail` is TCP-only in `soga_orig`).
         for i in 0..3 {
             let bad_pkt = bad_outbound.encode_udp_packet(&udp_dst, b"probe").unwrap();
             let err = inbound
@@ -587,8 +587,35 @@ mod tests {
                 "attempt {i} unexpected error: {err}"
             );
         }
+        let pre_ban_ok = good_outbound.encode_udp_packet(&udp_dst, b"pre-ban-ok").unwrap();
+        assert!(
+            inbound
+                .decrypt_udp_packet_async(pre_ban_ok, attacker_ip)
+                .await
+                .is_ok(),
+            "spoofed UDP failures must not ban victim IP"
+        );
 
-        // Now even a VALID packet from the banned attacker IP is immediately blocked by Stage 2!
+        // 1st, 2nd, and 3rd failed TCP attempts (`count > max_fails=2`) trigger the IP ban.
+        for _ in 0..3 {
+            let (bad_cli, bad_srv) = tokio::io::duplex(16 * 1024);
+            let srv_fut = async {
+                let meta = ConnectionMeta::new(SocketAddr::new(attacker_ip, 50000), "tcp");
+                chain.accept(Box::new(bad_srv), meta).await.unwrap()
+            };
+            let cli_fut = async {
+                let mut s = bad_outbound
+                    .handshake_stream(Box::new(bad_cli), &TargetAddr::new("example.com", 443))
+                    .await
+                    .unwrap();
+                let _ = s.write_all(b"bad").await;
+                let _ = s.shutdown().await;
+            };
+            let (out, ()) = tokio::join!(srv_fut, cli_fut);
+            assert!(matches!(out, InboundOutcome::Drained));
+        }
+
+        // Now even a VALID packet from the TCP-banned attacker IP is immediately blocked on UDP by Stage 2!
         let valid_pkt = good_outbound.encode_udp_packet(&udp_dst, b"legit").unwrap();
         let ban_err = inbound
             .decrypt_udp_packet_async(valid_pkt.clone(), attacker_ip)
@@ -1283,7 +1310,7 @@ mod tests {
             .expect("authenticated user must NOT self-ban on duplicate UDP packets");
         assert_eq!(&plain_a2[..], b"dev-a-query-2");
 
-        // Meanwhile, an unauthenticated attacker IP DOES get banned after `> max_fails=1` bad packets!
+        // Spoofed UDP bad packets must NOT ban the source IP; TCP wrong-password attempts (`> max_fails=1`) DO ban it!
         let attacker = ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
             server_addr: TargetAddr::new("127.0.0.1", 9300),
             method,
@@ -1298,6 +1325,33 @@ mod tests {
                 .decrypt_udp_packet_from_peer(bad, attacker_peer, attacker_ip)
                 .await
                 .unwrap_err();
+        }
+        assert!(
+            inbound
+                .decrypt_udp_packet_from_peer(
+                    dev_a.encode_udp_packet(&dst, b"still-unbanned").unwrap(),
+                    attacker_peer,
+                    attacker_ip,
+                )
+                .await
+                .is_ok(),
+            "spoofed SS2022 UDP bad packets must not ban IP"
+        );
+        for _ in 0..2 {
+            let (bad_cli, bad_srv) = tokio::io::duplex(16 * 1024);
+            let srv_fut = async {
+                let meta = ConnectionMeta::new(attacker_peer, "tcp");
+                let _ = inbound.handle_stream(Box::new(bad_srv), meta).await;
+            };
+            let cli_fut = async {
+                let mut s = attacker
+                    .handshake_stream(Box::new(bad_cli), &TargetAddr::new("example.com", 443))
+                    .await
+                    .unwrap();
+                let _ = s.write_all(b"bad-ss2022").await;
+                let _ = s.shutdown().await;
+            };
+            tokio::join!(srv_fut, cli_fut);
         }
         let ban_err = inbound
             .decrypt_udp_packet_from_peer(
