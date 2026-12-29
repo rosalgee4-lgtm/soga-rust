@@ -51,7 +51,6 @@ pub const MIERU_UDP_DEFAULT_MAX_FRAGMENT: usize = 1200;
 
 const MIERU_UDP_MAX_RTO: Duration = Duration::from_millis(2000);
 const MIERU_UDP_MAX_RETRIES: u8 = 8;
-const MIERU_UDP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 /// Safe wire UDP payload ceiling (`1500 MTU - 40B IPv6 - 8B UDP = 1452B`) preventing IP fragmentation.
 const MIERU_UDP_WIRE_PAYLOAD_CAP: usize = 1452;
 /// Per-logical-session outbound write queue capacity.
@@ -154,7 +153,6 @@ struct UdpLogicalSlot {
     reorder_buf: BTreeMap<u32, Bytes>,
     pending_close: Option<(u32, Instant)>,
     open_waiter: Option<oneshot::Sender<Result<()>>>,
-    last_tx_at: Instant,
     local_write_closed: bool,
     close_queued: bool,
     peer_closed: bool,
@@ -500,9 +498,8 @@ async fn transmit_udp_data_segment(
     session_id: u32,
     payload: Bytes,
 ) {
-    let slot_info = sessions.lock().get_mut(&session_id).and_then(|s| {
+    let slot_info = sessions.lock().get(&session_id).and_then(|s| {
         (!s.local_write_closed).then(|| {
-            s.last_tx_at = Instant::now();
             (
                 s.tx_seq.fetch_add(1, Ordering::Relaxed),
                 s.next_expected_rx_seq,
@@ -650,7 +647,6 @@ async fn run_udp_session_writer(
     cancel_w: CancellationToken,
     exited_w: Option<Arc<AtomicBool>>,
     rto_base: Duration,
-    keepalive_interval: Duration,
 ) {
     let mut sub_queues: HashMap<u32, SubStreamQueue> = HashMap::new();
     let mut reopen_ack_repeats: HashMap<u32, (u8, Instant)> = HashMap::new();
@@ -767,9 +763,6 @@ async fn run_udp_session_writer(
                         } else {
                             let closed_now = slot.flush_reordered();
                             let win_sz = slot.advertised_window();
-                            if win_sz > 0 {
-                                slot.last_tx_at = Instant::now();
-                            }
                             let ack = (win_sz > 0).then_some((slot.next_expected_rx_seq, win_sz));
                             let cseq = closed_now
                                 .then(|| slot.tx_seq.fetch_add(1, Ordering::Relaxed));
@@ -1162,11 +1155,9 @@ async fn run_udp_session_writer(
                 ProtocolType::DataClientToServer
             };
             for sid in due_zero_win_probes {
-                let slot_ack = sessions_w.lock().get_mut(&sid).and_then(|s| {
-                    (!s.peer_closed && s.open_waiter.is_none()).then(|| {
-                        s.last_tx_at = now_check;
-                        (s.next_expected_rx_seq, s.advertised_window())
-                    })
+                let slot_ack = sessions_w.lock().get(&sid).and_then(|s| {
+                    (!s.peer_closed && s.open_waiter.is_none())
+                        .then(|| (s.next_expected_rx_seq, s.advertised_window()))
                 });
                 if let Some((unack_seq, win_sz)) = slot_ack {
                     let probe = SegmentMetadata::new_data(
@@ -1189,56 +1180,6 @@ async fn run_udp_session_writer(
                     ) {
                         let _ = socket_w.send_to(&dgram, peer_addr).await;
                     }
-                }
-            }
-        }
-
-        // 2c. Per-session bidirectional idle `Ack` keepalive (`Q8` + `Section 四`):
-        //     - Tracks `slot.last_tx_at` independently per `sid` so busy sibling streams never starve
-        //       idle streams and multiple concurrent idle streams ALL receive periodic `Ack`s before 60s;
-        //     - Skips half-open sessions (`slot.open_waiter.is_none()`, `Q8`).
-        let due_keepalives: Vec<(u32, u32, u16)> = {
-            let mut guard = sessions_w.lock();
-            let mut due = Vec::new();
-            for (&sid, slot) in guard.iter_mut() {
-                if !slot.peer_closed
-                    && !slot.close_queued
-                    && slot.open_waiter.is_none()
-                    && now_check.saturating_duration_since(slot.last_tx_at) >= keepalive_interval
-                {
-                    slot.last_tx_at = now_check;
-                    due.push((sid, slot.next_expected_rx_seq, slot.advertised_window()));
-                }
-            }
-            due
-        };
-        if !due_keepalives.is_empty() {
-            let cipher_cur = cipher_w.load_full();
-            let ack_proto = if is_server {
-                ProtocolType::AckServerToClient
-            } else {
-                ProtocolType::AckClientToServer
-            };
-            for (sid, unack_seq, win_sz) in due_keepalives {
-                let ack = SegmentMetadata::new_data(
-                    ack_proto,
-                    sid,
-                    0,
-                    unack_seq,
-                    win_sz,
-                    now_unix_secs(),
-                );
-                let mut pkt_nonce =
-                    generate_tagged_nonce(Some(username.as_bytes()), pattern_w.as_deref());
-                if let Ok(dgram) = seal_udp_segment(
-                    &cipher_cur,
-                    &mut pkt_nonce,
-                    ack,
-                    &[],
-                    pattern_w.as_deref(),
-                    false,
-                ) {
-                    let _ = socket_w.send_to(&dgram, peer_addr).await;
                 }
             }
         }
@@ -1295,24 +1236,13 @@ async fn run_udp_session_writer(
             for &(_, rep_dl) in reopen_ack_repeats.values() {
                 dl = Some(dl.map_or(rep_dl, |cur| cur.min(rep_dl)));
             }
-            let (min_keepalive_dl, min_pending_close_dl) = {
-                let guard = sessions_w.lock();
-                let min_ka = guard
-                    .values()
-                    .filter(|s| !s.peer_closed && !s.close_queued && s.open_waiter.is_none())
-                    .map(|s| s.last_tx_at + keepalive_interval)
-                    .min();
-                let min_pc = guard
-                    .values()
-                    .filter_map(|s| s.pending_close.map(|(_, d)| d))
-                    .min();
-                (min_ka, min_pc)
-            };
+            let min_pending_close_dl = sessions_w
+                .lock()
+                .values()
+                .filter_map(|s| s.pending_close.map(|(_, d)| d))
+                .min();
             if let Some(pc_dl) = min_pending_close_dl {
                 dl = Some(dl.map_or(pc_dl, |cur| cur.min(pc_dl)));
-            }
-            if let Some(ka_dl) = min_keepalive_dl {
-                dl = Some(dl.map_or(ka_dl, |cur| cur.min(ka_dl)));
             }
             dl
         };
@@ -1648,35 +1578,6 @@ impl MieruServerUdpSession {
         socket: Arc<UdpSocket>,
         initial_rto: Duration,
     ) -> Arc<Self> {
-        Self::with_initial_rto_user_context_and_keepalive(
-            peer_addr,
-            local_addr,
-            user_id,
-            username,
-            master_secret,
-            user_cancel,
-            cipher,
-            pattern,
-            socket,
-            initial_rto,
-            MIERU_UDP_KEEPALIVE_INTERVAL,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_initial_rto_user_context_and_keepalive(
-        peer_addr: SocketAddr,
-        local_addr: SocketAddr,
-        user_id: u32,
-        username: String,
-        master_secret: Option<[u8; 32]>,
-        user_cancel: Option<CancellationToken>,
-        cipher: Arc<AeadCipher>,
-        pattern: Option<Arc<TrafficPattern>>,
-        socket: Arc<UdpSocket>,
-        initial_rto: Duration,
-        keepalive_interval: Duration,
-    ) -> Arc<Self> {
         let sessions: Arc<Mutex<HashMap<u32, UdpLogicalSlot>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let send_window = Arc::new(Mutex::new(UdpSendWindow::new()));
@@ -1712,7 +1613,6 @@ impl MieruServerUdpSession {
             cancel.clone(),
             Some(Arc::clone(&writer_exited)),
             rto_base,
-            keepalive_interval,
         ));
 
         Arc::new(Self {
@@ -2030,7 +1930,6 @@ impl MieruServerUdpSession {
                                 reorder_buf: BTreeMap::new(),
                                 pending_close: None,
                                 open_waiter: None,
-                                last_tx_at: Instant::now(),
                                 local_write_closed: false,
                                 close_queued: false,
                                 peer_closed: false,
@@ -2135,7 +2034,6 @@ impl MieruServerUdpSession {
                         if !slot.peer_closed && !seg.payload.is_empty() {
                             closed_now = slot.feed_ordered(seg.meta.seq, seg.payload);
                         }
-                        slot.last_tx_at = Instant::now();
                         let ack = (slot.next_expected_rx_seq, slot.advertised_window());
                         let cseq = closed_now
                             .then(|| slot.tx_seq.fetch_add(1, Ordering::Relaxed));
@@ -2385,7 +2283,6 @@ impl MieruClientUdpUnderlay {
             cancel.clone(),
             None,
             rto_base,
-            MIERU_UDP_KEEPALIVE_INTERVAL,
         ));
 
         // Receiver loop handling `AckServerToClient`, piggybacked data ACKs, and reliable close
@@ -2426,7 +2323,6 @@ impl MieruClientUdpUnderlay {
                                 if !seg.payload.is_empty() {
                                     let _ = slot.handle.try_deliver(seg.payload.clone());
                                 }
-                                slot.last_tx_at = Instant::now();
                                 slot.open_waiter.take()
                             })
                         };
@@ -2458,7 +2354,6 @@ impl MieruClientUdpUnderlay {
                                 if !slot.peer_closed && !seg.payload.is_empty() {
                                     closed_now = slot.feed_ordered(seg.meta.seq, seg.payload);
                                 }
-                                slot.last_tx_at = Instant::now();
                                 let ack = (slot.next_expected_rx_seq, slot.advertised_window());
                                 let cseq = closed_now
                                     .then(|| slot.tx_seq.fetch_add(1, Ordering::Relaxed));
@@ -2755,7 +2650,6 @@ impl MieruClientUdpUnderlay {
                 reorder_buf: BTreeMap::new(),
                 pending_close: None,
                 open_waiter: Some(open_tx),
-                last_tx_at: Instant::now(),
                 local_write_closed: false,
                 close_queued: false,
                 peer_closed: false,
@@ -3559,7 +3453,7 @@ mod tests {
         let master = derive_master_secret("s2_user", "s2_pw");
         let cipher = Arc::new(derive_time_bucket_cipher(&master, slot).unwrap());
 
-        let srv_sess = MieruServerUdpSession::with_initial_rto_user_context_and_keepalive(
+        let srv_sess = MieruServerUdpSession::with_initial_rto_and_user_context(
             cli_addr,
             srv_addr,
             99,
@@ -3570,7 +3464,6 @@ mod tests {
             None,
             Arc::clone(&srv_sock),
             Duration::from_millis(15),
-            Duration::from_millis(90),
         );
         let (outcomes_tx, mut outcomes_rx) = mpsc::channel(16);
         let mut pkt_buf = vec![0u8; 4096];
@@ -3654,8 +3547,7 @@ mod tests {
             "reordered Data(unack_seq=0) ahead of OpenSessionRequest must not trigger CloseSessionResponse"
         );
 
-        // 2. Per-session independent keepalive: open `sid=1` and `sid=2`, ACK their initial segments,
-        //    and verify BOTH `sid=1` and `sid=2` receive `AckServerToClient` keepalives!
+        // 2. Open `sid=1` and `sid=2` for subsequent `T2` check
         let mut live_streams = Vec::new();
         for sid in [1u32, 2u32] {
             srv_sess
@@ -3677,59 +3569,14 @@ mod tests {
             };
             live_streams.push(stream);
         }
-        // Wait slightly for `SOCKS5 reply(seq=1)` on both `sid=1` and `sid=2`, then ACK `unack_seq=2`
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        for sid in [1u32, 2u32] {
-            srv_sess
-                .handle_segment(
-                    DecodedSegment {
-                        meta: SegmentMetadata::new_data(
-                            ProtocolType::AckClientToServer,
-                            sid,
-                            0,
-                            2,
-                            4096,
-                            now_unix_secs(),
-                        ),
-                        payload: Bytes::new(),
-                    },
-                    &outcomes_tx,
-                )
-                .await;
-        }
-        // Drain initial handshake/reply packets
         while let Ok(Ok(_)) =
             tokio::time::timeout(Duration::from_millis(25), cli_sock.recv_from(&mut pkt_buf)).await
         {
         }
 
-        // Over the next 260ms (`keepalive_interval = 90ms`), BOTH idle `sid=1` and `sid=2` MUST emit `AckServerToClient`!
-        let mut ka_sid1 = false;
-        let mut ka_sid2 = false;
-        let ka_start = Instant::now();
-        while ka_start.elapsed() < Duration::from_millis(280) && !(ka_sid1 && ka_sid2) {
-            if let Ok(Ok((n, _))) =
-                tokio::time::timeout(Duration::from_millis(80), cli_sock.recv_from(&mut pkt_buf))
-                    .await
-                && let Ok(seg) =
-                    crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n])
-                && seg.meta.protocol == ProtocolType::AckServerToClient
-            {
-                if seg.meta.session_id == 1 {
-                    ka_sid1 = true;
-                } else if seg.meta.session_id == 2 {
-                    ka_sid2 = true;
-                }
-            }
-        }
-        assert!(
-            ka_sid1 && ka_sid2,
-            "every idle session on the connection must receive its own periodic Ack keepalive (got sid1={ka_sid1}, sid2={ka_sid2})"
-        );
-
         // 3. `S2`: Open `sid=3` and never ACK `OpenSessionResponse`: verify 8 retries (`9` total sends)
-        //    followed by an explicit `CloseSessionResponse(sid=3)` notification when `sid=3` is evicted!
-        let srv_sess_s2 = MieruServerUdpSession::with_initial_rto_user_context_and_keepalive(
+        //    followed by an explicit `CloseSessionRequest(sid=3)` notification when `sid=3` is evicted!
+        let srv_sess_s2 = MieruServerUdpSession::with_initial_rto_and_user_context(
             cli_addr,
             srv_addr,
             100,
@@ -3740,7 +3587,6 @@ mod tests {
             None,
             Arc::clone(&srv_sock),
             Duration::from_millis(10),
-            Duration::from_secs(20),
         );
         // Shrink handshake timeout above max backoff or supply payload so inner handshake doesn't race RTO
         srv_sess_s2

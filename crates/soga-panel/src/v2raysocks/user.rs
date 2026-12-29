@@ -162,46 +162,17 @@ pub struct RawV2raysocksAuditRule {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-pub struct V2raysocksRoutingRule {
-    #[serde(rename = "outboundTag", alias = "outbound_tag", deserialize_with = "de_str")]
-    pub outbound_tag: String,
-    #[serde(deserialize_with = "de_str")]
-    pub network: String,
-    #[serde(alias = "protocols", deserialize_with = "de_string_vec")]
-    pub protocol: Vec<String>,
-    #[serde(alias = "domains", deserialize_with = "de_string_vec")]
-    pub domain: Vec<String>,
-    #[serde(alias = "ips", deserialize_with = "de_string_vec")]
-    pub ip: Vec<String>,
-    #[serde(deserialize_with = "de_str")]
-    pub port: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct V2raysocksRouting {
-    pub rules: Vec<V2raysocksRoutingRule>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
 pub struct RawV2raysocksUser {
     #[serde(alias = "id", deserialize_with = "de_opt_u32")]
     pub uid: Option<u32>,
-    #[serde(
-        alias = "passwd",
-        alias = "password",
-        alias = "secret",
-        deserialize_with = "de_str"
-    )]
+    #[serde(alias = "passwd", alias = "password", deserialize_with = "de_str")]
     pub uuid: String,
-    #[serde(alias = "speed_limit", alias = "st", deserialize_with = "de_f64")]
+    #[serde(alias = "speed_limit", deserialize_with = "de_f64")]
     pub speedlimit: f64,
     #[serde(
         alias = "device_limit",
         alias = "connector",
         alias = "ssp",
-        alias = "dt",
         deserialize_with = "de_f64"
     )]
     pub iplimit: f64,
@@ -445,27 +416,10 @@ pub fn parse_full_pull(
     }
 
     let root_val: Value = serde_json::from_slice(config_bytes)?;
-    let (inbounds, raw_rules, routing_rules, white_list) = match root_val {
+    let (inbounds, raw_rules, white_list) = match root_val {
         Value::Array(arr) => {
-            if arr.first().is_some_and(Value::is_array) {
-                let list: Vec<XrayInbound> = serde_json::from_value(arr[0].clone())?;
-                let rrules: Vec<V2raysocksRoutingRule> = if let Some(second) = arr.get(1) {
-                    if second.is_array() {
-                        serde_json::from_value(second.clone())?
-                    } else if second.is_object() {
-                        let r: V2raysocksRouting = serde_json::from_value(second.clone())?;
-                        r.rules
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-                (list, Vec::new(), rrules, Vec::new())
-            } else {
-                let list: Vec<XrayInbound> = serde_json::from_value(Value::Array(arr))?;
-                (list, Vec::new(), Vec::new(), Vec::new())
-            }
+            let list: Vec<XrayInbound> = serde_json::from_value(Value::Array(arr))?;
+            (list, Vec::new(), Vec::new())
         }
         Value::Object(mut map) => {
             let effective_map = if !map.contains_key("inbounds")
@@ -495,26 +449,13 @@ pub fn parse_full_pull(
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
-            let rrules: Vec<V2raysocksRoutingRule> = if let Some(rval) = effective_map.get("routing")
-            {
-                if rval.is_array() {
-                    serde_json::from_value(rval.clone())?
-                } else if rval.is_object() {
-                    let r: V2raysocksRouting = serde_json::from_value(rval.clone())?;
-                    r.rules
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
             let wl: Vec<String> = effective_map
                 .get("white_list")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
-            (inbounds, rules, rrules, wl)
+            (inbounds, rules, wl)
         }
         _ => bail!("missing inbound with tag proxy"),
     };
@@ -531,7 +472,7 @@ pub fn parse_full_pull(
         node.allow_any_vless_flow = true;
     }
 
-    let mut audit_rules: Vec<PanelAuditRule> = raw_rules
+    let audit_rules: Vec<PanelAuditRule> = raw_rules
         .into_iter()
         .filter_map(|r| {
             let id = r.id?;
@@ -547,84 +488,6 @@ pub fn parse_full_pull(
         })
         .collect();
 
-    for rule in routing_rules {
-        if !rule.outbound_tag.trim().eq_ignore_ascii_case("block") {
-            continue;
-        }
-        // Skip transport-scoped rules (e.g. `network: "udp"` + `port: "443"` blocking QUIC only)
-        // because `node.block_rules` applies unconditionally across both TCP and UDP (`Q5`).
-        let net_trimmed = rule.network.trim();
-        if !net_trimmed.is_empty() {
-            let has_tcp = net_trimmed
-                .split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("tcp"));
-            let has_udp = net_trimmed
-                .split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("udp"));
-            if !(has_tcp && has_udp) {
-                warn!(
-                    "v2raysocks: skipping transport-scoped block routing rule (network='{}')",
-                    net_trimmed
-                );
-                continue;
-            }
-        }
-        let has_proto = rule.protocol.iter().any(|s| !s.trim().is_empty());
-        let has_dom = rule.domain.iter().any(|s| !s.trim().is_empty());
-        let has_ip = rule.ip.iter().any(|s| !s.trim().is_empty());
-        let has_port = rule.port.split(',').any(|s| !s.trim().is_empty());
-        let cond_dims = usize::from(has_proto)
-            + usize::from(has_dom)
-            + usize::from(has_ip)
-            + usize::from(has_port);
-        // Xray routing rules evaluate multiple fields with logical AND; never flatten a
-        // multi-condition AND rule into independent global OR blocks (`Q5` + `R5`).
-        if cond_dims != 1 {
-            warn!(
-                "v2raysocks: skipping unsupported block routing rule with {} condition dimensions (protocol={}, domain={}, ip={}, port={})",
-                cond_dims, has_proto, has_dom, has_ip, has_port
-            );
-            continue;
-        }
-        for proto in &rule.protocol {
-            if proto.trim().eq_ignore_ascii_case("bittorrent") {
-                node.forbidden_bit_torrent = true;
-            }
-        }
-        for dom in &rule.domain {
-            let d = dom.trim();
-            if !d.is_empty() {
-                node.block_rules.push(d.to_owned());
-                audit_rules.push(PanelAuditRule {
-                    id: 0,
-                    rule: d.to_owned(),
-                });
-            }
-        }
-        for ip_rule in &rule.ip {
-            let ip_s = ip_rule.trim();
-            if !ip_s.is_empty() {
-                let formatted = if ip_s.starts_with("geoip:") || ip_s.starts_with("ip:") {
-                    ip_s.to_owned()
-                } else {
-                    format!("ip:{ip_s}")
-                };
-                node.block_rules.push(formatted);
-            }
-        }
-        for port_tok in rule.port.split(',') {
-            let pt = port_tok.trim();
-            if !pt.is_empty() {
-                let formatted = if pt.starts_with("port:") {
-                    pt.to_owned()
-                } else {
-                    format!("port:{pt}")
-                };
-                node.block_rules.push(formatted);
-            }
-        }
-    }
-
     Ok(PanelData {
         node,
         users,
@@ -637,57 +500,4 @@ pub fn parse_full_pull(
         pull_interval_secs: None,
         push_interval_secs: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_v2raysocks_secret_st_dt_aliases_and_routing_block_rules() {
-        let raw_cfg = br#"{
-            "inbounds": [{
-                "tag": "proxy",
-                "port": 443,
-                "protocol": "trojan",
-                "streamSettings": { "network": "tcp", "security": "tls" }
-            }],
-            "routing": {
-                "rules": [
-                    { "outboundTag": "block", "protocol": ["bittorrent"] },
-                    { "outboundTag": "block", "domain": ["geosite:category-ads-all", "evil.example"] },
-                    { "outboundTag": "block", "ip": ["10.0.0.0/8", "geoip:private"] },
-                    { "outboundTag": "block", "port": "25,465" },
-                    { "outboundTag": "block", "network": "udp", "port": "443" },
-                    { "outboundTag": "block", "domain": ["only-on-8080.example"], "port": "8080" }
-                ]
-            }
-        }"#;
-        let raw_users = br#"[{
-            "uid": 42,
-            "secret": "trojan-secret-pw",
-            "st": 100,
-            "dt": 3
-        }]"#;
-
-        let parsed = parse_full_pull(ServerType::Trojan, raw_cfg, raw_users).unwrap();
-        assert_eq!(parsed.users.len(), 1);
-        assert_eq!(parsed.users[0].id, 42);
-        assert_eq!(parsed.users[0].device_limit, 3);
-        assert_eq!(parsed.users[0].speed_limit_bps, crate::mbps_to_bps(100.0));
-        assert!(parsed.node.forbidden_bit_torrent);
-        assert!(parsed.node.block_rules.contains(&"evil.example".to_owned()));
-        assert!(parsed.node.block_rules.contains(&"ip:10.0.0.0/8".to_owned()));
-        assert!(parsed.node.block_rules.contains(&"geoip:private".to_owned()));
-        assert!(parsed.node.block_rules.contains(&"port:25".to_owned()));
-        assert!(parsed.node.block_rules.contains(&"port:465".to_owned()));
-        assert!(
-            !parsed.node.block_rules.contains(&"port:443".to_owned()),
-            "UDP-only port 443 rule must not block TCP 443 (Q5)"
-        );
-        assert!(
-            !parsed.node.block_rules.contains(&"only-on-8080.example".to_owned()),
-            "multi-condition AND rule must not be flattened into unconditional domain block (Q5)"
-        );
-    }
 }

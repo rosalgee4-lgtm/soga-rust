@@ -27,18 +27,12 @@ pub struct VmessOutboundConfig {
 
 impl VmessOutboundConfig {
     pub fn options_byte(&self) -> u8 {
-        let sec = self.security.resolved();
-        if sec == VmessSecurity::Zero {
-            return 0;
-        }
+        let sec = self.security;
         let mut opts = OPT_CHUNK_STREAM;
         if self.chunk_masking {
             opts |= OPT_CHUNK_MASKING;
         }
-        if self.global_padding
-            && self.chunk_masking
-            && !matches!(sec, VmessSecurity::None | VmessSecurity::Zero)
-        {
+        if self.global_padding && self.chunk_masking && sec != VmessSecurity::None {
             opts |= OPT_GLOBAL_PADDING;
         }
         if self.authenticated_length
@@ -247,91 +241,18 @@ mod tests {
         );
         assert_eq!(none_opts, OPT_CHUNK_STREAM | OPT_CHUNK_MASKING);
 
-        let mut zero_cfg = base.clone();
-        zero_cfg.security = VmessSecurity::Zero;
-        assert_eq!(zero_cfg.options_byte(), 0);
-
         let mut gcm_cfg = base;
         gcm_cfg.security = VmessSecurity::Aes128Gcm;
         assert_eq!(
             gcm_cfg.options_byte(),
             OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING | OPT_AUTHENTICATED_LENGTH
         );
-    }
 
-    #[tokio::test]
-    async fn test_vmess_outbound_zero_security_emits_wire_code_5_and_roundtrips_with_inbound() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use uuid::Uuid;
-        use crate::protocol::vmess::{VmessAuthMode, VmessInbound, VmessInboundConfig};
-        use crate::{InboundOutcome, InboundProtocolHandler, PanelCredential, ProxyUser};
-
-        assert_eq!(
-            VmessSecurity::Zero.as_byte(),
-            VmessSecurity::None as u8,
-            "VMess cipher='zero' must serialize as wire security byte 5 (None)"
-        );
-        assert!(
-            VmessSecurity::from_byte(6).is_err(),
-            "wire security byte 6 is invalid in standard VMess and soga_orig"
-        );
-
-        let uuid_str = "b831381d-6324-4d53-ad4f-8cda48b30811";
-        let uuid = *Uuid::parse_str(uuid_str).unwrap().as_bytes();
-        let inbound = VmessInbound::new(
-            VmessInboundConfig {
-                auth_mode: VmessAuthMode::Aead,
-                ..Default::default()
-            },
-            &[ProxyUser {
-                id: 7,
-                speed_limit_bps: 0,
-                tcp_limit: 0,
-                device_limit: 0,
-                credential: PanelCredential::Uuid(uuid_str.to_owned()),
-            }],
-        );
-
-        let outbound = VmessOutbound::new(VmessOutboundConfig {
-            server_addr: TargetAddr::new("127.0.0.1", 10086),
-            uuid,
-            security: VmessSecurity::Zero,
-            chunk_masking: true,
-            global_padding: true,
-            authenticated_length: true,
-        });
-
-        let (c_io, s_io) = tokio::io::duplex(16 * 1024);
-        let srv_task = tokio::spawn(async move {
-            let meta = ConnectionMeta::new("127.0.0.1:51234".parse().unwrap(), "tcp");
-            inbound.handle_stream(Box::new(s_io), meta).await.unwrap()
-        });
-
-        let mut cli = outbound
-            .handshake_stream(Box::new(c_io), &TargetAddr::new("zero.vmess.test", 80))
-            .await
-            .unwrap();
-        cli.write_all(b"raw-zero-uplink").await.unwrap();
-        cli.flush().await.unwrap();
-
-        let InboundOutcome::Stream {
-            mut stream, meta, ..
-        } = srv_task.await.unwrap()
-        else {
-            panic!("expected VMess stream outcome");
-        };
-        assert_eq!(meta.target, Some(TargetAddr::new("zero.vmess.test", 80)));
-
-        let mut up = [0u8; 15];
-        stream.read_exact(&mut up).await.unwrap();
-        assert_eq!(&up, b"raw-zero-uplink");
-
-        stream.write_all(b"raw-zero-downlink").await.unwrap();
-        stream.shutdown().await.unwrap();
-        drop(stream);
-
-        let mut down = Vec::new();
-        cli.read_to_end(&mut down).await.unwrap();
-        assert_eq!(down, b"raw-zero-downlink");
+        for invalid_code in [0u8, 1, 2, 6, 7] {
+            assert!(VmessSecurity::from_byte(invalid_code).is_err());
+        }
+        for invalid_name in ["aes-128-cfb", "zero"] {
+            assert!(VmessSecurity::from_name(invalid_name).is_err());
+        }
     }
 }

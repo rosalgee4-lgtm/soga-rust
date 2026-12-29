@@ -14,8 +14,8 @@ use super::{
     KDF_SALT_CONST_VMESS_AEAD_KDF, KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_AEAD_IV,
     KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_AEAD_KEY,
     KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_LENGTH_AEAD_IV,
-    KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_LENGTH_AEAD_KEY, VMESS_VERSION, VmessCommand,
-    VmessSecurity, VmessUserEntry, fnv1a_32,
+    KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_LENGTH_AEAD_KEY, OPT_CHUNK_STREAM, VMESS_VERSION,
+    VmessCommand, VmessSecurity, VmessUserEntry, fnv1a_32,
 };
 use crate::TargetAddr;
 
@@ -194,7 +194,10 @@ impl VmessRequestHeader {
         let options = plain[34];
         let p_sec = plain[35];
         let pad_len = (p_sec >> 4) as usize;
-        let security = VmessSecurity::from_byte(p_sec & 0x0F)?.resolved();
+        let security = VmessSecurity::from_byte(p_sec & 0x0F)?;
+        if (options & OPT_CHUNK_STREAM) == 0 && security != VmessSecurity::None {
+            bail!("unsupported vmess option {options:08b}");
+        }
         let command = VmessCommand::from_byte(plain[37])?;
 
         let target = if command == VmessCommand::Mux {

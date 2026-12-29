@@ -50,53 +50,38 @@ pub const DEFAULT_AUTH_TIME_SKEW_SECS: i64 = 120;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum VmessSecurity {
-    Aes128Cfb = 1,
-    Auto = 2,
     Aes128Gcm = 3,
     ChaCha20Poly1305 = 4,
     None = 5,
-    Zero = 6,
 }
 
 impl VmessSecurity {
     pub fn from_byte(b: u8) -> Result<Self> {
         match b & 0x0F {
-            1 => Ok(Self::Aes128Cfb),
-            2 => Ok(Self::Auto),
             3 => Ok(Self::Aes128Gcm),
             4 => Ok(Self::ChaCha20Poly1305),
             5 => Ok(Self::None),
-            other => bail!("unsupported vmess security code: {other}"),
+            other => bail!("unsupported vmess security {other}"),
         }
     }
 
     pub fn from_name(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "aes-128-cfb" => Ok(Self::Aes128Cfb),
             "" | "auto" | "aes-128-gcm" => Ok(Self::Aes128Gcm),
             "chacha20-poly1305" | "chacha20-ietf-poly1305" => Ok(Self::ChaCha20Poly1305),
             "none" => Ok(Self::None),
-            "zero" => Ok(Self::Zero),
-            other => bail!("unsupported vmess security method: {other}"),
+            other => bail!("unsupported vmess security {other}"),
         }
     }
 
     #[inline]
     pub const fn resolved(self) -> Self {
-        match self {
-            Self::Auto => Self::Aes128Gcm,
-            other => other,
-        }
+        self
     }
 
     #[inline]
     pub const fn as_byte(self) -> u8 {
-        match self.resolved() {
-            // In VMess wire headers, `"zero"` sends security code `5` (`None`) paired with `options = 0`
-            // (`OPT_CHUNK_STREAM` cleared); security byte `6` is not a valid VMess wire code.
-            Self::Zero => Self::None as u8,
-            other => other as u8,
-        }
+        self as u8
     }
 }
 
@@ -301,7 +286,6 @@ mod tests {
         for (security, masking, padding) in [
             (VmessSecurity::Aes128Gcm, true, false),
             (VmessSecurity::ChaCha20Poly1305, true, true),
-            (VmessSecurity::Aes128Cfb, false, false),
             (VmessSecurity::None, true, false),
         ] {
             let outbound = VmessOutbound::new(VmessOutboundConfig {

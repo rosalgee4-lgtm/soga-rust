@@ -56,7 +56,7 @@ impl<S> VmessStream<S> {
             &req.body_iv,
             true,
         )?;
-        let mut writer = VmessBodyCodec::with_auth_len_keys(
+        let writer = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
             &resp_key,
@@ -67,11 +67,6 @@ impl<S> VmessStream<S> {
         )?;
         let resp_hdr = if req.is_aead {
             encode_aead_response_header(&req.body_key, &req.body_iv, req.resp_auth_v, req.options)?
-        } else if writer.is_aes128_cfb() {
-            // Legacy MD5 response header + `aes-128-cfb` body share a single continuous CFB stream
-            let mut hdr = vec![req.resp_auth_v, req.options, 0x00, 0x00];
-            writer.apply_cfb_prefix_in_place(&mut hdr);
-            hdr
         } else {
             encode_legacy_md5_response_header(
                 &req.body_key,
@@ -230,11 +225,6 @@ impl<S: AsyncRead + Unpin> VmessStream<S> {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
                 }
-            }
-            if self.reader.is_aes128_cfb() {
-                // Advance `self.reader`'s continuous response CFB cipher past the legacy response header
-                let mut hdr_copy = sbuf.as_slice()[..total_len].to_vec();
-                self.reader.apply_cfb_prefix_in_place(&mut hdr_copy);
             }
             sbuf.consume(total_len);
             if !sbuf.is_empty() {
@@ -520,7 +510,7 @@ impl<S: AsyncStream + 'static> VmessUdpDatagram<S> {
             &req.body_iv,
             true,
         )?;
-        let mut writer_codec = VmessBodyCodec::with_auth_len_keys(
+        let writer_codec = VmessBodyCodec::with_auth_len_keys(
             req.security,
             req.options,
             &resp_key,
@@ -531,10 +521,6 @@ impl<S: AsyncStream + 'static> VmessUdpDatagram<S> {
         )?;
         let resp_hdr = if req.is_aead {
             encode_aead_response_header(&req.body_key, &req.body_iv, req.resp_auth_v, req.options)?
-        } else if writer_codec.is_aes128_cfb() {
-            let mut hdr = vec![req.resp_auth_v, req.options, 0x00, 0x00];
-            writer_codec.apply_cfb_prefix_in_place(&mut hdr);
-            hdr
         } else {
             encode_legacy_md5_response_header(
                 &req.body_key,
@@ -652,11 +638,7 @@ impl<S: AsyncStream + 'static> AsyncDatagram for VmessUdpDatagram<S> {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
                     {
                         Some(consumed) => {
-                            let hdr_bytes = guard.wire_buf.split_to(consumed);
-                            if !is_aead && guard.codec.is_aes128_cfb() {
-                                let mut hdr_copy = hdr_bytes.to_vec();
-                                guard.codec.apply_cfb_prefix_in_place(&mut hdr_copy);
-                            }
+                            let _ = guard.wire_buf.split_to(consumed);
                             guard.client_resp_pending = None;
                         }
                         None => {
@@ -837,38 +819,5 @@ mod tests {
         cli_al.read_to_end(&mut down_al).await.unwrap();
         assert_eq!(down_al, payload_50k);
         srv_t.await.unwrap();
-
-        // 3. #121: `VmessSecurity::Aes128Cfb` multi-chunk roundtrip in BOTH AEAD-header and legacy-MD5 modes!
-        for is_aead in [true, false] {
-            let req_cfb = VmessRequestHeader {
-                version: VMESS_VERSION,
-                body_iv: [0x61u8; 16],
-                body_key: [0x72u8; 16],
-                resp_auth_v: 0x88,
-                options: OPT_CHUNK_STREAM | OPT_CHUNK_MASKING | OPT_GLOBAL_PADDING,
-                security: VmessSecurity::Aes128Cfb,
-                command: VmessCommand::Tcp,
-                target: TargetAddr::new("cfb.vmess.test", 443),
-                is_aead,
-            };
-            let (c_cfb, s_cfb) = tokio::io::duplex(128 * 1024);
-            let mut cli_cfb = VmessStream::new_client_from_parts(c_cfb, &req_cfb).unwrap();
-            let mut srv_cfb = VmessStream::new_server_from_parts(s_cfb, &req_cfb).unwrap();
-            let data_cfb: Vec<u8> = (0..40_000usize).map(|i| ((i * 7) & 0xFF) as u8).collect();
-            let exp_cfb = data_cfb.clone();
-            let st = tokio::spawn(async move {
-                let mut got = Vec::new();
-                srv_cfb.read_to_end(&mut got).await.unwrap();
-                assert_eq!(got, exp_cfb);
-                srv_cfb.write_all(&got).await.unwrap();
-                srv_cfb.shutdown().await.unwrap();
-            });
-            cli_cfb.write_all(&data_cfb).await.unwrap();
-            cli_cfb.shutdown().await.unwrap();
-            let mut reply_cfb = Vec::new();
-            cli_cfb.read_to_end(&mut reply_cfb).await.unwrap();
-            assert_eq!(reply_cfb, data_cfb);
-            st.await.unwrap();
-        }
     }
 }
