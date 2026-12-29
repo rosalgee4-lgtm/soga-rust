@@ -336,12 +336,14 @@ impl NodeRunner {
                 }
                 Err((true, err)) => {
                     if self.options.fail_fast_initial_pull {
+                        self.services.cert.remove_node(&self.spec);
                         return Err(err.context(format!("{tag} start failed")));
                     }
                     tracing::warn!("{tag} start failed: {err:#}");
                 }
                 Err((false, err)) => {
                     if self.options.fail_fast_initial_pull {
+                        self.services.cert.remove_node(&self.spec);
                         return Err(err.context(format!("{tag} initial pull failed")));
                     }
                     tracing::warn!("{tag} pull failed: {err:#}");
@@ -353,6 +355,7 @@ impl NodeRunner {
 
             tokio::select! {
                 _ = self.cancel.cancelled() => {
+                    self.services.cert.remove_node(&self.spec);
                     return Ok(());
                 }
                 changed = self.reload_rx.changed() => {

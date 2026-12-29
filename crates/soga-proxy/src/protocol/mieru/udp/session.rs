@@ -861,8 +861,8 @@ async fn run_udp_session_writer(
             if !dead_close_notifies.is_empty() {
                 let cipher_cur = cipher_w.load_full();
                 for (dead_sid, close_seq) in dead_close_notifies {
-                    let resp = SegmentMetadata::new_session_ctrl(
-                        ProtocolType::CloseSessionResponse,
+                    let close_req = SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionRequest,
                         dead_sid,
                         close_seq,
                         now_unix_secs(),
@@ -872,7 +872,7 @@ async fn run_udp_session_writer(
                     if let Ok(dgram) = seal_udp_segment(
                         &cipher_cur,
                         &mut pkt_nonce,
-                        resp,
+                        close_req,
                         &[],
                         pattern_w.as_deref(),
                         false,
@@ -1974,7 +1974,7 @@ impl MieruServerUdpSession {
                     }
                     OpenDecision::RejectedCapExceeded => {
                         let reject_meta = SegmentMetadata::new_session_ctrl(
-                            ProtocolType::CloseSessionResponse,
+                            ProtocolType::CloseSessionRequest,
                             sid,
                             0,
                             now_unix_secs(),
@@ -2042,7 +2042,7 @@ impl MieruServerUdpSession {
 
                 let Some((is_new, resp_seq)) = slot_decision else {
                     let reject_meta = SegmentMetadata::new_session_ctrl(
-                        ProtocolType::CloseSessionResponse,
+                        ProtocolType::CloseSessionRequest,
                         sid,
                         0,
                         now_unix_secs(),
@@ -2144,21 +2144,22 @@ impl MieruServerUdpSession {
                         }
                         (Some(ack), cseq, false)
                     } else {
-                        // Only reply `CloseSessionResponse` when `unack_seq != 0` (proving the client
-                        // considers this session already established from before a server restart or
-                        // eviction), so an ECMP-reordered `Data(seq=1, unack_seq=0)` arriving ahead of
-                        // `OpenSessionRequest(seq=0)` never prematurely aborts a brand-new session.
+                        // Only reply `CloseSessionRequest(seq = unack_seq)` when `unack_seq != 0` (`T1`,
+                        // proving the client considers this session already established from before a
+                        // server restart or eviction), so official Mieru v3.41+ clients immediately tear
+                        // down stale sessions while an ECMP-reordered `Data(seq=1, unack_seq=0)` ahead of
+                        // `OpenSessionRequest(seq=0)` never aborts a brand-new session.
                         (None, None, sid != 0 && seg.meta.unack_seq != 0)
                     }
                 };
                 if unknown_sid {
-                    let resp = SegmentMetadata::new_session_ctrl(
-                        ProtocolType::CloseSessionResponse,
+                    let close_req = SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionRequest,
                         sid,
-                        0,
+                        seg.meta.unack_seq,
                         now_unix_secs(),
                     );
-                    self.send_ctrl_datagram(resp).await;
+                    self.send_ctrl_datagram(close_req).await;
                 }
                 if let Some((cum_ack, win_sz)) = ack_state {
                     let ack = SegmentMetadata::new_data(
@@ -2187,13 +2188,13 @@ impl MieruServerUdpSession {
             }
             ProtocolType::AckClientToServer => {
                 if sid != 0 && seg.meta.unack_seq != 0 && !self.sessions.lock().contains_key(&sid) {
-                    let resp = SegmentMetadata::new_session_ctrl(
-                        ProtocolType::CloseSessionResponse,
+                    let close_req = SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionRequest,
                         sid,
-                        0,
+                        seg.meta.unack_seq,
                         now_unix_secs(),
                     );
-                    self.send_ctrl_datagram(resp).await;
+                    self.send_ctrl_datagram(close_req).await;
                 } else {
                     self.on_peer_ack(sid, seg.meta.unack_seq, seg.meta.window_size);
                 }
@@ -2263,8 +2264,17 @@ impl MieruServerUdpSession {
                     self.window_notify.notify_waiters();
                     self.window_notify.notify_one();
                 }
-                if let Some(slot) = removed {
-                    slot.handle.mark_remote_closed();
+                if let Some(mut slot) = removed {
+                    if let Some(waiter) = slot.open_waiter.take() {
+                        let _ = waiter.send(Err(anyhow::anyhow!(
+                            "mieru udp peer closed session {sid}"
+                        )));
+                    }
+                    if slot.local_write_closed || slot.close_queued {
+                        slot.handle.mark_remote_closed();
+                    } else {
+                        slot.handle.mark_aborted();
+                    }
                 }
             }
             ProtocolType::CloseConnRequest => {
@@ -2549,7 +2559,12 @@ impl MieruClientUdpUnderlay {
                                         slot.advertised_window(),
                                     )
                                 } else {
-                                    let slot = guard.remove(&sid).unwrap();
+                                    let mut slot = guard.remove(&sid).unwrap();
+                                    if let Some(waiter) = slot.open_waiter.take() {
+                                        let _ = waiter.send(Err(anyhow::anyhow!(
+                                            "mieru udp server closed session {sid}"
+                                        )));
+                                    }
                                     slot.handle.mark_remote_closed();
                                     ClientCloseOutcome::CloseNow(
                                         slot.tx_seq.fetch_add(1, Ordering::Relaxed),
@@ -2618,8 +2633,17 @@ impl MieruClientUdpUnderlay {
                             win_notify_r.notify_waiters();
                             win_notify_r.notify_one();
                         }
-                        if let Some(slot) = removed {
-                            slot.handle.mark_remote_closed();
+                        if let Some(mut slot) = removed {
+                            if let Some(waiter) = slot.open_waiter.take() {
+                                let _ = waiter.send(Err(anyhow::anyhow!(
+                                    "mieru udp server closed session {sid}"
+                                )));
+                            }
+                            if slot.local_write_closed || slot.close_queued {
+                                slot.handle.mark_remote_closed();
+                            } else {
+                                slot.handle.mark_aborted();
+                            }
                         }
                     }
                     ProtocolType::CloseConnRequest | ProtocolType::CloseConnResponse => {
@@ -2840,7 +2864,7 @@ mod tests {
             Arc::clone(&cipher),
             None,
             Arc::clone(&srv_sock),
-            Duration::from_millis(60),
+            Duration::from_millis(400),
             Duration::from_millis(90),
         );
         let (outcomes_tx, _outcomes_rx) = mpsc::channel::<InboundOutcome>(32);
@@ -2868,7 +2892,7 @@ mod tests {
         }
         assert_eq!(sess.active_session_count(), MAX_UDP_SESSIONS_PER_CLIENT);
 
-        // 2. 257th concurrent OpenSessionRequest MUST be rejected with CloseSessionResponse!
+        // 2. 257th concurrent OpenSessionRequest MUST be rejected with CloseSessionRequest (`T1`)!
         let overflow_sid = (MAX_UDP_SESSIONS_PER_CLIENT as u32) + 1;
         sess.handle_segment(
             DecodedSegment {
@@ -2886,7 +2910,7 @@ mod tests {
         assert_eq!(sess.active_session_count(), MAX_UDP_SESSIONS_PER_CLIENT);
         let (n_rej, _) = cli_sock.recv_from(&mut buf).await.unwrap();
         let rej = decode_udp_datagram(&cipher, &buf[..n_rej]).unwrap();
-        assert_eq!(rej.meta.protocol, ProtocolType::CloseSessionResponse);
+        assert_eq!(rej.meta.protocol, ProtocolType::CloseSessionRequest);
         assert_eq!(rej.meta.session_id, overflow_sid);
 
         // 3. After inner handshake timeout expires (90ms), all 256 idle sessions are automatically reclaimed!
@@ -3551,8 +3575,9 @@ mod tests {
         let (outcomes_tx, mut outcomes_rx) = mpsc::channel(16);
         let mut pkt_buf = vec![0u8; 4096];
 
-        // 1. Unknown `sid` `DataClientToServer(77)` and `AckClientToServer(78)` (e.g. after soga restart)
-        //    MUST immediately elicit `CloseSessionResponse` so official Mieru clients don't stall for 60s!
+        // 1. `T1`: Unknown `sid` `DataClientToServer(77, unack_seq=5)` and `AckClientToServer(78, unack_seq=9)`
+        //    (e.g. after soga restart) MUST immediately elicit `CloseSessionRequest` carrying `seq = unack_seq`
+        //    so official Mieru v3.41+ clients tear down stale sessions immediately instead of stalling!
         srv_sess
             .handle_segment(
                 DecodedSegment {
@@ -3560,7 +3585,7 @@ mod tests {
                         ProtocolType::DataClientToServer,
                         77,
                         1,
-                        1,
+                        5,
                         4096,
                         now_unix_secs(),
                     ),
@@ -3574,8 +3599,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let seg77 = crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n77]).unwrap();
-        assert_eq!(seg77.meta.protocol, ProtocolType::CloseSessionResponse);
+        assert_eq!(seg77.meta.protocol, ProtocolType::CloseSessionRequest);
         assert_eq!(seg77.meta.session_id, 77);
+        assert_eq!(seg77.meta.seq, 5);
 
         srv_sess
             .handle_segment(
@@ -3584,7 +3610,7 @@ mod tests {
                         ProtocolType::AckClientToServer,
                         78,
                         0,
-                        1,
+                        9,
                         4096,
                         now_unix_secs(),
                     ),
@@ -3598,8 +3624,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let seg78 = crate::protocol::mieru::udp::decode_udp_datagram(&cipher, &pkt_buf[..n78]).unwrap();
-        assert_eq!(seg78.meta.protocol, ProtocolType::CloseSessionResponse);
+        assert_eq!(seg78.meta.protocol, ProtocolType::CloseSessionRequest);
         assert_eq!(seg78.meta.session_id, 78);
+        assert_eq!(seg78.meta.seq, 9);
         assert!(srv_sess.send_window.lock().peer_windows.is_empty());
 
         // Verify an ECMP-reordered `DataClientToServer(unack_seq = 0)` arriving ahead of `OpenSessionRequest`
@@ -3745,7 +3772,8 @@ mod tests {
             {
                 if seg.meta.protocol == ProtocolType::OpenSessionResponse {
                     open_sends_sid3 += 1;
-                } else if seg.meta.protocol == ProtocolType::CloseSessionResponse {
+                } else if seg.meta.protocol == ProtocolType::CloseSessionRequest {
+                    assert_eq!(seg.meta.seq, 2, "dead session CloseSessionRequest must use next tx_seq (T1)");
                     saw_close_notify_sid3 = true;
                 }
             }
@@ -3757,9 +3785,35 @@ mod tests {
         );
         assert!(
             saw_close_notify_sid3,
-            "evicting a dead session after max retries must send CloseSessionResponse notification (S2)"
+            "evicting a dead session after max retries must send CloseSessionRequest notification (T1 + S2)"
         );
 
+        // 4. `T2`: Unsolicited `CloseSessionResponse` on an active session that never requested local close
+        //    MUST abort reading with `Err(UnexpectedEof)` instead of spoofing clean EOF!
+        use tokio::io::AsyncReadExt;
+        let mut s1 = live_streams.remove(0);
+        srv_sess
+            .handle_segment(
+                DecodedSegment {
+                    meta: SegmentMetadata::new_session_ctrl(
+                        ProtocolType::CloseSessionResponse,
+                        1,
+                        0,
+                        now_unix_secs(),
+                    ),
+                    payload: Bytes::new(),
+                },
+                &outcomes_tx,
+            )
+            .await;
+        let mut s1_buf = Vec::new();
+        let t2_err = s1
+            .read_to_end(&mut s1_buf)
+            .await
+            .expect_err("unsolicited CloseSessionResponse must surface UnexpectedEof (T2)");
+        assert_eq!(t2_err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        drop(s1);
         drop(live_streams);
         srv_sess.shutdown_and_wait().await;
         srv_sess_s2.shutdown_and_wait().await;
